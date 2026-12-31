@@ -150,7 +150,7 @@ def announce():
     auth = {"Authorization": "Bearer " + os.environ["ACTIONS_ID_TOKEN_REQUEST_TOKEN"]}
     token = json.load(urllib.request.urlopen(urllib.request.Request(url, headers=auth), timeout=15))["value"]
     post = urllib.request.Request(f"{audience}/releases/messages/{slug}:{tag}", json.dumps({"content": message}).encode(),
-                                  {"Authorization": "Bearer " + token, "Content-Type": "application/json"})
+                                  {"Authorization": "Bearer " + token, "Content-Type": "application/json", "User-Agent": slug + "-release"})
     urllib.request.urlopen(post, timeout=100).close()
 
 
