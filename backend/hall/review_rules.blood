@@ -1,0 +1,122 @@
+namespace hall
+
+@derive(std.Json)
+priv struct VoteRule {
+    wait: Option<Vec<u64>> = .None,
+    min_votes: u64 = 0,
+    min_approval: Option<Vec<u64>> = .None,
+    fast_track: Option<FastTrack> = .None,
+}
+
+@derive(std.Json)
+priv struct FastTrack { min_up: u64, max_down: u64 }
+
+@derive(std.Json)
+priv struct ReviewRoles {
+    voters: Vec<str> = [], managers: Vec<str> = [], inviters: Vec<str> = [],
+    new_application_ping: Option<str> = .None,
+}
+
+priv fn has_any(roles: Vec<str>, configured: Vec<str>) -> bool {
+    for role in configured { if roles.contains(role) { return true } }
+    false
+}
+
+
+priv fn guild_slots(level: u64) -> u64 {
+    for (limit,size) in [(2u64,4u64),(6,8),(15,16),(24,26),(33,38),(42,48),(54,60),(66,72),(75,80),
+        (81,86),(87,92),(93,98),(96,102),(99,106),(102,110),(105,114),(108,118),(111,122),(114,126),(117,130),(120,140)] {
+        if level < limit { return size }
+    }
+    150
+}
+
+priv fn queue_open(mut db: pg.Conn, settings: std.json.Value, track: str, prefix: str, roster: Roster, vacancy: bool = false) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { pg.Error } {
+    let queue = field(settings,"queue")
+    if prefix.is_empty() || string(queue,"mode") == "off" { return false }
+    if !vacancy && string(queue,"mode") == "on" { return true }
+    if roster.until <= tick() || roster.guilds.values_view().find_index({ g => g.prefix == prefix }).is_none() { return false }
+    let limit = number(queue,"capacity_override")
+    if limit == 0 { limit = guild_slots(roster.levels.get(prefix) ?? return false) }
+    let count: u64 = 0
+    for p in roster.players.values_view() { if p.guild.prefix == prefix { count += 1 } }
+    for row in rows(mut db,"SELECT minecraft_uuid FROM applications WHERE track=$1 AND state IN ('accepted','invited')",[track.clone()])? {
+        if roster.players.get_view(row[0]) is .Some(p) && p.guild.prefix == prefix { continue }
+        count += 1
+    }
+    if vacancy { count < limit } else { count >= limit }
+}
+
+priv fn decision_name(op: str) -> str {
+    match op {
+        "priority" => "Priority queue", "guild" => "Guild queue", "invite" => "Invite",
+        "accept" => "Accept", "reject" => "Reject", _ => "",
+    }
+}
+
+priv fn decision_key(op: str) -> str {
+    match op { "priority" => "priority_queue", "guild" => "guild_queue", _ => op.clone() }
+}
+
+priv fn review_options(a: GuildApplication, queue: bool) -> Vec<str> {
+    if a.state == "queued" && !a.route.prefix.is_empty() { return ["invite","reject"] }
+    if a.state != "submitted" { return [] }
+    if a.route.prefix.is_empty() { return ["accept","reject"] }
+    if queue { ["invite","priority","guild","reject"] } else { ["invite","reject"] }
+}
+
+priv fn review_state(a: GuildApplication) -> str {
+    match a.state {
+        "submitted" => "s", "queued" => if a.lane == .Some("priority") { "p" } else { "g" },
+        "accepted" => "a", "declined" => "d", "invited" => "i", "expired" => "e", "joined" => "j",
+        "withdrawn" => "w", _ => "draft",
+    }
+}
+
+priv fn review_id(a: GuildApplication, op: str) -> str {
+    "odyssey_review:$op:${a.id.replace("-","")}:${a.revision}:${a.review_cycle}:${review_state(a)}"
+}
+
+priv fn decision_rule(settings: std.json.Value, a: GuildApplication, op: str) -> Option<VoteRule> {
+    track_rule(settings,a.track,a.route.prefix.is_empty(),op)
+}
+
+priv fn track_rule(settings: std.json.Value, track: str, discord_only: bool, op: str) -> Option<VoteRule> {
+    let rules = field(field(field(settings,"tracks"),track),"rules")
+    if rules.get_view(decision_key(op)) is .Some(rule) {
+        let r = std.json.decode<VoteRule>(rule.encode()) ?? return .None
+        if r.min_approval is .Some(pair) && (pair.len() != 2 || pair[1] == 0 || pair[0] > pair[1] || pair[1] > std.u32.MAX.to_u64()) { return .None }
+        if r.wait is .Some(wait) && (wait.len() != 2 || wait[1] >= 1000000000) { return .None }
+        if r.fast_track is .Some(fast) && fast.min_up == 0 { return .None }
+        return .Some(r)
+    }
+    if op == "reject" { return .Some(VoteRule { min_votes: if discord_only { 5 } else { 12 } }) }
+    if discord_only { return .Some(VoteRule { min_votes: 5, min_approval: .Some([2,3]) }) }
+    .Some(VoteRule { wait: .Some([64800,0]), min_votes: if op == "invite" { 3 } else { 10 },
+        min_approval: .Some([2,3]), fast_track: if op == "invite" { .Some(FastTrack { min_up: 8, max_down: 0 }) } else { .None } })
+}
+
+priv struct Gate {
+    opens: u64 = 0, needed: u64 = 0, short: bool = false,
+}
+
+priv fn review_gate(a: GuildApplication, op: str, r: VoteRule) -> Gate {
+    if a.state == "queued" && op == "invite" { return Gate {} }
+    if r.fast_track is .Some(fast) && a.up >= fast.min_up && a.down <= fast.max_down { return Gate {} }
+    let g = Gate { needed: r.min_votes.saturating_sub(a.up+a.down) }
+    if r.wait is .Some(wait) {
+        let open = a.submitted.saturating_add(wait[0]).saturating_add(if wait[1] > 0 { 1 } else { 0 })
+        if open > a.now { g.opens = open }
+    }
+    if r.min_approval is .Some(ratio) { g.short = a.up+a.down == 0 || a.up*ratio[1] < (a.up+a.down)*ratio[0] }
+    g
+}
+
+priv fn gate_text(g: Gate) -> str {
+    let needs: Vec<str> = []
+    if g.needed > 0 { needs.push(if g.needed == 1 { "1 more vote" } else { "${g.needed} more votes" }) }
+    else if g.short { needs.push("more votes in favour") }
+    if g.opens > 0 { needs.push("the wait to end <t:${g.opens}:R>") }
+    std.text.join(needs," and ")
+}

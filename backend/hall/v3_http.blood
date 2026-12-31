@@ -1,0 +1,110 @@
+namespace hall;
+
+@derive(std.Json)
+priv struct GuildEmoji { id: str, name: str, animated: bool }
+
+@derive(std.Json)
+priv struct EmojiList { emoji: Vec<GuildEmoji> = [] }
+
+priv fn emoji_json(d: Directory) -> str {
+    let list = EmojiList {}
+    let names = d.emoji.keys()
+    names.sort()
+    for name in names {
+        let wire = d.emoji.get(name) ?? continue
+        let parts = wire[1..wire.len()-1].clone().split(":")
+        if parts.len() == 3 { list.emoji.push(GuildEmoji { id: parts[2].clone(), name: parts[1].clone(), animated: parts[0] == "a" }) }
+    }
+    std.json.encode(list)
+}
+
+priv fn expand_emoji(d: Directory, text: str) -> str {
+    let out = ""
+    let i: u64 = 0
+    while i<text.len() {
+        let offset = text[i..].find(":") ?? break
+        let start = i+offset
+        out.push(text[i..start])
+        i = start+1
+        let literal = (start>0 && text.byte(start-1)==60) || (start>1 && text.byte(start-2)==60 && text.byte(start-1)==97)
+        if !literal && (try text[i..].find(":")) is .Ok(n) && n>0 && n<=32 {
+            let key = std.text.ascii_lower_str(text[i..i+n].clone())
+            if d.emoji.lookup(key) is .Some(value) {
+                out.push(value)
+                i += n+1
+                continue
+            }
+        }
+        out.push(":")
+    }
+    out.push(text[i..])
+    out
+}
+
+priv fn list_response(req: http.WireRequest, raw: [u8], body: str, etag: str = "", public_seconds: u64 = 0) -> Response {
+    let tag = if etag.is_empty() { "\"${hash(body)}\"" } else { etag.clone() }
+    let headers = "Content-Type: application/json\r\nETag: $tag\r\n"
+    if http.request_header(req,raw,"if-none-match") is .Some(tags) {
+        for candidate in tokens(tags) {
+            if candidate == "*" || candidate == tag || candidate == "W/$tag" {
+                return Response { status: 304, body: "", headers, public_seconds }
+            }
+        }
+    }
+    Response { status: 200, body: body.clone(), headers, public_seconds }
+}
+
+priv fn picture(mut db: pg.Conn, svc: Service, id: str, digest: str, uuid: str, bytes: [u8]) -> Response
+    needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+    if !valid_id(id) || bytes.len<45 || bytes.len>65536
+        || std.bytes.load_u32_be(bytes,16)>512 || std.bytes.load_u32_be(bytes,20)>512 { return invalid() }
+    let .Some(player) = svc.hall.roster.players.get_view(uuid) else { return denied() }
+    let ns = svc.hall.book.space
+    let grant = rows(mut db,"""
+        SELECT o.client_version
+        FROM $ns.room_messages r JOIN bridge_events e ON e.event_id=r.id
+        JOIN bridge_event_observers o ON o.event_id=r.id AND o.reporter_minecraft_uuid=$3::uuid
+        WHERE r.id=$1::uuid AND r.uploader=$2 AND NOT r.gone AND e.origin_guild_uuid=$4::uuid
+          AND e.delivery_attempts=0 AND e.delivery_state='pending' AND e.redacted_at IS NULL
+        """,[id.clone(),digest.clone(),uuid.clone(),player.guild.uuid.clone()])?
+    if grant.is_empty() { return denied() }
+    let clean = sanitized(std.enc.base64_str(bytes,.Standard)) ?? return invalid()
+    let source = Source { reporter: uuid.clone(), client_version: grant[0][0].clone() }
+    let result = scalar(mut db,"""
+        WITH ticket AS (UPDATE $ns.room_messages SET uploader=NULL
+          WHERE id=$1::uuid AND uploader=$2 AND NOT gone RETURNING id)
+        UPDATE bridge_events SET item_shares=jsonb_set(item_shares,'{0,png}',to_jsonb($3::text)),
+          item_image_sources=jsonb_set(item_image_sources,'{0}',$4::jsonb),retry_at=now()
+        WHERE event_id IN (SELECT id FROM ticket) AND delivery_attempts=0 AND delivery_state='pending'
+          AND item_shares->0 IS NOT NULL AND item_shares->0->>'png' IS NULL RETURNING event_id
+        """,[id.clone(),digest.clone(),clean,std.json.encode(source)])?
+    if result.is_empty() { return denied() }
+    Response { status: 200, body: "{}" }
+}
+
+priv fn room_http(mut db: pg.Conn, mut svc: Service, req: http.WireRequest, raw: [u8]) -> Response
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { pg.Error } {
+    let path = http.path(raw,req.head)
+    let bearer = http.request_header(req,raw,"authorization") ?? ""
+    if !bearer.starts_with("Bearer ") || bearer.len() <= 7 || bearer.len() > 135 { return denied() }
+    let digest = hash(bearer[7..])
+    let .Some(account) = v3_session(mut db,digest)? else { return denied() }
+    let access = room_access(mut db,svc,account.uuid)?
+    if !in_room(access) || account.person != access.person { return denied() }
+    if req.head.method is .Get {
+        if path == "/api/v3/emoji" { return list_response(req,raw,emoji_json(svc.hall.directory)) }
+        let shop = path is "/api/v3/shop" | "/api/v3/looks"
+        if !shop && path != "/api/v3/history" && !event_access(access) { return outside(svc.config.wire) }
+        let query = http.query_text(raw,req.head)
+        let before = if shop || query.is_empty() { query.clone() } else { query.strip_prefix("before=") ?? return invalid() }
+        let body = progression_list(mut db,svc.hall.book,access.person,path,before)?
+        if !body.is_empty() { return list_response(req,raw,body) }
+    }
+    if req.head.method is .Put && path.starts_with("/api/v3/images/") && access.state == "member" {
+        if http.request_header(req,raw,"content-type") != .Some("image/png") { return invalid() }
+        let result = picture(mut db,svc,path[15..].clone(),digest,account.uuid,raw[req.body.off.to_u64()..req.wire_len()])?
+        if result.status == 200 { svc.hall.delivery = 0 }
+        return result
+    }
+    problem(404,"not_found","Unknown route")
+}

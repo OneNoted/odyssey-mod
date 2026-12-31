@@ -1,0 +1,138 @@
+namespace hall;
+
+@derive(std.Json)
+priv struct Source { reporter: str, client_version: str }
+
+priv struct Previews {
+    items: Vec<Item> = [],
+    sources: Vec<Option<Source>> = [],
+}
+
+priv fn encoded(c: u32) -> bool {
+    (c >= 0xf0000 && c <= 0xffffd) || (c >= 0x100000 && c <= 0x10fffd)
+}
+
+priv fn safe_text(text: str, max: u64) -> bool {
+    if text.is_empty() || std.text.char_count(text) > max { return false }
+    for c in text.chars() {
+        if c < 32 || (c >= 127 && c <= 159) { return false }
+    }
+    true
+}
+
+priv fn metadata(body: str, items: Vec<Item>) -> bool {
+    if items.len() > 3 { return false }
+    let used: Vec<str> = []
+    for item in items {
+        if !safe_text(item.encoded,400) || !safe_text(item.name,128) || item.color > 0xffffff
+            || !body.contains(item.encoded) { return false }
+        if item.kind == "wynntils" {
+            let at: u64 = 0
+            for c in item.encoded.chars() {
+                if !encoded(c) { break }
+                at += 4
+            }
+            if at == 0 || used.contains(item.encoded) { return false }
+            let suffix: view str = item.encoded[at..]
+            if !suffix.is_empty() && (!suffix.starts_with(" \"") || !suffix.ends_with("\"")
+                || suffix.len() <= 3 || suffix[2..suffix.len()-1].contains("\"")) { return false }
+        } else if item.kind != "wynncraft" { return false }
+        used.push(item.encoded.clone())
+        let copies: u64 = 0
+        for key in used { if key == item.encoded { copies += 1 } }
+        if copies >= body.split(item.encoded).len() { return false }
+    }
+    true
+}
+
+priv fn decoded(data: str, rgba: bool = true) -> Option<image.Image> {
+    if data.len() > 87384 { return .None }
+    let bytes = std.enc.base64_decode_vec(data,.Standard) ?? return .None
+    still_png(bytes,rgba,65536,1024,2048)
+}
+
+priv fn still_png(bytes: [u8], rgba: bool, cap: u64, width: u32, height: u32) -> Option<image.Image> {
+    if bytes.len() < 45 || bytes.len() > cap || (rgba && (bytes[24] != 8 || bytes[25] != 6 || bytes[28] != 0))
+        || std.bytes.load_u32_be(bytes,16) > width || std.bytes.load_u32_be(bytes,20) > height { return .None }
+    let pos: u64 = 8
+    while pos + 12 <= bytes.len() {
+        let chunk = std.bytes.load_u32_be(bytes,pos+4)
+        if chunk is 0x6163544c | 0x6663544c | 0x66644154 { return .None }
+        pos += 12 + std.bytes.load_u32_be(bytes,pos).to_u64()
+    }
+    let picture = image.png_decode(bytes,image.Caps { max_pixels: width.to_u64()*height.to_u64() },.Libpng) ?? return .None
+    if picture.w>width || picture.h>height || picture.pixels.len()!=picture.w.to_u64()*picture.h.to_u64()*4 { return .None }
+    .Some(picture)
+}
+
+priv fn sanitized(data: str) -> Option<str> {
+    let pixels = decoded(data,false) ?? return .None
+    let clean = image.png_encode(pixels) ?? return .None
+    if clean.len() > 65536 { return .None }
+    .Some(std.enc.base64_str(clean,.Standard))
+}
+
+priv fn enrich(mut previews: Previews, items: Vec<Item>, reporter: str, version: str) {
+    let used: Vec<u64> = []
+    for item in items {
+        let pos = previews.items.len()
+        for i in 0..previews.items.len() {
+            if previews.items[i].encoded == item.encoded && !used.contains(i) {
+                pos = i
+                break
+            }
+        }
+        if pos == 3 { continue }
+        used.push(pos)
+        if pos == previews.items.len() {
+            let fresh = item.clone()
+            fresh.png = .None
+            previews.items.push(fresh)
+            previews.sources.push(.None)
+        }
+        let old = previews.items[pos].clone()
+        if old.png.is_some() || old.name != item.name || old.color != item.color || old.kind != item.kind { continue }
+        if item.png is .Some(data) {
+            if decoded(data).is_some() {
+                previews.items[pos].png = .Some(data.clone())
+                previews.sources[pos] = .Some(Source { reporter: reporter.clone(), client_version: version.clone() })
+            }
+        }
+    }
+}
+
+priv fn plain(body: str, items: Vec<Item>) -> str {
+    let out = ""
+    let hidden = false
+    let at: u64 = 0
+    while at < body.len() {
+        let longest: u64 = 0
+        let label = ""
+        for item in items {
+            if item.kind == "wynntils" && item.encoded.len() > longest && body[at..].starts_with(item.encoded) {
+                longest = item.encoded.len()
+                label = item.name.clone()
+            }
+        }
+        if longest > 0 {
+            out.push("[")
+            for c in label.chars() {
+                if !"*_`~|[]\\".contains(std.text.from_scalar(c)) { out.push_scalar(c) }
+            }
+            out.push("]")
+            at += longest
+            hidden = false
+        } else {
+            let c = std.text.decode_char(body,at)
+            if encoded(c.c) {
+                if !hidden { out.push("[Shared item]") }
+                hidden = true
+            } else {
+                out.push_scalar(c.c)
+                hidden = false
+            }
+            at += c.len
+        }
+    }
+    out
+}

@@ -1,0 +1,134 @@
+namespace hall
+
+priv struct ApplicationNotice {
+    kind: str, channel: str, body: str, since: str, wait: u64 = 0, repeat: u64 = 0, private: bool = false,
+}
+
+priv fn notice_body(text: str, roles: Vec<str>, users: Vec<str>, invite: str = "") -> str {
+    let parts: Vec<discord.Component> = [discord.Component.text(text)]
+    if !invite.is_empty() {
+        parts.push(discord.Component.row([discord.Component.button("odyssey_outcome:$invite","Invite sent",3,false)]))
+    }
+    let list = discord.components(parts) ?? return ""
+    "{\"flags\":32768,\"components\":$list,\"allowed_mentions\":{\"parse\":[],\"roles\":${std.json.encode(roles)},\"users\":${std.json.encode(users)}}}"
+}
+
+priv layer ApplicationQueue(a: GuildApplication, rev: str, notice: ApplicationNotice): BotQueue needs { std.sys.Net, std.sys.Poll, tls.Tls } {
+    fn claim(mut db: pg.Conn, lease_seconds: u64) -> Option<BotJob> fails { pg.Error } {
+        let claims = rows(mut db,"""
+            WITH previous AS (
+                SELECT * FROM application_reminders WHERE application_id=$1::uuid AND reminder=$2
+                ORDER BY round DESC LIMIT 1
+            ), due AS (
+                SELECT CASE WHEN $3::bool THEN a.review_cycle
+                    WHEN NOT p.delivered AND p.sent_at>=$4::timestamptz THEN p.round ELSE coalesce(p.round+1,0) END AS n
+                FROM applications a CROSS JOIN application_settings s LEFT JOIN previous p ON true
+                WHERE a.id=$1::uuid AND a.revision=$5::bigint AND s.revision=$6::bigint
+                AND now()>=$4::timestamptz+make_interval(secs=>$7::int)
+                AND ($3::bool OR p.round IS NULL OR p.sent_at<$4::timestamptz OR NOT p.delivered OR
+                    ($8::int>0 AND now()>=p.sent_at+make_interval(secs=>$8::int)))
+                AND ($2<>'queue_slot' OR a.id=(SELECT id FROM applications WHERE track=a.track AND state='queued'
+                    ORDER BY lane='guild',queued_at,id LIMIT 1))
+                FOR UPDATE OF a
+            )
+            INSERT INTO application_reminders AS r(application_id,reminder,round)
+            SELECT $1::uuid,$2,n FROM due
+            ON CONFLICT(application_id,reminder,round) DO UPDATE SET sent_at=now()
+                WHERE NOT r.delivered AND r.sent_at<=now()-make_interval(secs=>greatest($9::int,least(900,60<<least(r.rejections,4))))
+            RETURNING round,marker,sent_at,CASE WHEN sent_at=first_claimed_at THEN 0
+                ELSE floor(extract(epoch FROM first_claimed_at)*1000)::bigint END,rejections
+            """,[a.id.clone(),notice.kind.clone(),"${notice.private}",notice.since.clone(),"${a.revision}",rev.clone(),
+                "${notice.wait}","${notice.repeat}","$lease_seconds"])?
+        if claims.is_empty() { return .None }
+        let row = claims[0]
+        let round = std.num.parse_u64(row[0]) ?? fail .Codec("reminder round")
+        let time = std.num.parse_i64(row[3]) ?? fail .Codec("reminder time")
+        let key = if notice.private { application_key(a.id,notice.kind,round) }
+            else { hash("${a.id}:${notice.kind}:$round")[..24].clone() }
+        let job = app_post_job(key,notice.channel,time)
+        job.key = row[0].clone()
+        job.data = row[2].clone()
+        job.attempt += std.num.parse_u64(row[4]) ?? 0
+        if !notice.private { job.marker = std.num.parse_u64(row[1]) ?? fail .Codec("reminder marker") }
+        .Some(job)
+    }
+
+    fn render(mut db: pg.Conn, job: BotJob) -> BotMessage fails { pg.Error } {
+        BotMessage { body: marked_card(notice.body,job.marker) }
+    }
+
+    fn record(mut db: pg.Conn, job: BotJob, result: BotResult) fails { pg.Error } {
+        let message = if result is .Delivered(id) { id.clone() } else { "" }
+        let _ = rows(mut db,"""
+            WITH recorded AS (
+                UPDATE application_reminders SET delivered=($5<>''),posted_message_id=NULLIF($5,''),
+                    rejections=rejections+CASE WHEN $5='' THEN 1 ELSE 0 END
+                WHERE application_id=$1::uuid AND reminder=$2 AND round=$3::int AND sent_at=$4::timestamptz AND NOT delivered
+                RETURNING application_id
+            )
+            INSERT INTO application_outcomes(application_id,review_cycle,invite_message_id)
+            SELECT application_id,$6::int,$5 FROM recorded WHERE $2='invite_handoff' AND $5<>''
+            ON CONFLICT(application_id,review_cycle) DO UPDATE SET invite_message_id=excluded.invite_message_id
+            """,[a.id.clone(),notice.kind.clone(),job.key.clone(),job.data.clone(),message,"${a.review_cycle}"])?
+    }
+}
+
+priv fn private_notice(a: GuildApplication) -> Option<ApplicationNotice> {
+    let intro = match a.state {
+        "submitted" if a.review_cycle > 0 => "We’ve reopened your application.",
+        "queued" => "You’re in the queue. We’ll let you know when a spot opens.",
+        "accepted" if !a.route.prefix.is_empty() => "Your application was accepted! An inviter will look for you in game.",
+        "accepted" | "joined" => a.route.welcome.clone(),
+        "invited" => "Your invite is ready. Type `/guild join ${a.route.prefix}` in game.",
+        "declined" => "Your application was declined.${shared_decline(a)}",
+        "expired" => "This invitation has expired.",
+        _ => return .None,
+    }
+    let person = a.discord_user_id
+    let body = notice_body("<@$person>\n$intro",[],[person.clone()])
+    let kind = if a.state == "submitted" { "applicant_reopened" } else { "applicant_${a.state}" }
+    .Some(ApplicationNotice { kind, channel: a.applicant_thread_id.clone() ?? return .None, since: "-infinity", private: true, body })
+}
+
+priv fn outcome_posts(mut db: pg.Conn, rest: discord.Rest, world: ApplicationWorld, a: GuildApplication, rev: str) -> bool
+    needs { std.sys.Net, std.sys.Poll, discord.Transport, std.sys.Clock, std.sys.Random, tls.Tls } fails { pg.Error, discord.Error } {
+    let staff = a.staff_thread_id ?? return false
+    if a.invite_sent_by is .Some(by) && a.invite_message_id is .Some(id) && !a.invite_confirmed {
+        let body = notice_body("Invite sent by <@$by> <t:${a.invited}:R>",[],[])
+        let _ = edit_application_post(rest,staff,id,body)?
+        let _ = rows(mut db,"UPDATE application_outcomes SET invite_confirmed=true WHERE application_id=$1::uuid AND invite_message_id=$2",
+            [a.id.clone(),id.clone()])?
+    }
+    if private_notice(a) is .Some(notice) {
+        provide { ApplicationQueue(a,rev,notice) } { let _ = deliver_bot(mut db,rest,world.bot)? }
+        if scalar(mut db,"""
+            SELECT 1 FROM application_reminders WHERE application_id=$1::uuid AND reminder=$2 AND round=$3::int AND delivered
+            """,[a.id.clone(),notice.kind.clone(),"${a.review_cycle}"])?.is_empty() { return false }
+    }
+    let closed = a.state == "joined" || a.state == "declined" || a.state == "withdrawn" || a.state == "expired"
+        || (a.state == "accepted" && a.route.prefix.is_empty())
+    if closed && !a.threads_closed { set_threads(mut db,rest,a,true)? }
+    let _ = rows(mut db,"UPDATE applications SET delivered_revision=revision WHERE id=$1::uuid AND revision=$2::bigint",
+        [a.id.clone(),"${a.revision}"])?
+    true
+}
+
+priv fn set_threads(mut db: pg.Conn, rest: discord.Rest, a: GuildApplication, closed: bool)
+    needs { std.sys.Net, std.sys.Poll, discord.Transport, std.sys.Clock, std.sys.Random, tls.Tls } fails { pg.Error, discord.Error } {
+    let marker = scalar(mut db,"""
+        UPDATE applications SET closed_cycle=CASE WHEN $3::bool THEN review_cycle ELSE closed_cycle END,
+            closed_state=CASE WHEN $3::bool THEN state ELSE closed_state END
+        WHERE id=$1::uuid AND revision=$2::bigint RETURNING id
+        """,[a.id.clone(),"${a.revision}","$closed"])?
+    if marker.is_empty() { return }
+    for id in [a.applicant_thread_id.clone(),a.staff_thread_id.clone()] {
+        if id is .Some(channel) {
+            let _ = rest.call(discord.Request { method: .Patch, path: "/channels/$channel",
+                body: "{\"archived\":$closed,\"locked\":$closed}" })?
+        }
+    }
+    let _ = rows(mut db,"""
+        UPDATE applications SET threads_closed=$3::bool,closed_cycle=CASE WHEN $3::bool THEN review_cycle END,
+            closed_state=CASE WHEN $3::bool THEN state END WHERE id=$1::uuid AND revision=$2::bigint
+        """,[a.id.clone(),"${a.revision}","$closed"])?
+}

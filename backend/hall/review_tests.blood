@@ -1,0 +1,166 @@
+namespace hall
+
+priv fn review_fixture(mut db: pg.Conn) -> GuildApplication needs { std.sys.Fs, std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { pg.Error, std.sys.IoError, Malformed, NotFound } {
+    application_fixture(mut db)?
+    let _ = db.simple_query("""
+        UPDATE application_settings SET document=document || '{
+            "staff_roles":{"voters":["31"],"managers":["32"],"inviters":["33"],"new_application_ping":"34"},
+            "queue":{"mode":"on"},"vote_emoji":{"up":{"custom":{"name":"Sprout","id":"77","animated":false}}}
+        }'::jsonb
+        """)?
+    let id = scalar(mut db,"""
+        INSERT INTO applications(track,form_version,discord_user_id,state,minecraft_username,submitted_at,staff_channel_id,staff_message_id,staff_thread_id,member_display_name)
+        VALUES ('northbound',2,'11','submitted','FrostBirch',now(),'13','55','56','River **Leaf**') RETURNING id
+        """)?
+    application(mut db,id,test_tracks())? ?? fail NotFound {}
+}
+
+priv fn review_click(a: GuildApplication, op: str, seq: u64, components: str = "", actor: str = "22") -> ApplicationJob
+    needs { std.sys.Clock } fails { discord.Error } {
+    let i = apply_click("test",seq,[],components,actor,"13")?
+    i.custom_id = review_id(a,op)
+    ApplicationJob { interaction: i, message: "55" }
+}
+
+@tag("postgres")
+test "old review controls check voter, source, self, repeat and toggle without a second event" {
+    provide { crypto.Unaudited, std.sys.Host, tls.Disabled } {
+        let (db, a) = test_database(review_fixture)?
+        defer { db.close() }
+        let click = review_click(a,"up",101)?
+        let _ = review_reply(mut db,click,["32"],test_tracks())?
+        let _ = review_reply(mut db,review_click(a,"up",102,"","11")?,["31"],test_tracks())?
+        click.message = "78"
+        let _ = review_reply(mut db,click,["31"],test_tracks())?
+        assert scalar(mut db,"SELECT count(*) FROM application_votes")? == "0"
+        click.message = "55"
+        let _ = review_reply(mut db,click,["31"],test_tracks())?
+        let _ = review_reply(mut db,review_click(a,"up",103)?,["31"],test_tracks())?
+        assert scalar(mut db,"SELECT vote FROM application_votes")? == "up"
+        let _ = db.simple_query("UPDATE application_votes SET voted_at=now()-interval '10 seconds'")?
+        let _ = review_reply(mut db,click,["31"],test_tracks())?
+        assert scalar(mut db,"SELECT vote FROM application_votes")? == "up"
+        let _ = review_reply(mut db,review_click(a,"up",104)?,["31"],test_tracks())?
+        assert scalar(mut db,"SELECT cleared_vote FROM application_votes WHERE vote IS NULL")? == "up"
+        let _ = review_reply(mut db,review_click(a,"down",105)?,["31"],test_tracks())?
+        assert scalar(mut db,"SELECT vote FROM application_votes")? == "down"
+        assert scalar(mut db,"SELECT count(*) FROM application_events WHERE kind='vote_changed'")? == "3"
+    }
+}
+
+priv fn override_fields(choice: str, reason: str) -> str {
+    """
+        [{"component":{"type":21,"custom_id":"decision","value":"$choice"}},
+        {"component":{"type":4,"custom_id":"note","value":"$reason"}}]
+        """
+}
+
+@tag("postgres")
+test "gate, manager override, saved stale note and re-opened review cycle" {
+    provide { crypto.Unaudited, std.sys.Host, tls.Disabled } {
+        let (db, a) = test_database(review_fixture)?
+        defer { db.close() }
+        let settings = std.json.Value.parse(scalar(mut db,"SELECT document FROM application_settings")?)?
+        let card = review_card(a,settings,true,Map.new())
+        assert card.body.contains("Sprout") && card.body.contains("Priority queue") && card.body.contains("FrostBirch")
+        assert card.refresh > a.now && !card.body.contains("**Leaf**")
+        assert card.body.contains("odyssey_review:bell:") && !card.body.contains("odyssey_review:thread:")
+        let blocked = review_reply(mut db,review_click(a,"invite",101)?,["32"],test_tracks())?
+        assert reply_text(blocked).contains("3 more votes")
+        assert review_reply(mut db,review_click(a,"override",102)?,["32"],test_tracks())? is .Modal { .. }
+        let action = review_click(a,"override",103,override_fields("invite","Known player"))?
+        let _ = review_reply(mut db,action,["33"],test_tracks())?
+        assert scalar(mut db,"SELECT state FROM applications")? == "submitted"
+        let _ = review_reply(mut db,action,["32"],test_tracks())?
+        let _ = review_reply(mut db,action,["32"],test_tracks())?
+        assert scalar(mut db,"SELECT count(*) FROM application_events WHERE kind='decided' AND data->>'override'='true' AND data->>'override_reason'='Known player'")? == "1"
+        let b = application(mut db,a.id,test_tracks())? ?? fail NotFound {}
+        assert b.state == "accepted"
+        let stale = review_reply(mut db,review_click(a,"override",104,override_fields("reject","Check again"))?,["32"],test_tracks())?
+        assert reply_text(stale).contains("retry-override")
+        assert scalar(mut db,"SELECT note FROM application_review_inputs")? == "Check again"
+        let _ = db.simple_query("INSERT INTO application_votes(application_id,voter_id,vote) SELECT id,n::text,'up' FROM applications CROSS JOIN generate_series(31,38) n")?
+        let reopen = review_click(b,"reopen",105,r#"[{"component":{"type":4,"custom_id":"note","value":"New evidence"}}]"#)?
+        let _ = review_reply(mut db,reopen,["32"],test_tracks())?
+        let _ = review_reply(mut db,review_click(a,"up",106)?,["31"],test_tracks())?
+        let c = application(mut db,a.id,test_tracks())? ?? fail NotFound {}
+        assert c.review_cycle == 1 && c.state == "submitted" && c.decided == 0 && c.up == 0
+        assert reply_text(review_reply(mut db,review_click(c,"invite",107)?,["32"],test_tracks())?).contains("3 more votes")
+        let _ = review_reply(mut db,review_click(c,"up",108,"","31")?,["31"],test_tracks())?
+        assert scalar(mut db,"SELECT vote FROM application_votes WHERE voter_id='31'")? == "up"
+    }
+}
+
+@tag("postgres")
+test "priority queue and inviter confirmation survive loss of the reply and a reopened cycle" {
+    provide { crypto.Unaudited, std.sys.Host, tls.Disabled } {
+        let (db, a) = test_database(review_fixture)?
+        defer { db.close() }
+        let _ = review_reply(mut db,review_click(a,"override",101,override_fields("priority","Strong references"))?,["32"],test_tracks())?
+        let queued = application(mut db,a.id,test_tracks())? ?? fail NotFound {}
+        assert queued.lane == .Some("priority") && queued.state == "queued"
+        let action = review_click(queued,"invite",102)?
+        let _ = db.simple_query("ALTER TABLE application_events ADD CONSTRAINT stop_commit CHECK (kind<>'decided') NOT VALID")?
+        assert (try review_reply(mut db,action,["32"],test_tracks())).is_err()
+        let _ = db.simple_query("ALTER TABLE application_events DROP CONSTRAINT stop_commit")?
+        assert scalar(mut db,"SELECT state FROM applications")? == "queued"
+        let _ = review_reply(mut db,action,["32"],test_tracks())?
+        let _ = review_reply(mut db,action,["32"],test_tracks())?
+        assert scalar(mut db,"SELECT count(*) FROM application_events WHERE data->>'decision'='invite' AND data->>'override'='false'")? == "1"
+        let _ = db.simple_query("INSERT INTO application_outcomes(application_id,review_cycle,invite_message_id) SELECT id,0,'58' FROM applications")?
+        let invite = apply_click("test",104,[],"","29","56")?
+        invite.custom_id = "odyssey_outcome:${a.id}"
+        let job = ApplicationJob { interaction: invite, message: "57" }
+        let _ = review_reply(mut db,job,["33"],test_tracks())?
+        job.message = "58"
+        let _ = review_reply(mut db,job,["31"],test_tracks())?
+        assert scalar(mut db,"SELECT state FROM applications")? == "accepted"
+        let _ = review_reply(mut db,job,["33"],test_tracks())?
+        let _ = review_reply(mut db,job,["33"],test_tracks())?
+        assert scalar(mut db,"SELECT invite_sent_by FROM applications WHERE state='invited'")? == "29"
+        assert scalar(mut db,"SELECT count(*) FROM application_events WHERE kind='invite_sent'")? == "1"
+        let b = application(mut db,a.id,test_tracks())? ?? fail NotFound {}
+        let _ = review_reply(mut db,review_click(b,"reopen",105,r#"[{"component":{"type":4,"custom_id":"note","value":"Check status"}}]"#)?,["32"],test_tracks())?
+        let c = application(mut db,a.id,test_tracks())? ?? fail NotFound {}
+        let _ = review_reply(mut db,review_click(c,"override",106,override_fields("invite","Reconfirmed"))?,["32"],test_tracks())?
+        job.interaction = apply_click("test",107,[],"","29","56")?
+        job.interaction.custom_id = "odyssey_outcome:${a.id}"
+        let _ = review_reply(mut db,job,["33"],test_tracks())?
+        assert scalar(mut db,"SELECT state FROM applications")? == "accepted"
+    }
+}
+
+@tag("postgres")
+test "decline choices and reasons stay private unless the manager chooses to share" {
+    provide { crypto.Unaudited, std.sys.Host, tls.Disabled } {
+        let (db, a) = test_database(review_fixture)?
+        defer { db.close() }
+        let _ = db.simple_query("UPDATE application_settings SET document=jsonb_set(document,'{tracks,northbound,rules}','{\"reject\":{}}')")?
+        let dialog = review_reply(mut db,review_click(a,"reject",101)?,["32"],test_tracks())?
+        assert dialog is .Modal { .. }
+        let input = r#"[{"component":{"type":21,"custom_id":"reason","value":"Other"}},{"component":{"type":4,"custom_id":"note","value":"Ask next time"}},{"component":{"type":23,"custom_id":"share","value":false}}]"#
+        let submitted = review_click(a,"reject",102,input)?
+        let _ = review_reply(mut db,submitted,[],test_tracks())?
+        assert scalar(mut db,"SELECT state FROM applications")? == "submitted"
+        let _ = review_reply(mut db,submitted,["32"],test_tracks())?
+        let b = application(mut db,a.id,test_tracks())? ?? fail NotFound {}
+        assert b.state == "declined" && b.decline_reason == .Some("Other") && b.decline_note == .Some("Ask next time") && !b.decline_shared
+        assert !reply_text(application_progress(b,"60")).contains("Ask next time")
+    }
+}
+
+@tag("postgres")
+test "a game prefix controls invite and queue eligibility independently of the track key" {
+    provide { crypto.Unaudited, std.sys.Host, tls.Disabled } {
+        let (db, a) = test_database(review_fixture)?
+        defer { db.close() }
+        assert review_options(a,true).contains("priority")
+        a.route.prefix = ""
+        let choices = review_options(a,true)
+        assert choices.len() == 2 && choices.contains("accept") && !choices.contains("invite")
+        a.state = "accepted"
+        assert !allowed_change(a,"sent") && !allowed_change(a,"joined") && !allowed_change(a,"close")
+        assert reply_text(application_progress(a,"60")).contains("Welcome aboard!")
+    }
+}

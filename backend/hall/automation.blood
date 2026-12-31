@@ -1,0 +1,150 @@
+namespace hall
+
+priv const RECEIPT_KEY: str = "client_id=$1 AND destination=$2 AND idempotency_key=$3"
+
+priv layer ReleaseQueue(args: Vec<str>, nonce: str, message: BotMessage): BotQueue needs { std.sys.Net, std.sys.Poll, tls.Tls } {
+    fn claim(mut db: pg.Conn, lease_seconds: u64) -> Option<BotJob> fails { pg.Error } {
+        let key = scalar(mut db,"""
+            INSERT INTO automation_messages(client_id,destination,idempotency_key,request_sha256,channel_id)
+            VALUES($1,$2,$3,$4,$5) ON CONFLICT DO NOTHING RETURNING idempotency_key
+            """,args)?
+        if key.is_empty() { return .None }
+        .Some(BotJob { key, channel: args[4].clone(), nonce: nonce.clone(), once: true, attempt: 1, since_ms: 0 })
+    }
+
+    fn render(mut db: pg.Conn, job: BotJob) -> BotMessage fails { pg.Error } { message.clone() }
+
+    fn record(mut db: pg.Conn, job: BotJob, result: BotResult) fails { pg.Error } {
+        let guard = "$RECEIPT_KEY AND request_sha256=$4 AND channel_id=$5 AND message_id IS NULL AND verified_at IS NULL"
+        if result is .Delivered(id) {
+            let params = args.clone()
+            params.push(id.clone())
+            let _ = rows(mut db,"UPDATE automation_messages SET message_id=$6 WHERE $guard",params)?
+        } else if result is .Rejected {
+            let _ = rows(mut db,"DELETE FROM automation_messages WHERE $guard",args)?
+        }
+    }
+}
+
+priv fn api_error(status: u16) -> Response {
+    let code = match status {
+        400 => "invalid request", 401 => "authentication required", 403 => "access denied", 404 => "not found",
+        409 => "conflicting or uncertain delivery", 429 => "too many requests", _ => "upstream unavailable",
+    }
+    Response { status, body: "{\"error\":\"$code\"}" }
+}
+
+priv fn discord_object(rest: discord.Rest, path: str) -> std.json.Value
+    needs { discord.Transport, std.sys.Clock, std.sys.Random } fails { discord.Error } {
+    let res = rest.call(discord.Request { method: .Get, path: path.clone() })?
+    std.json.Value.parse(res.body) ?? fail discord.Error.Malformed
+}
+
+priv fn publishable(rest: discord.Rest, cfg: Config, channel: str, files: bool) -> bool
+    needs { discord.Transport, std.sys.Clock, std.sys.Random } fails { discord.Error } {
+    let room = cfg.room
+    let bot = cfg.application
+    let target = discord_object(rest,"/channels/$channel")?
+    if string(target,"guild_id") != room.guild || string(target,"id") != channel
+        || !(field(target,"type").as_u64() is .Some(0) | .Some(5)) || !field(target,"permission_overwrites").is_array() { return false }
+    let directory = Directory { bot: bot.clone() }
+    put_channel(mut directory,target)
+    for role in get(rest,"/guilds/${room.guild}/roles")? { put_role(mut directory,room,role) }
+    put_member(mut directory,discord_object(rest,"/guilds/${room.guild}/members/$bot")?)
+    let required = 1024u64 | 2048u64 | 65536u64 | (if files { 32768u64 } else { 0u64 })
+    directory.ignored == 0 && directory.info.contains(room.guild) && channel_permissions(directory,room.guild,channel) & required == required
+}
+
+priv fn read_attachment(url: str, expected: discord.File) -> bool needs { http.Client } {
+    if !url.starts_with("https://cdn.discordapp.com/attachments/") && !url.starts_with("https://media.discordapp.net/attachments/") { return false }
+    let req = http.ClientRequest.get(url).with_max_response_bytes(expected.bytes.len())
+    req.timeout = http.ClientTimeout { total_ms: 30000 }
+    let res = http.Client.execute(req) ?? return false
+    res.status == 200 && std.bytes.eq(res.body,expected.bytes)
+}
+
+priv fn verified(post: Release, actual: std.json.Value) -> bool needs { http.Client } {
+    let expected = std.json.Value.parse(post.body) ?? return false
+    if field(field(actual,"author"),"bot").as_bool() != .Some(true) || field(actual,"mention_everyone").as_bool() != .Some(false)
+        || string(actual,"content") != string(expected,"content") || number(actual,"flags") & 32772 != number(expected,"flags") { return false }
+    for key in ["mentions","mention_roles","embeds"] {
+        let list = field(actual,key)
+        if !list.is_array() || list.len() != 0 { return false }
+    }
+    let cards = field(actual,"components")
+    let attachments = field(actual,"attachments")
+    if !attachments.is_array() || attachments.len() > post.files.len() { return false }
+    if number(expected,"flags") == 4 { return cards.len() == 0 }
+    let card = cards.at(0) ?? return false
+    let want = field(expected,"components").at(0) ?? return false
+    let nodes = array(field(card,"components"))
+    let targets = array(field(want,"components"))
+    if cards.len() != 1 || number(card,"type") != 17 || field(card,"accent_color").as_u64() != field(want,"accent_color").as_u64()
+        || nodes.len() != targets.len() || (field(card,"spoiler").as_bool() ?? false) { return false }
+    let url = ""
+    for i in 0..nodes.len() {
+        let node = nodes[i]
+        if number(node,"type") != number(targets[i],"type") || (field(node,"spoiler").as_bool() ?? false) { return false }
+        match number(node,"type") {
+            10 => if string(node,"content") != string(targets[i],"content") { return false },
+            14 => if number(node,"spacing") != 1 || field(node,"divider").as_bool() != .Some(true) { return false },
+            13 => {
+                if post.files.is_empty() || string(node,"name") != post.files[0].name { return false }
+                url = string(field(node,"file"),"url")
+            },
+            _ => return false,
+        }
+    }
+    if post.files.is_empty() { return true }
+    for file in array(attachments) {
+        if string(file,"filename") != post.files[0].name || number(file,"flags") & 8 != 0 || !field(file,"description").is_null()
+            || string(file,"url") != url { return false }
+    }
+    read_attachment(url,post.files[0])
+}
+
+priv fn receipt(mut db: pg.Conn, rest: discord.Rest, cfg: Config, key: Vec<str>, channel: str, post: Option<Release>, dry: bool) -> Response
+    needs { std.sys.Net, std.sys.Poll, discord.Transport, http.Client, std.sys.Clock, std.sys.Random, tls.Tls } fails { pg.Error } {
+    let bot = cfg.application
+    let ids = "\"author_id\":\"$bot\",\"channel_id\":\"$channel\""
+    let sent = false
+    if post is .Some(payload) {
+        let allowed = publishable(rest,cfg,channel,!payload.files.is_empty()) ?? return api_error(502)
+        if !allowed { return api_error(403) }
+        if dry {
+            return Response { status: 200, body: "{$ids,\"dry_run\":true,\"request_sha256\":\"${payload.digest}\",\"payload\":${payload.body}}" }
+        }
+        let params = key.clone()
+        params.push(payload.digest.clone())
+        params.push(channel.clone())
+        let body = std.json.decode<Map<str,std.json.Value>>(payload.body) ?? return api_error(400)
+        let _ = body.remove("attachments")
+        let message = BotMessage { body: std.json.encode(body), files: payload.files.clone() }
+        let nonce = random_token()?[0..25].clone()
+        provide { ReleaseQueue(params,nonce,message) } {
+            sent = deliver_bot(mut db,rest,bot)?
+        }
+    }
+    let data = rows(mut db,"""
+        SELECT channel_id,request_sha256,message_id,to_json(verified_at)::text FROM automation_messages
+        WHERE $RECEIPT_KEY
+        """,key)?
+    if data.is_empty() { return api_error(if post.is_none() { 404 } else { 502 }) }
+    let row = data[0]
+    let id = row[2]
+    if row[0] != channel || (post is .Some(payload) && row[1] != payload.digest) { return api_error(409) }
+    if !snowflake(id) { return api_error(if sent { 502 } else { 409 }) }
+    let remote = discord_object(rest,"/channels/$channel/messages/$id") ?? return api_error(502)
+    if string(remote,"id") != id || string(remote,"channel_id") != channel || string(field(remote,"author"),"id") != bot
+        || !field(remote,"webhook_id").is_null() { return api_error(502) }
+    let result = "$ids,\"message_id\":\"$id\",\"message\":${remote.encode()}"
+    if post is .Some(payload) {
+        if !verified(payload,remote) { return api_error(502) }
+        let params = key.clone()
+        params.push(id.clone())
+        let _ = rows(mut db,"UPDATE automation_messages SET verified_at=now() WHERE $RECEIPT_KEY AND message_id=$4",params)?
+        return Response { status: if sent { 201 } else { 200 }, body: "{$result,\"reused\":${!sent},\"request_sha256\":\"${payload.digest}\"}" }
+    }
+    let timestamp = if row[3].is_empty() { "null" } else { row[3].clone() }
+    Response { status: 200, body: "{$result,\"verified_at\":$timestamp}" }
+}

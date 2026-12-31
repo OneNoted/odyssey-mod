@@ -1,0 +1,28 @@
+namespace hall
+
+priv const CHECK_TEXT: str = "Hall chat check"
+
+priv struct Probe {
+    queued: bool = false,
+    receipt: str = "",
+    echo: str = "",
+}
+
+priv fn confirmed(p: Probe) -> bool {
+    p.queued && snowflake(p.receipt) && p.echo == p.receipt
+}
+
+priv fn check_chat(rest: discord.Rest, cfg: Config) -> str needs { discord.Transport, std.sys.Clock, std.sys.Random } {
+    let hook = webhook(rest,cfg,cfg.check_channel) ?? return ""
+    let message = Post { event_id: "", channel: "check", username: cfg.brand.clone(), text: CHECK_TEXT, items: [] }
+    let job = Attempt { message, number: 1, expired: false, readback: false, space: "" }
+    if post(rest,hook,job,"") is .Delivered(id) { return id.clone() }
+    ""
+}
+
+priv fn check_echo(mut p: Probe, cfg: Config, data: std.json.Value) {
+    if !p.queued || confirmed(p) || string(data,"guild_id") != cfg.room.guild
+        || string(data,"channel_id") != cfg.check_channel || !snowflake(string(data,"webhook_id"))
+        || string(data,"content") != CHECK_TEXT { return }
+    p.echo = string(data,"id")
+}

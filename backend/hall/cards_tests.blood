@@ -1,0 +1,348 @@
+namespace hall
+
+priv fn deal_test_day(mut db: pg.Conn,b: Book,offset: u64) needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error, Malformed } {
+    let at = scalar(mut db,"SELECT ((now() AT TIME ZONE 'UTC')::date-$offset)::text||'T00:00:00Z'")?
+    let r = sample_roster("00",5)?
+    r.refreshed_at = at.clone()
+    let _ = record_roster(mut db,b,r)?
+    let _ = cards_on_roster(mut db,b,at)?
+}
+
+priv fn finish_test_day(mut db: pg.Conn,b: Book) needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+    let _ = db.simple_query("""
+        INSERT INTO gain(guild,account,home,joined,person,kind,amount,since,seen,for_cards)
+        SELECT guild,account,home,joined,'11',kind,CASE WHEN kind='guild_xp' THEN 1000000000 ELSE 1 END,seen,seen+interval '2 minutes',true FROM counter
+        """)?
+    let at = scalar(mut db,"SELECT (now() AT TIME ZONE 'UTC')::date::text||'T00:02:00Z'")?
+    let _ = cards_on_roster(mut db,b,at)?
+    let _ = cards_on_roster(mut db,b,at)?
+}
+
+@tag("postgres")
+test "One swap keeps the slot, replaces the ID and only rewards new play" {
+    provide { crypto.Unaudited, std.sys.Host, tls.Disabled } {
+        let (db, b) = test_database(test_book)?
+        defer { db.close() }
+        b.doc.root.fields.insert("cards",["on"])
+        b.doc.root.fields.insert("coins",["on"])
+        let _ = db.simple_query("ALTER TABLE card ALTER COLUMN id RESTART WITH 32")?
+        for n in [3u64,2,1] { deal_test_day(mut db,b,n)? }
+        let day = scalar(mut db,"SELECT (now() AT TIME ZONE 'UTC')::date")?
+        let r = sample_roster("00",5)?
+        r.refreshed_at = "${day}T00:00:00Z"
+        r.readings[0].stats.insert("world",2)
+        let _ = record_roster(mut db,b,r)?
+        let _ = cards_on_roster(mut db,b,r.refreshed_at)?
+        assert scalar(mut db,"SELECT count(*) FROM card")? == "12"
+        assert scalar(mut db,"SELECT count(*) FROM card WHERE slot=2 AND kind='raid'")? == "4"
+        let initial = array(field(std.json.Value.parse(me(mut db,b,"11")?)?,"quests"))
+        assert initial.len()==3
+        for c in initial { assert field(c,"can_swap").as_bool() ?? false }
+        let examples = v3_examples()?
+        let swap = array(field(examples,"client")).find({ f => string(f,"action") == "swap" }) ?? fail NotFound {}
+        let ack = progression_do(mut db,b,"11",swap)?
+        assert ack.contains("\"ok\":true") && progression_do(mut db,b,"11",swap)? == ack
+        let again = std.json.Value.parse(r#"{"type":"do","id":"again","action":"swap","card":"d41"}"#)?
+        assert progression_do(mut db,b,"11",again)?.contains("swap_already_used")
+        assert scalar(mut db,"SELECT count(*) FROM ledger")? == "0"
+        let fresh = array(field(std.json.Value.parse(me(mut db,b,"11")?)?,"quests"))
+        assert fresh.len()==3
+        for c in fresh { assert field(c,"can_swap").is_null() }
+        assert string(fresh[0],"id")=="d41" && string(fresh[1],"id")=="d44" && string(fresh[2],"id")=="d43"
+        assert string(fresh[1],"text")=="Finish a world event" && number(fresh[1],"done")==0
+        let _ = db.simple_query("UPDATE card_swap SET used_at='${day}T01:00Z'")?
+        finish_test_day(mut db,b)?
+        assert rows(mut db,"SELECT count(*),sum(coins) FROM ledger")?==[["2","20"]]
+        let _ = db.simple_query("""
+            INSERT INTO gain(guild,account,home,joined,person,kind,amount,since,seen,for_cards)
+              VALUES('60','$FIRST','$HOME',1,'11','world',1,'${day}T00:59Z','${day}T01:01Z',true),
+                    ('60','$FIRST','$HOME',1,'11','world',1,'${day}T01:01Z','${day}T01:03Z',true)
+            """)?
+        let _ = finish_cards(mut db,b,"${day}T01:01Z")?
+        assert scalar(mut db,"SELECT done FROM card_progress WHERE id=44")?=="0"
+        let _ = finish_cards(mut db,b,"${day}T01:03Z")?
+        assert rows(mut db,"SELECT key,coins FROM ledger ORDER BY key")?==[["card/41","10"],["card/43","10"],["card/44","10"]]
+        let moment = std.json.Value.parse(card_moment("d43","Explore a cave",10))?
+        assert array(field(examples,"server")).find_index({ f => same_json(f,moment) }).is_some()
+    }
+}
+
+@tag("postgres")
+test "Every daily quest pays its own reward and the wallet switch never repays a tick" {
+    provide { crypto.Unaudited, std.sys.Host, tls.Disabled } {
+        for coins in ["off","on"] {
+            let (db, b) = test_database(test_book)?
+            defer { db.close() }
+            b.doc.root.fields.insert("cards",["on"])
+            b.doc.root.fields.insert("coins",[coins.clone()])
+            deal_test_day(mut db,b,0)?
+            finish_test_day(mut db,b)?
+            let state = std.json.Value.parse(me(mut db,b,"11")?)?
+            assert field(state,"quests").len()==3
+            assert field(state,"cards").is_null() && field(state,"waiting").is_null() && field(state,"pay").is_null()
+            for q in array(field(state,"quests")) {
+                assert string(q,"kind")=="daily" && string(q,"ends_at").ends_with("T00:00:00Z")
+                if coins=="off" { assert string(q,"state")=="finished" && !q.encode().contains("coins") }
+                else { assert string(q,"state")=="paid" && number(q,"coins")==10 }
+            }
+            b.doc.root.fields.insert("coins",["on"])
+            let now = scalar(mut db,"SELECT now()")?
+            finish_cards(mut db,b,now)?
+            if coins=="off" {
+                let enabled = std.json.Value.parse(me(mut db,b,"11")?)?
+                for q in array(field(enabled,"quests")) {
+                    assert string(q,"state")=="finished" && !q.encode().contains("coins")
+                }
+            }
+            let total = if coins=="off" { "0" } else { "30" }
+            assert rows(mut db,"SELECT count(*),sum(coins) FROM ledger")?==[["3",total]]
+        }
+    }
+}
+
+@tag("postgres")
+test "A member with no visible activities can say hello even with levels off" {
+    provide { crypto.Unaudited, std.sys.Host, tls.Disabled } {
+        let (db, b) = test_database(test_book)?
+        defer { db.close() }
+        b.doc.root.fields.insert("levels",["off"])
+        b.doc.root.fields.insert("cards",["on"])
+        let now = scalar(mut db,"SELECT now()")?
+        cards_on_roster(mut db,b,now,[FIRST])?
+        assert rows(mut db,"SELECT label FROM card")? == [["Say hello"]]
+        settle_levels(mut db,b,"11",now)?
+        assert rows(mut db,"SELECT xp,coins FROM profile")? == [["0","0"]]
+        assert scalar(mut db,"SELECT count(*) FROM card WHERE finished")? == "1"
+    }
+}
+
+@tag("postgres")
+test "Guild XP instructions and counts use the same two significant digits" {
+    provide { crypto.Unaudited, std.sys.Host, tls.Disabled } {
+        for (median,goal,text) in [(953217123u64,950000000u64,"950M"),(1249000000,1200000000,"1.2B")] {
+            let (db, b) = test_database(test_book)?
+            defer { db.close() }
+            b.doc.root.fields.insert("cards",["on"])
+            let _ = db.simple_query("UPDATE rules SET doc=doc||jsonb_build_object('normal',$median)")?
+            deal_test_day(mut db,b,0)?
+            let state = std.json.Value.parse(me(mut db,b,"11")?)?
+            let card = array(field(state,"quests")).find({ c => string(c,"icon") == "guild" }) ?? fail NotFound {}
+            assert number(card,"goal")==goal && string(card,"text")=="Contribute $text guild XP"
+            assert scalar(mut db,"SELECT goal FROM card WHERE kind='guild_xp'")?=="$goal"
+        }
+    }
+}
+
+@tag("postgres")
+test "One person's accounts share card goals, progress and XP from the busier account" {
+    provide { crypto.Unaudited, std.sys.Host, tls.Disabled } {
+        let (db, b) = test_database(test_book)?
+        defer { db.close() }
+        b.doc.root.fields.insert("cards",["on"])
+        let _ = db.simple_query("INSERT INTO accounts VALUES('$SECOND','11','Gneiss',false,'2026-12-01T20:01:00Z')")?
+        for (minute,n) in [("00",0i64),("02",1),("04",2)] {
+            let r = sample_roster(minute,n)?
+            let alt = r.readings[0].clone()
+            alt.account = SECOND
+            alt.stats.insert("raid",n*3)
+            r.readings.push(move alt)
+            let player = r.players.get(FIRST) ?? fail NotFound {}
+            r.players.insert(SECOND.clone(),move player)
+            let _ = record_roster(mut db,b,r)?
+        }
+        assert rows(mut db,"SELECT person,amount FROM gain WHERE account='$SECOND' ORDER BY seen")? == [["","3"],["11","3"]]
+        settle_levels(mut db,b)?
+        assert scalar(mut db,"SELECT xp FROM profile WHERE person='11'")? == "190"
+        let _ = db.simple_query("DELETE FROM counter WHERE kind!='raid' OR account='$FIRST'; UPDATE counter SET seen='2026-12-02T00:00:00Z'")?
+        deal_cards(mut db,b,"2026-12-02T00:00:00Z",[FIRST,SECOND])?
+        assert rows(mut db,"SELECT person,kind,goal FROM card")? == [["11","raid","4"]]
+        let _ = db.simple_query("UPDATE gain SET card_day='2026-12-02' WHERE seen='2026-12-01T20:04:00Z'")?
+        assert scalar(mut db,"SELECT done FROM card_progress")? == "3"
+    }
+}
+
+@tag("postgres")
+test "A member who links after the deal gets cards on an unchanged roster without a gain" {
+    provide { crypto.Unaudited, std.sys.Host, tls.Disabled } {
+        let db = local_database()?
+        defer { db.close() }
+        let h = sample()
+        h.book = test_book(mut db)?
+        h.book.doc.root.fields.insert("cards",["on"])
+        let _ = db.simple_query("UPDATE identity_links SET linked_at='2026-12-01T20:01Z'")?
+        h.roster = sample_roster("00",50)?
+        progress_roster(mut db,mut h,sample_roster("00",50)?)?
+        assert scalar(mut db,"SELECT count(*) FROM card")?=="0"
+        for minute in ["02","04"] { progress_roster(mut db,mut h,sample_roster(minute,50)?)? }
+        assert scalar(mut db,"SELECT count(*) FROM gain")?=="0"
+        assert scalar(mut db,"SELECT count(*) FROM card WHERE person='11'")?=="3"
+    }
+}
+
+@tag("postgres")
+test "A fully covered reading across midnight never makes a zero card goal" {
+    provide { crypto.Unaudited, std.sys.Host, tls.Disabled } {
+        let (db, b) = test_database(test_book)?
+        defer { db.close() }
+        b.doc.root.fields.insert("cards",["on"])
+        let _ = db.simple_query("""
+            INSERT INTO accounts VALUES('$SECOND','11','Gneiss',false,'2025-01-01');
+            INSERT INTO counter VALUES('60','$SECOND','$OUTSIDE',1,'world',15,'2026-12-03T00:02Z');
+            INSERT INTO gain(guild,account,home,joined,person,kind,amount,covered,since,seen) VALUES
+              ('60','$FIRST','$HOME',1,'11','world',3,0,'2026-12-01T23:56Z','2026-12-01T23:58Z'),
+              ('60','$SECOND','$OUTSIDE',1,'11','world',3,3,'2026-12-01T23:56Z','2026-12-02T00:02Z')
+            """)?
+        deal_cards(mut db,b,"2026-12-03T00:02Z",[FIRST,SECOND],[FIRST])?
+        assert scalar(mut db,"SELECT goal FROM card")?=="3"
+        let _ = db.simple_query("UPDATE counter SET seen='2026-12-30T00:02Z'")?
+        deal_cards(mut db,b,"2026-12-30T00:02Z",[FIRST,SECOND],[FIRST])?
+        assert rows(mut db,"SELECT goal FROM card ORDER BY day")?==[["3"],["1"]]
+    }
+}
+
+@tag("postgres")
+test "A rejected deal leaves levels and chat running and retries on the next roster" {
+    provide { crypto.Unaudited, std.sys.Host, tls.Disabled } {
+        let db = local_database()?
+        defer { db.close() }
+        let svc = sandbox_service()?
+        let book = test_book(mut db)?
+        book.doc.root.fields.insert("cards",["on"])
+        apply_book(mut svc,move book)
+        svc.hall.peers[0].v3 = true
+        room_frame(mut db,mut svc,0,HI3)?
+        let _ = db.simple_query("ALTER TABLE card ADD CONSTRAINT bad_deal CHECK(kind!='raid')")?
+        let day = scalar(mut db,"SELECT (now() AT TIME ZONE 'UTC')::date")?
+        for (minute,n) in [("00",50i64),("02",51)] {
+            let r = sample_roster(minute,n)?
+            r.refreshed_at = "${day}T08:${minute}:00Z"
+            progress_roster(mut db,mut svc.hall,r)?
+        }
+        assert scalar(mut db,"SELECT count(*) FROM card")?=="0"
+        assert scalar(mut db,"SELECT xp FROM profile")?=="70"
+        room_frame(mut db,mut svc,0,r#"{"type":"say","id":"hello","text":"Hello"}"#)?
+        progress_chat(mut db,mut svc.hall)?
+        assert scalar(mut db,"SELECT count(*) FROM room_messages")?=="1"
+        let _ = db.simple_query("ALTER TABLE card DROP CONSTRAINT bad_deal")?
+        let retry = sample_roster("04",51)?
+        retry.refreshed_at = "${day}T08:04:00Z"
+        progress_roster(mut db,mut svc.hall,retry)?
+        assert scalar(mut db,"SELECT count(*) FROM card")?=="3"
+        assert scalar(mut db,"SELECT xp FROM profile")?=="70"
+    }
+}
+
+@tag("postgres")
+test "A rejected chat card preserves presence and another message can finish it" {
+    provide { crypto.Unaudited, std.sys.Host, tls.Disabled } {
+        let db = local_database()?
+        defer { db.close() }
+        let svc = sandbox_service()?
+        let book = test_book(mut db)?
+        book.doc.root.fields.insert("cards",["on"])
+        book.doc.root.fields.insert("coins",["on"])
+        let now = scalar(mut db,"SELECT now()")?
+        cards_on_roster(mut db,book,now,[FIRST])?
+        apply_book(mut svc,move book)
+        svc.hall.peers[0].v3 = true
+        room_frame(mut db,mut svc,0,HI3)?
+        let _ = db.simple_query("ALTER TABLE card ADD CONSTRAINT bad_chat CHECK(NOT finished)")?
+        room_frame(mut db,mut svc,0,r#"{"type":"say","id":"first","text":"Hello"}"#)?
+        progress_chat(mut db,mut svc.hall)?
+        assert rows(mut db,"SELECT xp,coins FROM profile")?==[["30","0"]]
+        let _ = db.simple_query("ALTER TABLE card DROP CONSTRAINT bad_chat")?
+        room_frame(mut db,mut svc,0,r#"{"type":"say","id":"second","text":"Hello again"}"#)?
+        progress_chat(mut db,mut svc.hall)?
+        assert rows(mut db,"SELECT xp,coins FROM profile")?==[["30","10"]]
+    }
+}
+
+@tag("postgres")
+test "Upgrading removes skipped and the payment bank without changing daily rewards" {
+    provide { crypto.Unaudited, std.sys.Host, tls.Disabled } {
+        let (db, b) = test_database(test_book)?
+        defer { db.close() }
+        b.doc.root.fields.insert("cards",["on"])
+        b.doc.root.fields.insert("coins",["on"])
+        let _ = db.simple_query("""
+            ALTER TABLE card ADD COLUMN paid_day date, ADD UNIQUE(guild,person,paid_day), ADD COLUMN skipped boolean NOT NULL DEFAULT false;
+            DROP VIEW card_progress;
+            CREATE VIEW card_progress AS SELECT *,0::numeric AS done FROM card;
+            UPDATE rules SET doc=doc #- '{cards,presence}'
+            """)?
+        let rates = settings<Branding>("../branding.toml")?.progression
+        install_levels(mut db,b,rates)?
+        install_levels(mut db,b,rates)?
+        assert scalar(mut db,"SELECT count(*) FROM pg_attribute WHERE attrelid='card'::regclass AND attname IN ('paid_day','skipped')")?=="0"
+        deal_test_day(mut db,b,0)?
+        finish_test_day(mut db,b)?
+        assert rows(mut db,"SELECT version,count(*),sum(coins) FROM ledger GROUP BY version")?==[["2","3","30"]]
+    }
+}
+
+@tag("postgres")
+test "Daily counts match v3 and a late linked account can still settle yesterday once" {
+    provide { crypto.Unaudited, std.sys.Host, tls.Disabled } {
+        let (db, b) = test_database(test_book)?
+        defer { db.close() }
+        b.doc.root.fields.insert("cards",["on"])
+        b.doc.root.fields.insert("coins",["on"])
+        let day = scalar(mut db,"SELECT (now() AT TIME ZONE 'UTC')::date")?
+        let at = "${day}T08:00:00Z"
+        let _ = db.simple_query("""
+            ALTER TABLE card ALTER COLUMN id RESTART WITH 41;
+            INSERT INTO counter VALUES('60','$FIRST','$HOME',1,'raid',3,'$at');
+            INSERT INTO gain(guild,account,home,joined,person,kind,amount,since,seen,for_cards)
+              VALUES('60','$FIRST','$HOME',1,'11','raid',2,'$at'::timestamptz-interval '2 days','$at'::timestamptz-interval '1 day',false),
+                    ('60','$FIRST','$HOME',1,'11','raid',1,'$at'::timestamptz-interval '2 minutes','$at',true)
+            """)?
+        cards_on_roster(mut db,b,at,[FIRST],[FIRST])?
+        let q = array(field(std.json.Value.parse(me(mut db,b,"11")?)?,"quests"))[0]
+        let example = array(field(v3_examples()?,"server")).find({ f => string(f,"type")=="me" }) ?? fail NotFound {}
+        let tomorrow = scalar(mut db,"SELECT (now() AT TIME ZONE 'UTC')::date+1")?
+        assert same_json(std.json.Value.parse(q.encode().replace(tomorrow,"2026-12-29"))?,array(field(example,"quests"))[0])
+        let _ = db.simple_query("""
+            UPDATE card SET day=day-1;
+            UPDATE counter SET seen=seen-interval '1 day';
+            INSERT INTO accounts VALUES('$SECOND','11','Gneiss',false,'2025-01-01'),('$FOURTH','11','Slate',false,'2025-01-01');
+            INSERT INTO counter VALUES('60','$SECOND','$HOME',1,'raid',8,'$at'),
+              ('60','$SECOND','$HOME',0,'raid',3,'$at'::timestamptz-interval '1 day'),
+              ('60','$FOURTH','$HOME',1,'raid',5,'$at'::timestamptz-interval '3 weeks');
+            UPDATE gain SET card_day=card_day-1;
+            INSERT INTO gain(guild,account,home,joined,person,kind,amount,since,seen,for_cards)
+              VALUES('60','$FIRST','$HOME',1,'11','raid',3,'$at'::timestamptz-interval '9 hours','$at'::timestamptz-interval '1 hour',true)
+            """)?
+        let late = array(field(std.json.Value.parse(me(mut db,b,"11")?)?,"quests"))[0]
+        assert string(late,"state")=="settling"
+        let _ = db.simple_query("UPDATE counter SET seen='$at' WHERE account='$FIRST'")?
+        assert field(std.json.Value.parse(me(mut db,b,"11")?)?,"quests").len()==0
+        for _ in 0..2 { cards_on_roster(mut db,b,at,[FIRST,SECOND],[FIRST,SECOND])? }
+        assert rows(mut db,"SELECT done,finished FROM card_progress ORDER BY day")?==[["4","t"],["0","f"]]
+        assert rows(mut db,"SELECT count(*),sum(coins) FROM ledger")?==[["1","10"]]
+    }
+}
+
+@tag("postgres")
+test "A started daily and a day without a spare refuse swaps" {
+    provide { crypto.Unaudited, std.sys.Host, tls.Disabled } {
+        let (db, b) = test_database(test_book)?
+        defer { db.close() }
+        b.doc.root.fields.insert("cards",["on"])
+        deal_test_day(mut db,b,0)?
+        let swap = std.json.Value.parse(r#"{"type":"do","id":"first","action":"swap","card":"d1"}"#)?
+        assert progression_do(mut db,b,"11",swap)?.contains("no_other_activity")
+        assert !me(mut db,b,"11")?.contains("can_swap")
+        let _ = db.simple_query("""
+            INSERT INTO card_swap(guild,person,day,kind,goal,label,icon)
+              SELECT guild,person,day,'world',1,'Finish a world event','world' FROM card WHERE id=1;
+            UPDATE card SET goal=5 WHERE id=1;
+            INSERT INTO gain(guild,account,home,joined,person,kind,amount,since,seen,card_day)
+              SELECT guild,'$FIRST','$HOME',1,person,kind,1,now()-interval '2 minutes',now(),day FROM card WHERE id=1
+            """)?
+        let again = std.json.Value.parse(r#"{"type":"do","id":"second","action":"swap","card":"d1"}"#)?
+        assert progression_do(mut db,b,"11",again)?.contains("already_started")
+        let cards = array(field(std.json.Value.parse(me(mut db,b,"11")?)?,"quests"))
+        assert field(cards[0],"can_swap").is_null() && (field(cards[1],"can_swap").as_bool() ?? false)
+        assert scalar(mut db,"SELECT count(*) FROM card_swap WHERE used_at IS NOT NULL")?=="0"
+    }
+}

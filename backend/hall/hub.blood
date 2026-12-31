@@ -1,0 +1,164 @@
+namespace hall
+
+priv fn settings_cid(svc: Service, actor: str) -> Option<discord.Cid> {
+    let .Some(secret) = svc.settings_key else { return .None }
+    .Some(discord.Cid.derive(secret.expose().to_owned(),"settings/${svc.config.room.guild}/$actor"))
+}
+
+priv fn settings_action(mut db: pg.Conn, mut svc: Service, i: discord.Interaction, permissions: u64, lower: Vec<str> = [], art: Option<str> = .None) -> discord.Reply
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { pg.Error } {
+    let expired = discord.Reply.Message { body: content("Reopen /settings."), ephemeral: true }
+    let actor = i.user.text()
+    let cid = settings_cid(svc,actor) ?? return expired
+    let manager = permissions & 40 != 0
+    let doc = svc.hall.book.doc.clone()
+    let pings = setting("pings") ?? return expired
+    if !can_edit(pings,i,manager,doc) {
+        return .Message { body: content("You need Manage Server, Administrator or a ping editor role."), ephemeral: true }
+    }
+    let p = Panel { cid, manager, admin: permissions & 8 != 0, lower: lower.clone(), revision: svc.hall.book.revision }
+    if i.kind == 2 { return .Message { body: screen(svc,p,"home"), ephemeral: true } }
+    if i.custom_id.starts_with("odyssey_settings:") && manager && owns(svc.config,.Applications) {
+        let legacy = i.custom_id.split_once(":") ?? return expired
+        let group = (legacy.after.split_once(":") ?? return expired).after.clone()
+        return application_setting(mut db,mut svc,p,i,"legacy",group)?
+    }
+    let .Some((1,"hub",payload)) = p.cid.open(i.custom_id) else { return expired }
+    let path = payload.split("/")
+    if path.len() != 4 { return expired }
+    if path[0] != "${p.revision}" { return .Update { body: screen(svc,p,"home","Settings changed. Review the latest values.") } }
+    p.index = std.num.parse_u64(path[1]) ?? return expired
+    let action = path[2]
+    let arg = path[3]
+    if manager && owns(svc.config,.Applications) && (action == "app" || action == "write") {
+        return application_setting(mut db,mut svc,p,i,action,arg)?
+    }
+    if manager && owns(svc.config,.Progression) && (action=="quests" || action=="qsave") {
+        return quest_setting(mut db,mut svc,p,i,action,arg)?
+    }
+    if manager && owns(svc.config,.Progression) && action.starts_with("shop") {
+        return shop_setting(mut db,mut svc,p,i,action,arg,art)?
+    }
+    if (action == "save" || action == "award") != (i.kind == 5) { return expired }
+    let value = if i.values.len() == 1 { i.values[0].clone() } else { "" }
+    if action == "jump" || action == "view" {
+        let topic = if action == "jump" { value.clone() } else { arg.clone() }
+        if topics(manager,false,svc.config.features).find_index({ t => t.value == topic }).is_none() { return expired }
+        if topic == "history" { return .Update { body: settings_history(mut db,svc,p)? } }
+        return .Update { body: screen(svc,p,topic) }
+    }
+    if manager && owns(svc.config,.Progression) {
+        if action=="scheduled" {
+            if one(doc.root,"events")!="on" { return applicant_note("Turn on Events first.") }
+            return scheduled(mut db,svc,p,i,arg)?
+        }
+        if action == "demo" {
+            let ns = svc.hall.book.space
+            let gift = if value=="gift" {
+                scalar(mut db,"SELECT item FROM $ns.offer WHERE guild=$1 AND available ORDER BY position,item LIMIT 1",[svc.hall.book.guild.clone()])?
+            } else { "" }
+            let rates = quest_rates(mut db,svc.hall.book)?
+            let notice = preview_game(mut svc,actor,value,gift,rates)
+            return .Update { body: screen(svc,p,"progression",notice) }
+        }
+        if action == "credits" { return .Update { body: review_awards(mut db,svc.hall.book,p)? } }
+        if action == "lookup" {
+            let input = discord.Component.input("id",.Short,true,"","h82 or e9",2,20)
+            return .Modal { custom_id: panel_id(p,"award"), title: "Review awards",
+                components: discord.components([discord.Component.label("History or event ID",input)]) ?? return expired }
+        }
+        if action == "award" || action == "payout" {
+            let target = value.clone()
+            if action == "award" {
+                let fields = popup_fields(i.components) ?? return expired
+                target = string(fields.get_view("id") ?? return expired,"value").trim()
+            }
+            if !(target.starts_with("h") || target.starts_with("e")) || !snowflake(target[1..]) {
+                return applicant_note("Use a history ID like h82 or an event ID like e9.")
+            }
+            p.index = 0
+            return .Update { body: confirm_awards(mut db,svc.hall.book,p,target)? }
+        }
+        if action == "preview" { return .Update { body: confirm_awards(mut db,svc.hall.book,p,arg)? } }
+        if action == "reverse" {
+            let changed = reverse_awards(mut db,svc.hall.book,arg,actor,"Reversed ${award_name(arg)}",p.index)?
+            for row in changed {
+                if svc.hall.peers.find_index({ peer => peer.v3 && peer.access.person==row[0] }) is .Some(i) {
+                    let state = me(mut db,svc.hall.book,row[0],svc.hall.peers[i].access)?
+                    send_person(mut svc.hall,row[0],state)
+                }
+            }
+            let count = if changed.is_empty() { "0" } else { changed[0][1].clone() }
+            let noun = if count=="1" { "award" } else { "awards" }
+            return .Update { body: screen(svc,p,"progression","Reversed $count $noun. Levels stay the same.") }
+        }
+    }
+    if action == "undo" { return .Update { body: undo_latest(mut db,mut svc,p,i)? } }
+    if action == "retry" {
+        let draft = svc.drafts.get(actor) ?? return expired
+        if draft.expires <= tick() || draft.revision != p.revision || draft.index != p.index { return expired }
+        if draft.key.starts_with("question:") && manager && owns(svc.config,.Applications) {
+            return app_modal(p,question_fields(draft.key[9..].clone(),.None),draft.inputs)
+        }
+        if draft.key.starts_with("app:") && manager && owns(svc.config,.Applications) {
+            for group in application_groups(svc,doc.applications ?? return expired,draft.key[4..]) {
+                if draft.key=="app:${group.id}" { return app_modal(p,group,draft.inputs) }
+            }
+        }
+        return edit_form(p,draft.inputs,draft.key)
+    }
+    if action == "add" {
+        let problem = role_problem(svc.hall.directory,svc.hall.book.guild,value)
+        if !problem.is_empty() { return .Update { body: screen(svc,p,"pings",problem) } }
+        p.index = doc.pings.len()
+        let ping = Values {}
+        ping.fields.insert("role",[value])
+        return edit_form(p,ping)
+    }
+    let key = "pings"
+    if action == "set" {
+        let s = setting(arg) ?? return expired
+        if !can_edit(s,i,manager,doc) || s.kind is .Pings || s.kind is .Applications { return expired }
+        if s.topic == "guests" && !owns(svc.config,.Guests) { return expired }
+        if typed(s) { return edit_form(p,doc.root,arg) }
+        if s.topic == "audit" && !owns(svc.config,.Audit) { return expired }
+        let items = i.values.clone()
+        if s.kind is .Ignored {
+            if !snowflake(value) { return expired }
+            items = values(doc.root,arg)
+            filter_item(mut items,value,!items.contains(value))
+        }
+        if s.kind is .Switch {
+            let v = if s.topic == "ping" { doc.pings.get_cloned(p.index) ?? return expired } else { doc.root.clone() }
+            items = [if one(v,arg) == "on" { "off" } else { "on" }]
+        }
+        if s.topic == "ping" {
+            if p.index >= doc.pings.len() { return expired }
+            doc.pings[p.index].fields.insert(arg.clone(),items)
+        } else {
+            key = arg.clone()
+            doc.root.fields.insert(key.clone(),items)
+        }
+    } else if action == "save" && !snowflake(arg) {
+        let s = setting(arg) ?? return expired
+        if !typed(s) || s.topic == "ping" || !can_edit(s,i,manager,doc) { return expired }
+        key = arg.clone()
+        submitted(mut doc.root,i,key)
+    } else if action == "save" {
+        if p.index == doc.pings.len() {
+            let v = Values {}
+            v.fields.insert("role",[arg.clone()])
+            doc.pings.push(v)
+        }
+        if p.index >= doc.pings.len() || one(doc.pings[p.index],"role") != arg { return expired }
+        submitted(mut doc.pings[p.index],i)
+    } else {
+        if action == "choose" { p.index = std.num.parse_u64(value) ?? return expired }
+        if p.index >= doc.pings.len() { return expired }
+        if action == "choose" { return .Update { body: screen(svc,p,"ping") } }
+        if action == "edit" { return edit_form(p,doc.pings[p.index]) }
+        if action != "remove" { return expired }
+        let _ = doc.pings.remove(p.index) ?? return expired
+    }
+    .Update { body: save_settings(mut db,mut svc,p,i,doc,key,action == "save")? }
+}

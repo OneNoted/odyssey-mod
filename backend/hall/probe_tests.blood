@@ -1,0 +1,64 @@
+namespace hall
+
+test "no private route falls under a public prefix" {
+    let public: Vec<str> = ["/api","/auth","/link"]
+    for prefix in public {
+        for (path,_) in INTERNAL_ROUTES {
+            assert path != prefix && !path.starts_with("$prefix/")
+        }
+    }
+}
+
+@tag("postgres")
+test "a standby never probes and the leader must see its webhook receipt on the gateway in either order" {
+    provide { crypto.Unaudited, std.sys.Host, tls.Disabled, discord.Offline } {
+        let (db, _) = test_database(fixture)?
+        defer { db.close() }
+        let rest = test_bot()?
+        defer rest.close()
+        let (poll, bus) = test_bus()?
+        defer close_test_bus(mut poll,move bus)?
+        let svc = sandbox_service()?
+        svc.config.eco = "81"
+        svc.config.check_channel = "80"
+        assert !valid_channels(svc.config)
+        svc.config.check_channel = "82"
+        assert valid_channels(svc.config)
+        svc.leading = false
+        assert routed(mut db,mut svc,"/health/standby")?.status == 200
+        assert routed(mut db,mut svc,"/health/chat")?.status == 503
+        svc.leading = true
+        assert routed(mut db,mut svc,"/health/standby")?.status == 503
+        for lane in ["bridge","eco"] {
+            let channel = if lane == "eco" { "81" } else { "80" }
+            let route = Route { channel: channel.clone(), owned: ["55"], url: std.Redacted.new("local") }
+            gateway_update(mut db,mut svc,bus,.Hook { lane: lane.clone(), channel, route: .Some(route) })?
+        }
+        svc.live.commands.at = std.u64.MAX
+        let due = Timers { roster: std.u64.MAX, presentation: std.u64.MAX, cleanup: std.u64.MAX, heartbeat: std.u64.MAX }
+        let sockets: Vec<Socket> = []
+        work(mut db,mut svc,mut due,bus,mut sockets)?
+        assert bus.refresh.try_recv() is .Ok(.Check)
+        discord.Fake.reply(200,r#"[{"type":1,"id":"57","channel_id":"82","token":"fake","application_id":"90"}]"#)
+        discord.Fake.reply(200,r#"{"id":"731"}"#)
+        let id = check_chat(rest,svc.config)
+        assert id == "731"
+        assert routed(mut db,mut svc,"/health/ready")?.status == 200
+        let event = discord.Event.Dispatch { kind: "MESSAGE_CREATE", seq: 1, arrived_ns: std.sys.Clock.now(),
+            data: r#"{"guild_id":"60","channel_id":"82","webhook_id":"57","content":"Hall chat check","id":"731"}"# }
+        for order in [true,false] {
+            svc.live.probe = Probe { queued: true }
+            if order { gateway_update(mut db,mut svc,bus,.Checked(id.clone()))? }
+            else { dispatch(mut db,mut svc,bus,event)? }
+            assert routed(mut db,mut svc,"/health/chat")?.status == 503
+            if order { dispatch(mut db,mut svc,bus,event)? }
+            else { gateway_update(mut db,mut svc,bus,.Checked(id.clone()))? }
+            assert routed(mut db,mut svc,"/health/chat")?.status == 200
+            svc.live.probe.receipt = "732"
+            assert routed(mut db,mut svc,"/health/chat")?.status == 503
+        }
+        work(mut db,mut svc,mut due,bus,mut sockets)?
+        assert bus.refresh.len() == 0
+        assert scalar(mut db,"SELECT count(*) FROM bridge_events")? == "0"
+    }
+}

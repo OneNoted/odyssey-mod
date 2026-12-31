@@ -1,0 +1,117 @@
+namespace hall
+
+priv struct ApplicationCard { body: str, overflow: Vec<str>, refresh: u64 = 0 }
+
+priv fn vote_emoji(settings: std.json.Value, op: str) -> discord.Emoji {
+    let v = field(field(settings,"vote_emoji"),op)
+    if v.get_view("custom") is .Some(icon) {
+        if (try std.json.decode<discord.Emoji>(icon.encode())) is .Ok(e) { return e.clone() }
+    }
+    discord.Emoji { name: field(v,"unicode").as_str() ?? if op == "up" { "⬆️" } else { "⬇️" } }
+}
+
+priv fn review_menu(a: GuildApplication) -> discord.Component {
+    let actions: Vec<discord.Component> = []
+    if a.state == "submitted" || a.state == "queued" {
+        actions.push(discord.Component.action(review_id(a,"override"),"Decide anyway"))
+    }
+    for (op,label) in [("reopen","Reopen"),("sent","Mark invite sent"),("joined","Mark joined"),("close","Close unclaimed invite")] {
+        if allowed_change(a,op) { actions.push(discord.Component.action(review_id(a,op),label)) }
+    }
+    actions.push(discord.Component.action(review_id(a,"voters"),"Who voted"))
+    let help = discord.Component.button(review_id(a,"help"),"Rules",2,false,.Some(discord.Emoji { name: "❓" }))
+    let tools: Vec<discord.Component> = [discord.Component.button(review_id(a,"bell"),"Pings",2,false,.Some(discord.Emoji { name: "🔔" })),help]
+    if a.applicant_thread_id.is_some() { tools.push(discord.Component.button(review_id(a,"thread"),"Applicant thread ↗",2,false)) }
+    tools.push(discord.Component.overflow(actions))
+    discord.Component.row(tools)
+}
+
+priv fn review_status(a: GuildApplication) -> str {
+    let status = match a.state {
+        "declined" => "Declined", "withdrawn" => "Withdrawn", "expired" => "Expired", "joined" => "Joined",
+        "accepted" => if a.route.prefix.is_empty() { "Accepted" } else { "Approved for invite" },
+        "invited" => "Invite sent", "queued" => if a.lane == .Some("priority") { "Priority queue" } else { "Guild queue" },
+        _ => return "",
+    }
+    let text = "**$status**"
+    if a.decided_by is .Some(who) { text.push(" by <@$who>") }
+    if a.state == "declined" {
+        if a.decline_reason is .Some(reason) { text.push("\n${literal_answer(reason)}") }
+        if a.decline_note is .Some(note) { text.push("\n${literal_answer(note)}") }
+    }
+    if a.role_grant_error is .Some(problem) { text.push("\n⚠️ ${literal_answer(bounded(problem,160,1))}") }
+    text
+}
+
+priv fn review_card(a: GuildApplication, settings: std.json.Value, queue: bool, emoji: Map<str,str>) -> ApplicationCard {
+    let person = a.discord_user_id
+    let name = a.minecraft_username ?? "Unknown"
+    let ign = literal_answer(bounded(name,32,1))
+    let player = if valid_ign(name) && name.len() >= 3 { "[$ign](https://wynncraft.com/stats/player/$name) ${emoji.get("link") ?? "🔗"}" } else { ign.clone() }
+    let display = literal_answer(bounded(a.member_display_name ?? "Unavailable",32,1))
+    let avatar = a.member_avatar ?? "https://cdn.discordapp.com/embed/avatars/${((std.num.parse_u64(person) ?? 0) >> 22)%6}.png"
+    let title = "## $ign wants to join ${a.route.name}"
+    let details = "**Display name**  $display\n**User**  <@$person>\n**User ID**  $person\n**Wynncraft**  $player"
+    if a.member_left { details.push("\n⚠️ Left the server") }
+    let parts: Vec<discord.Component> = []
+    let ping = string(field(settings,"staff_roles"),"new_application_ping")
+    let announce = a.staff_message_id.is_none() && a.state == "submitted" && snowflake(ping)
+    if announce { parts.push(discord.Component.text("<@&$ping>")) }
+    parts.push(discord.Component.section([discord.Component.text(title),discord.Component.text(details)],discord.Component.thumbnail(avatar)))
+    let info = ""
+    if a.player_card_filename is .Some(file) && a.player_card_attachment.is_some() {
+        parts.push(discord.Component.gallery(["attachment://$file"]))
+    } else {
+        info = if a.profile is .Some(p) {
+            let problem = player_problem(p)
+            if problem.is_empty() { "See the review thread for the player’s stats." } else { "⚠️ $problem" }
+        } else { "Checking Wynncraft…" }
+        parts.push(discord.Component.text(info))
+    }
+    let tail: Vec<discord.Component> = [discord.Component.separator(true)]
+    let status = review_status(a)
+    if !status.is_empty() { tail.push(discord.Component.text(status)) }
+    let refresh: u64 = 0
+    let waits = ""
+    let options = review_options(a,queue)
+    if !options.is_empty() {
+        let votes: Vec<discord.Component> = []
+        for (op,n) in [("up",a.up),("down",a.down)] {
+            votes.push(discord.Component.button(review_id(a,op),"$n",2,false,.Some(vote_emoji(settings,op))))
+        }
+        tail.push(discord.Component.row(votes))
+        let actions: Vec<discord.Component> = []
+        let lanes: Vec<discord.Component> = []
+        for op in options {
+            let rule = decision_rule(settings,a,op) ?? continue
+            let gate = review_gate(a,op,rule)
+            let needed = gate_text(gate)
+            let label = decision_name(op)
+            if !needed.is_empty() { waits.push("-# ⏳ $label needs $needed.\n") }
+            if gate.opens > 0 && (refresh == 0 || gate.opens < refresh) { refresh = gate.opens }
+            if op == "priority" || op == "guild" {
+                lanes.push(discord.Component.button(review_id(a,op),label,2,!needed.is_empty()))
+            } else {
+                let icon = discord.Emoji { name: if op == "reject" { "👎" } else { "🎫" } }
+                actions.push(discord.Component.button(review_id(a,op),label,if op == "reject" { 4 } else { 3 },!needed.is_empty(),.Some(icon)))
+            }
+        }
+        if !waits.is_empty() { tail.push(discord.Component.text(waits.trim())) }
+        if !actions.is_empty() { tail.push(discord.Component.row(actions)) }
+        if !lanes.is_empty() { tail.push(discord.Component.row(lanes)) }
+    }
+    tail.push(review_menu(a))
+    let used = std.utf16.utf8_to_utf16("$title$details$info$status$waits").len()
+    let pages = answer_pages(a,3910u64.saturating_sub(used))
+    let first = pages.remove(0) ?? ""
+    if !first.is_empty() { parts.push(discord.Component.separator(true))
+        parts.push(discord.Component.text(first)) }
+    if !pages.is_empty() { parts.push(discord.Component.text("-# Answers continue in the review thread.")) }
+    parts.append_move(move tail)
+    let body = application_card(parts,application_color(a))
+    if a.player_card_filename is .Some(file) && a.player_card_attachment is .Some(id) && snowflake(id) {
+        body = "{\"attachments\":[{\"id\":\"$id\",\"filename\":${std.json.encode(file)}}],${body[1..]}"
+    }
+    if announce { body = "{\"allowed_mentions\":{\"parse\":[],\"roles\":[\"$ping\"]},${body[1..]}" }
+    ApplicationCard { body, overflow: pages, refresh }
+}

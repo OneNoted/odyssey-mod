@@ -1,0 +1,57 @@
+namespace hall;
+
+priv fn next_call(server: std.os.Fd, mut held: Vec<std.os.Fd>, reply: bool) -> str
+    needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError, NotFound, Malformed } {
+    for _ in 0u64..2500 {
+        let fd = std.sys.Net.accept_nonblocking(server) ?? {
+            std.sys.Clock.sleep(std.time.millis(1))
+            continue
+        }
+        errdefer std.sys.Net.close_quiet(move fd)
+        std.sys.Net.set_nonblocking(fd,false)?
+        let data = std.bytes.Bytes.new()
+        let _ = std.sys.Net.recv(fd,mut data)?
+        let line = std.bytes.to_str(data.view_of())?.lines()[0].clone()
+        if reply { std.sys.Net.send(fd,"HTTP/1.1 204 No Content\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")? }
+        held.push_linear(move fd)
+        return line
+    }
+    fail NotFound {}
+}
+
+test "a stalled upload never holds another person's answer" {
+    provide { std.sys.Host, tls.Disabled, std.tasks.PoolTasks } {
+        let server = std.sys.Net.listen(std.sys.SocketAddr.localhost(0),std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move server)
+        std.sys.Net.set_nonblocking(server,true)?
+        let port = std.sys.Net.local_port(server)?
+        let rest = discord.Rest.loopback(discord.Id.from_str("60")?,discord.Id.from_str("99")?,port)
+        defer rest.close()
+        let (poll, bus) = test_bus(.Some(port))?
+        defer close_test_bus(mut poll,move bus)?
+        let held = Vec.new_linear<std.os.Fd>()
+        defer { held.drain_with { move fd: std.os.Fd => std.sys.Net.close_quiet(move fd) } }
+        let jobs: Vec<ResponseJob> = []
+        for (id,attachment) in [("1","code"),("2","")] {
+            let raw = "{\"type\":3,\"id\":\"$id\",\"application_id\":\"99\",\"guild_id\":\"60\",\"member\":{\"user\":{\"id\":\"1\"},\"roles\":[]},\"token\":\"t$id\",\"data\":{\"custom_id\":\"x\"}}"
+            jobs.push(ResponseJob { interaction: discord.parse_interaction(raw,std.sys.Clock.now())?, body: content("Here"), attachment: attachment.clone() })
+        }
+        let seen: Vec<str> = []
+        scope {
+            let a = fork { reply_worker(bus,rest) }
+            let b = fork { upload_worker(bus,rest) }
+            for job in jobs {
+                let _ = bus.responses.try_send(job.clone())
+                seen.push(next_call(server,mut held,true) ?? "nothing")
+                if !job.attachment.is_empty() { seen.push(next_call(server,mut held,false) ?? "nothing") }
+            }
+            bus.stop.store(true,.Release)
+            std.tasks.scope_token().cancel()
+            std.tasks.Task.cancel(move a)
+            std.tasks.Task.cancel(move b)
+        }
+        assert seen == ["POST /api/v10/interactions/1/t1/callback HTTP/1.1",
+            "PATCH /api/v10/webhooks/99/t1/messages/@original HTTP/1.1",
+            "POST /api/v10/interactions/2/t2/callback HTTP/1.1"]
+    }
+}

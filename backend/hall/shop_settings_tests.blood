@@ -1,0 +1,190 @@
+namespace hall
+
+@tag("postgres")
+test "A manager lists a hidden item, sets limits and reorders its section" {
+    provide { crypto.Unaudited, std.sys.Host, tls.Disabled } {
+        let (db, svc) = test_database(event_service)?
+        defer { db.close() }
+        svc.hall.book.doc.root.fields.insert("shop",["on"])
+        let hub = signed(svc,"shop")
+        let menu = press(mut db,mut svc,hub)?
+        assert menu.contains("Add an item") && !menu.contains("Lines")
+        let add = signed(svc,"shopadd")
+        assert !press(mut db,mut svc,add,["line"])?.contains("Item name")
+        assert !press(mut db,mut svc,add,["name"],"","1","0")?.contains("Item name")
+        let form = std.json.Value.parse(press(mut db,mut svc,add,["name"])?)?
+        let save = string(form,"custom_id")
+        let details = popup_text([("label","Dawn"),("price","90"),("style","#ffaa88 #ff7766")])
+        assert press(mut db,mut svc,save,[],details)?.contains("Hidden")
+        assert press(mut db,mut svc,save,[],details)?.contains("Settings changed")
+        let id = scalar(mut db,"SELECT item FROM shop_item")?
+        let b = svc.hall.book.clone()
+        assert !progression_list(mut db,b,"11","/api/v3/shop","")?.contains("Dawn")
+        let limits = signed(svc,"shoplimit",id)
+        assert press(mut db,mut svc,limits,[],popup_text([("position","3"),("copies","5"),("ends","Tomorrow 21:00")]))?.contains("5 copies")
+        let show = signed(svc,"shopshow",id)
+        assert press(mut db,mut svc,show)?.contains("Listed")
+        let rename = signed(svc,"shoprename","name")
+        assert press(mut db,mut svc,rename,[],popup_text([("label","Colors"),("position","1")]))?.contains("Dawn")
+        let item = signed(svc,"shopitem")
+        assert press(mut db,mut svc,item,[id.clone()])?.contains("#ffaa88")
+        let page = progression_list(mut db,b,"11","/api/v3/shop","")?
+        assert page.contains("Colors") && page.contains("Dawn") && page.contains("remaining") && page.contains("ends_at")
+        let edit = signed(svc,"shopsave",id)
+        assert press(mut db,mut svc,edit,[],details.replace("90","125"))?.contains("125")
+        assert rows(mut db,"SELECT revision,price,copies,position FROM shop_item")?==[["4","125","5","3"]]
+        let hide = signed(svc,"shopshow",id)
+        assert press(mut db,mut svc,hide)?.contains("Hidden")
+        assert !progression_list(mut db,b,"11","/api/v3/shop","")?.contains("Dawn")
+        assert scalar(mut db,"SELECT count(*) FROM history WHERE key LIKE 'catalogue/%'")?=="6"
+    }
+}
+
+@tag("postgres")
+test "A manager can reach all 200 items without sending a growing menu" {
+    provide { crypto.Unaudited, std.sys.Host, tls.Disabled } {
+        let (db, svc) = test_database(event_service)?
+        defer { db.close() }
+        let _ = db.simple_query("""
+            INSERT INTO shop_item(guild,item,slot,label,price,style,position)
+            SELECT '60','hat-'||n,'title','Hat '||n,10,jsonb_build_object('text','Hat '||n),n FROM generate_series(1,200) n
+            """)?
+        let progression = signed(svc,"view","progression")
+        assert press(mut db,mut svc,progression)?.contains("Shop")
+        for index in [0u64,10u64,190u64] {
+            let page = signed(svc,"shop","","1",index)
+            let body = press(mut db,mut svc,page)?
+            assert body.contains("**Hat ${index+1}**") && body.contains("**Hat ${index+10}**")
+            assert !body.contains("**Hat ${index+11}**")
+            assert body.contains("Previous")==(index!=0) && body.contains("Next")==(index!=190)
+        }
+    }
+}
+
+@tag("postgres")
+test "A manager can prepare a title while the shop is closed and cannot set a limit below sales" {
+    provide { crypto.Unaudited, std.sys.Host, tls.Disabled } {
+        let (db, svc) = test_database(event_service)?
+        defer { db.close() }
+        let add = signed(svc,"shopadd")
+        let form = std.json.Value.parse(press(mut db,mut svc,add,["title"])?)?
+        let save = string(form,"custom_id")
+        let details = popup_text([("label","Light"),("price","125"),("style","First Light")])
+        assert press(mut db,mut svc,save,[],details.replace("125","0"))?.contains("Choose a price")
+        assert press(mut db,mut svc,save,[],details)?.contains("First Light")
+        assert scalar(mut db,"SELECT style->>'text' FROM shop_item")?=="First Light"
+        let id = scalar(mut db,"UPDATE shop_item SET sold=4 RETURNING item")?
+        let limits = signed(svc,"shoplimit",id)
+        let sale = popup_text([("position","2"),("copies","3"),("ends","")])
+        assert press(mut db,mut svc,limits,[],sale)?.contains("copy limit")
+        assert press(mut db,mut svc,limits,[],sale.replace("3","4"))?.contains("4 copies")
+        let clear = signed(svc,"shoplimit",id)
+        assert press(mut db,mut svc,clear,[],popup_text([("position","2"),("copies",""),("ends","")]))?.contains("Unlimited")
+        assert scalar(mut db,"SELECT copies IS NULL AND ends IS NULL FROM shop_item")?=="t"
+        assert shop_style("line","#010203").is_none() && shop_style("accent","#ffaa00 #123456").is_some()
+        assert shop_style("name","#12345").is_none() && shop_style("accent","#222222 #333333 #444444").is_none()
+    }
+}
+
+test "Frames and badges accept only still 12 or 24 pixel squares and keep the exact RGBA pixels" {
+    let pixels = Vec.filled<u8>(24*24*4,180)
+    pixels[0] = 100
+    pixels[3] = 0
+    let png = image.png_encode(image.Image { w: 24, h: 24, pixels: pixels.clone() })?
+    let style = std.json.Value.parse(shop_pixels(png) ?? fail NotFound {})?
+    assert number(style,"width")==24 && number(style,"height")==24
+    assert std.enc.base64_decode_vec(string(style,"art"),.Standard)?==pixels
+    for (w,h) in [(8u32,8u32),(12u32,24u32),(24u32,12u32),(16u32,16u32),(32u32,32u32)] {
+        let wrong = image.Image { w,h,pixels: Vec.filled<u8>(w.to_u64()*h.to_u64()*4,0) }
+        assert shop_pixels(image.png_encode(wrong)?).is_none()
+    }
+    let large = png.clone()
+    while large.len()<32769 { large.push(0) }
+    assert shop_pixels(large).is_none()
+    let animated = std.enc.base64_decode_vec("iVBORw0KGgoAAAANSUhEUgAAAAwAAAAMCAYAAABWdVznAAAACGFjVEwAAAACAAAAAPONk3AAAAAaZmNUTAAAAAAAAAAMAAAADAAAAAAAAAAAAAEACgAAkVrS4wAAABNJREFUeJxj+E8iYBjVMKoBOwAAE2k933kBTSUAAAAaZmNUTAAAAAEAAAAMAAAADAAAAAAAAAAAAAEACgAACik4NwAAABdmZEFUAAAAAnicY8gjETCMahjVgB0AAE/w94HLeugGAAAAAElFTkSuQmCC",.Standard)?
+    assert image.png_decode(animated,image.Caps.default(),.Libpng)?.w==12
+    assert shop_pixels(animated).is_none()
+}
+
+@tag("postgres")
+test "A signed shop form accepts only its own attachment and rechecks the settings when it arrives" {
+    provide { crypto.Unaudited, std.sys.Host, tls.Disabled, discord.Offline, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let (db, svc) = test_database(event_service)?
+        defer { db.close() }
+        let add = signed(svc,"shopadd")
+        let menu = signed(svc,"shop")
+        let page = press(mut db,mut svc,menu)?
+        assert !page.contains("Frames") && !page.contains("Badges") && !page.contains("Lines")
+        for slot in ["frame","badge","line"] { assert !press(mut db,mut svc,add,[slot.clone()])?.contains("Item name") }
+        let _ = db.simple_query("""
+            INSERT INTO shop_item(guild,item,slot,label,price,style,position,hidden)
+            VALUES('60','sample','frame','Sample',10,'{}',1,true)
+            """)?
+        let open = signed(svc,"shopedit","sample")
+        let form = std.json.Value.parse(press(mut db,mut svc,open)?)?
+        assert form.encode().contains("32 KiB") && form.encode().contains("inner 8 × 8")
+        let save = string(form,"custom_id")
+        let shop = field(field(v3_examples()?,"https"),"GET /api/v3/shop")
+        let ring = array(field(shop,"items")).find({ item => string(item,"id")=="frame-ring" }) ?? fail NotFound {}
+        let example = field(ring,"style")
+        assert number(example,"width")==12 && number(example,"height")==12
+        let pixels = std.enc.base64_decode_vec(string(example,"art"),.Standard)?
+        let png = image.png_encode(image.Image { w: 12,h: 12,pixels })?
+        let raw = """
+            {"type":5,"id":"2","token":"fake","application_id":"90","guild_id":"60","message":{"id":"5"},
+             "member":{"user":{"id":"1"},"roles":[],"permissions":"32"},
+             "data":{"custom_id":"$save","components":[
+               {"type":18,"component":{"type":4,"custom_id":"label","value":"Sun"}},
+               {"type":18,"component":{"type":4,"custom_id":"price","value":"30"}},
+               {"type":18,"component":{"type":19,"custom_id":"file","values":["7"]}}],
+               "resolved":{"attachments":{"7":{"id":"7","size":${png.len()},"filename":"sun.png",
+                 "url":"https://cdn.discordapp.com/attachments/80/7/sun.png?expires=123"}}}}}
+            """
+        let i = discord.parse_interaction(raw,std.sys.Clock.now()) ?? fail NotFound {}
+        let file = shop_file(i,std.json.Value.parse(raw)?) ?? fail NotFound {}
+        assert file.id=="7"
+        for bad in [raw.replace("cdn.discordapp.com","example.org"),raw.replace("${png.len()}","32769"),raw.replace("sun.png","sun.gif"),raw.replace("\"7\"","\"8\"")] {
+            assert shop_file(i,std.json.Value.parse(bad)?).is_none()
+        }
+        assert settings_action(mut db,mut svc,i,0)? is .Message { .. }
+        let job = interaction(mut db,mut svc,i,std.json.Value.parse(raw)?)? ?? fail NotFound {}
+        assert job.reply is .Some(.DeferUpdate) && job.feature==.Some(.Progression)
+        let (upload,permissions) = job.upload ?? fail NotFound {}
+        assert permissions==32 && upload.id=="7"
+        let rest = test_bot()?
+        defer rest.close()
+        discord.Fake.reply(204,"")
+        acknowledge(rest,mut job)?
+        let .Json { data } = discord.Fake.requests()[0].body else { fail NotFound {} }
+        assert number(std.json.Value.parse(data)?,"type")==6 && !data.contains("discordapp")
+        http.ClientStubCtrl.on_bytes(.Get,.Url { url: upload.url.clone() },200,png.clone())
+        let refused = finish_picture(mut db,mut svc,i,32,"")?
+        assert refused.body.contains("12 × 12 or 24 × 24 pixels")
+        assert scalar(mut db,"SELECT style FROM shop_item")?=="{}"
+        let (poll, bus) = test_bus()?
+        defer close_test_bus(mut poll,move bus)?
+        handle_upload(bus,rest,job)?
+        let .Ok(.ShopArt { interaction: actor, permissions: mask, style }) = bus.updates.try_recv() else { fail NotFound {} }
+        assert mask==32 && http.ClientStubCtrl.requests()[0].max_response_bytes==png.len()
+        let short = upload.clone()
+        short.size += 1
+        assert shop_picture(short).is_none()
+        let result = finish_picture(mut db,mut svc,actor,mask,style)?
+        assert !result.body.contains("discordapp") && result.body.contains("12 × 12")
+        discord.Fake.reply(200,"{}")
+        handle_upload(bus,rest,result)?
+        assert discord.Fake.requests().len()==2
+        let first = scalar(mut db,"SELECT item FROM shop_item")?
+        let edit = signed(svc,"shopsave",first)
+        assert press(mut db,mut svc,edit,[],popup_text([("label","Dawn"),("price","90")]))?.contains("12 × 12")
+        let stale = finish_picture(mut db,mut svc,actor,mask,style)?
+        assert stale.body.contains("Settings changed")
+        assert scalar(mut db,"SELECT count(*) FROM shop_item")?=="1"
+        assert scalar(mut db,"SELECT style=$1::jsonb AND label='Dawn' FROM shop_item",[style.clone()])?=="t"
+        let show = signed(svc,"shopshow",first)
+        assert press(mut db,mut svc,show)?.contains("Listed")
+        svc.hall.book.doc.root.fields.insert("shop",["on"])
+        let catalog = progression_list(mut db,svc.hall.book,"11","/api/v3/shop","")?
+        assert !catalog.contains("discordapp") && catalog.contains(string(example,"art")) && !catalog.contains("filename")
+    }
+}

@@ -1,0 +1,58 @@
+namespace hall
+
+test "one startup names missing settings across features without recording their values" {
+    provide { std.sys.SystemFs, std.sys.Env.Test } {
+        std.sys.Env.Test.set("HALL_ROOT",if std.sys.Fs.exists("../branding.toml")? { ".." } else { "../.." })
+        std.sys.Env.Test.set("HALL_FEATURES","guests,territory,unknown,audit,panel,automation")
+        std.sys.Env.Test.set("HALL_CHANNEL","")
+        std.sys.Env.Test.set("HALL_ROLES","")
+        std.sys.Env.Test.set("WYNN_OAUTH_CLIENT_SECRET","private fixture")
+        std.sys.Env.Test.set("DATABASE_URL","invalid private fixture")
+        let issues: Vec<str> = []
+        assert (try config(false,mut issues)).is_err()
+        let report = std.json.encode(issues)
+        for key in ["DATABASE_URL","HALL_FEATURES","HALL_TOKEN","HALL_GUILD","HALL_APPLICATION","HALL_CHANNEL","HALL_ROLES",
+            "DISCORD_TERRITORY_CHANNEL_ID","DISCORD_AUDIT_LOG_CHANNEL_ID","HALL_PANEL","AUTOMATION_CONFIG",
+            "WYNN_OAUTH_AUTHORIZATION_URL","WYNN_OAUTH_CLIENT_ID"] { assert report.contains(key) }
+        assert !report.contains("private fixture") && !report.contains("WYNN_OAUTH_CLIENT_SECRET")
+    }
+}
+
+test "chat can start without linking while a guild enabling it gets a precise callback check" {
+    provide { std.sys.SystemFs, std.sys.Env.Test } {
+        std.sys.Env.Test.set("HALL_ROOT",if std.sys.Fs.exists("../branding.toml")? { ".." } else { "../.." })
+        std.sys.Env.Test.set("HALL_GUILD","51")
+        std.sys.Env.Test.set("HALL_APPLICATION","53")
+        std.sys.Env.Test.set("HALL_TOKEN","fixture")
+        std.sys.Env.Test.set("DATABASE_URL","postgres://hall@127.0.0.1/postgres?sslmode=disable")
+        let issues: Vec<str> = []
+        assert config(false,mut issues)?.0.links.is_none() && issues.is_empty()
+        std.sys.Env.Test.set("HALL_ORIGIN",PORTAL)
+        std.sys.Env.Test.set("WYNN_OAUTH_CLIENT_ID","client")
+        std.sys.Env.Test.set("WYNN_OAUTH_AUTHORIZATION_URL",GENERATED)
+        std.sys.Env.Test.set("WYNN_OAUTH_CLIENT_SECRET","fixture")
+        assert config(false,mut issues)?.0.links.is_some() && issues.is_empty()
+        std.sys.Env.Test.set("WYNN_OAUTH_REDIRECT_URI","https://another.example/")
+        assert (try config(false,mut issues)).is_err()
+        assert issues.len() == 1 && issues[0].contains("WYNN_OAUTH_REDIRECT_URI")
+    }
+}
+
+test "a start waits a little for its database and then gives up" {
+    provide { crypto.Unaudited, std.sys.Host, tls.Disabled } {
+        let began = tick()
+        let missing = pg.Config { host: "127.0.0.1", port: 1, user: "hall", database: "postgres", sslmode: .Disable }
+        let reason = match try first_connection(missing,3) {
+            .Ok(db) => { db.close(); "connected" },
+            .Err(e) => database_reason(e),
+        }
+        assert reason=="database unreachable"
+        assert tick()-began >= 500
+    }
+}
+
+test "database failures name the cause without repeating driver or server details" {
+    let detail = "postgres://player:private@host.example/db"
+    assert database_reason(.Io(detail.clone()))=="database unreachable"
+    assert database_reason(.Server(pg.ServerError { code: "28P01", message: detail }))=="database authentication failed"
+}

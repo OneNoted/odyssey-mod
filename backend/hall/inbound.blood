@@ -1,0 +1,240 @@
+namespace hall;
+
+priv fn invisible(c: u32) -> bool {
+    (c >= 0x200b && c <= 0x200d) || (c >= 0x202a && c <= 0x202e)
+        || (c >= 0x2066 && c <= 0x2069) || c == 0xfeff || c < 32 || (c >= 127 && c <= 159)
+}
+
+priv fn bounded(text: str, max: u64, lines: u64) -> str {
+    let output = ""
+    let pending = false
+    let size: u64 = 0
+    let row: u64 = 1
+    let cut = for c in text.chars() {
+        if lines == 1 && std.text.is_whitespace(c) {
+            pending = !output.is_empty()
+            continue
+        }
+        if c == 10 {
+            if row == lines { break true }
+            row += 1
+        } else if invisible(c) { continue }
+        if size >= max { break true }
+        if pending {
+            output.push(" ")
+            size += 1
+        }
+        pending = false
+        if size >= max { break true }
+        output.push_scalar(c)
+        size += 1
+    } else { false }
+    if cut {
+        if size >= max { output = output[0..output.char_start_before(output.len())].clone() }
+        output = output.trim_end()
+        output.push("…")
+    }
+    output
+}
+
+priv fn unranked(name: str, label: str) -> str {
+    let key = std.text.ascii_lower_str(label.trim())
+    let title = name.trim()
+    let prefix = if title.starts_with("[") { "[$key]" } else { key.clone() }
+    if key.is_empty() || !std.text.ascii_lower_str(title).starts_with(prefix) { return title }
+    let end = prefix.len()
+    for c in title[end..].chars() {
+        if !std.text.is_whitespace(c) && !"]|-:•·»›".contains(std.text.from_scalar(c)) { break }
+        end += std.text.from_scalar(c).len()
+    }
+    if end == title.len() || (end == prefix.len() && prefix == key) { return title }
+    title[end..].clone()
+}
+
+priv fn discord_author(hall: Hall, person: str, account: str, fallback: str) -> Option<Author> {
+    let title = fallback.clone()
+    let role: Option<Role> = .None
+    if member(hall.directory,person) is .Some(m) {
+        title = m.name.trim()
+        role = badge(m)
+        if role is .Some(b) {
+            title = unranked(title,b.label)
+        }
+    }
+    let display = bounded(title,64,1)
+    if display.is_empty() || !snowflake(person) { return .None }
+    let author = Author { display_name: display, role, discord_id: .Some(person.clone()) }
+    if valid_id(account) { author.minecraft_uuid = .Some(account.clone()) }
+    .Some(author)
+}
+
+priv fn resolve_reply(mut db: pg.Conn, hall: Hall, room: Room, reference: Reference) -> Reply
+    needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+    let .Some(link) = reference.verified else { return Reply {} }
+    if link.guild_id != room.guild || link.channel_id != room.channel || !snowflake(link.message_id) { return Reply {} }
+    let result = rows(mut db, """
+        SELECT source,author_discord_id,author_minecraft_uuid,canonical_minecraft_name,wynn_rank,body,origin_guild_uuid
+        FROM bridge_events
+        WHERE ((source='discord' AND source_discord_id=$1)
+           OR (source='wynn' AND delivery_state='delivered' AND discord_webhook_message_id=$1))
+          AND delivery_channel='bridge' AND redacted_at IS NULL AND accepted_at>now()-interval '24 hours'
+        ORDER BY created_at DESC LIMIT 1
+        """,[link.message_id.clone()])?
+    if result.is_empty() { return Reply {} }
+    let row = result[0]
+    let text = bounded(plain(row[5],[]),200,1)
+    if text.is_empty() { return Reply {} }
+    let author = if row[0] == "wynn" {
+        let .Some(guild) = hall.roster.guilds.get_view(row[6]) else { return Reply {} }
+        if !valid_ign(row[3]) || !safe_text(row[4],100) { return Reply {} }
+        let a = game_author(hall,Player { uuid: row[2].clone(), username: row[3].clone(), rank: row[4].clone(), guild: guild.to_owned() })
+        let person = scalar(mut db,"SELECT discord_user_id FROM identity_links WHERE minecraft_uuid=$1::uuid",[row[2].clone()])?
+        if snowflake(person) { a.discord_id = .Some(person) }
+        a
+    } else { discord_author(hall,row[1],row[2],reference.fallback) ?? return Reply {} }
+    Reply { source: .Some(row[0].clone()), content: .Some(text), author: .Some(author), discord_message: .Some(link.clone()) }
+}
+
+priv fn ingest(mut db: pg.Conn, mut hall: Hall, room: Room, msg: Incoming)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { pg.Error } {
+    let .Some(member) = member(hall.directory,msg.person) else { return }
+    if !may_publish(room,msg,member) { return }
+    let time = std.time.parse_rfc3339(msg.sent) ?? return
+    let wall = std.sys.Clock.wall().ns
+    if time.ns < wall-86400000000000 || time.ns > wall+60000000000 { return }
+    let text = bounded(msg.text,2000,8)
+    let body = if msg.original.is_empty() { bounded(msg.text,ROOM_TEXT_LIMIT,8) } else { bounded(msg.original,ROOM_TEXT_LIMIT,8) }
+    if text.trim().is_empty() && msg.attachments > 0 {
+        text = if msg.attachments == 1 { "[1 attachment]" } else { "[${msg.attachments} attachments]" }
+        body = if msg.files.is_empty() { text.clone() } else { "" }
+    }
+    if text.trim().is_empty() { return }
+    let .Some(author) = discord_author(hall,msg.person,"","") else { return }
+    let reply: Option<Reply> = .None
+    let ns = hall.book.space
+    let news = RoomMessage { chat: RoomChat { source: "discord", text: body, sent_at: msg.sent.clone(),
+        from: .Some(msg.person.clone()), author: .Some(author.display_name.clone()), files: msg.files.clone() }, users: msg.users.clone(), roles: msg.roles.clone() }
+    let target = ""
+    if msg.reply is .Some(reference) {
+        reply = .Some(resolve_reply(mut db,hall,room,reference)?)
+        if reference.verified is .Some(link) && link.guild_id == room.guild && link.channel_id == room.channel && snowflake(link.message_id) {
+            let quoted = rows(mut db,"SELECT seq,id,data FROM $ns.room_messages WHERE discord=$1 AND NOT gone AND sent>now()-interval '24 hours'",[link.message_id.clone()])?
+            if !quoted.is_empty() {
+                let prior = read_message(quoted[0])?
+                quote_message(mut news,prior.chat)
+                target = prior.chat.id.clone()
+                if prior.chat.source == "channel" {
+                    let legacy = legacy_quote(hall,prior.chat)
+                    legacy.discord_message = .Some(link.clone())
+                    reply = .Some(legacy)
+                }
+            }
+        }
+    }
+    let recent = time.ns > wall-120000000000
+    let startup = tick() < hall.replay.until && recent
+    let waiting = recent && hall.peers.find_index({ p => allows(hall.roster,p,.ReadDiscord,tick()) }).is_none()
+    let day = time.ns / 86400000000000
+    let credit = false
+    if tick()<hall.roster.until && chat_credit(hall,msg.person,day) {
+        let accounts = rows(mut db,"SELECT minecraft_uuid FROM linked_accounts WHERE discord_user_id=$1 AND linked_at<=$2::timestamptz",
+            [msg.person.clone(),msg.sent.clone()])?
+        credit = accounts.find_index({ a => hall.roster.players.contains(a[0]) }).is_some()
+    }
+    let saved = rows(mut db, """
+        WITH saved AS (INSERT INTO bridge_events(event_id,source,source_discord_id,author_discord_id,author_minecraft_uuid,
+          normalized_body_hash,body,delivery_state,accepted_at,retry_at)
+        VALUES(gen_random_uuid(),'discord',$2,$3,(SELECT minecraft_uuid FROM identity_links WHERE discord_user_id=$3),
+          decode($4,'hex'),$5,'not_applicable',$6::timestamptz,
+          CASE WHEN $7::boolean THEN now() END)
+        ON CONFLICT(source_discord_id) DO UPDATE SET retry_at=excluded.retry_at
+          WHERE bridge_events.retry_at IS NOT NULL AND bridge_events.source='discord' AND $8::boolean
+        RETURNING event_id,author_minecraft_uuid,($REVOKED) AS revoked),
+        room AS (INSERT INTO $ns.room_messages(id,sent,data,discord,quoted,speaker,member_chat)
+          SELECT event_id,$6::timestamptz,$9::jsonb,$2,nullif($10,'')::uuid,CASE WHEN $11::bool AND author_minecraft_uuid IS NOT NULL THEN $3 END,$11::bool FROM saved
+          ON CONFLICT(id) DO NOTHING RETURNING seq)
+        SELECT saved.*,(SELECT seq FROM room) FROM saved
+        """,[credentials(hall),msg.location.message_id.clone(),msg.person.clone(),hash(text),text.clone(),msg.sent.clone(),"$waiting","$startup",std.json.encode(news),target,"$credit"])?
+    if saved.is_empty() { return }
+    hall.revoked = .Some(saved[0][2].clone())
+    let id = saved[0][0].clone()
+    if !saved[0][3].is_empty() {
+        if credit && valid_id(saved[0][1]) {
+            hall.presence.insert(msg.person.clone(),day)
+            hall.chat_due = true
+        }
+        news.chat.id = id.clone()
+        news.chat.seq = std.num.parse_u64(saved[0][3]) ?? fail .Codec("seq")
+        broadcast(mut db,mut hall,news)?
+    }
+    if valid_id(saved[0][1]) { author.minecraft_uuid = .Some(saved[0][1].clone()) }
+    if hall.replay.lines.find_index({ c => c.id == id }).is_some() { return }
+    let chat = Chat { id, author, text, sent: msg.sent.clone(), location: .Some(msg.location.clone()), reply }
+    if startup {
+        if hall.replay.lines.len() == 100 { let _ = hall.replay.lines.remove(0) ?? fail .Codec("replay") }
+        hall.replay.lines.push(chat.clone())
+    }
+    publish(mut hall,chat,tick())
+}
+
+priv struct Replay {
+    until: u64 = 0,
+    lines: Vec<Chat> = [],
+    seen: Set<str> = Set.new(),
+}
+
+priv fn replay(mut db: pg.Conn, mut hall: Hall, room: Room, mut peer: Peer)
+    needs { std.sys.Clock, std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+    let now = tick()
+    if now >= hall.replay.until || !allows(hall.roster,peer,.ReadDiscord,now)
+        || !hall.replay.seen.insert(peer.account.uuid.clone()) { return }
+    let delivered: Vec<str> = []
+    for chat in hall.replay.lines {
+        let .Some(sent) = (try std.time.parse_rfc3339(chat.sent)).ok() else { continue }
+        if sent.ns < std.sys.Clock.wall().ns-120000000000 { continue }
+        let .Some(person) = chat.author.discord_id else { continue }
+        let .Some(m) = member(hall.directory,person) else { continue }
+        let .Some(place) = chat.location else { continue }
+        if !may_publish(room,Incoming { location: place.clone(), person: person.clone(), text: chat.text.clone(), sent: chat.sent.clone() },m) { continue }
+        send(mut peer,render(chat,peer.caps))
+        if peer.close != 0 { return }
+        delivered.push(chat.id.clone())
+    }
+    if !delivered.is_empty() {
+        let _ = rows(mut db,"UPDATE bridge_events SET retry_at=NULL WHERE source='discord' AND retry_at IS NOT NULL AND event_id IN (SELECT value::uuid FROM jsonb_array_elements_text($1::jsonb))",[std.json.encode(delivered)])?
+    }
+}
+
+priv fn changes(mut hall: Hall, frame: Server) needs { std.sys.Clock } {
+    let json = std.json.encode(frame)
+    for p in mut hall.peers {
+        if allows(hall.roster,p,.ReadDiscord,tick()) { send(mut p,json) }
+    }
+}
+
+priv fn presentations(mut db: pg.Conn, mut hall: Hall)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { pg.Error } {
+    let links = rows(mut db,"SELECT discord_user_id,minecraft_uuid,minecraft_username FROM identity_links ORDER BY minecraft_uuid")?
+    let current: Map<str,Entry> = Map.new()
+    for row in links {
+        let .Some(p) = hall.roster.players.get_view(row[1]) else { continue }
+        let .Some(m) = member(hall.directory,row[0]) else { continue }
+        let .Some(role) = badge(m) else { continue }
+        let username = if valid_ign(row[2]) { row[2].clone() } else { p.username.clone() }
+        current.insert(p.uuid.clone(),Entry { minecraft_uuid: p.uuid.clone(), minecraft_username: username, role: role.clone() })
+        if current.len() == 4096 { break }
+    }
+    let old = std.mem.replace(mut hall.entries,current.clone())
+    for id in old.keys_view() {
+        if !current.contains(id) {
+            hall.revision += 1
+            changes(mut hall,.PresentationRemove { v: 2, revision: hall.revision, minecraft_uuid: id.clone() })
+        }
+    }
+    for entry in current.values_view() {
+        if old.lookup(entry.minecraft_uuid) != .Some(entry.clone()) {
+            hall.revision += 1
+            changes(mut hall,.PresentationUpsert { v: 2, revision: hall.revision, presentation: entry.clone() })
+        }
+    }
+}

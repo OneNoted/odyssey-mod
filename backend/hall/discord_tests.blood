@@ -1,0 +1,208 @@
+namespace hall;
+
+priv service Discord {
+    fn receive() -> Option<Incoming>;
+    fn lookup(channel: str, event_id: str) -> Receipt;
+    fn post(message: Post) -> Receipt;
+}
+
+priv service Control {
+    fn posts() -> Vec<Post>;
+    fn enqueue(message: Incoming);
+    fn retry();
+    fn delay_readback();
+}
+
+priv struct FakeState {
+    sent: Vec<Post> = [],
+    inbox: Vec<Incoming> = [],
+    busy: bool = false,
+    uncertain: bool = false,
+}
+
+priv layer Fake: Discord, Control {
+    let store: std.sync.Mutex<FakeState> = std.sync.Mutex.new(FakeState {})
+    fn receive() -> Option<Incoming> { store.with { mut s: FakeState => (try s.inbox.pop()).ok() } }
+    fn enqueue(message: Incoming) { store.with { mut s: FakeState => s.inbox.push(message.clone()) } }
+    fn posts() -> Vec<Post> { store.with { mut s: FakeState => s.sent.clone() } }
+    fn retry() { store.with { mut s: FakeState => s.busy = true } }
+    fn delay_readback() { store.with { mut s: FakeState => s.uncertain = true } }
+    fn post(message: Post) -> Receipt {
+        store.with { mut s: FakeState =>
+            if s.busy {
+                s.busy = false
+                Receipt.Retry(4)
+            } else {
+                s.sent.push(message.clone())
+                Receipt.Delivered("${1000+s.sent.len()}")
+            }
+        }
+    }
+    fn lookup(channel: str, event_id: str) -> Receipt {
+        if store.with({ mut s: FakeState => std.mem.replace(mut s.uncertain,false) }) { return .Unknown }
+        let sent = store.with { mut s: FakeState => s.sent.clone() }
+        for i in 0..sent.len() {
+            if sent[i].channel == channel && sent[i].event_id == event_id { return .Delivered("${1001+i}") }
+        }
+        .Absent
+    }
+}
+
+priv fn room() -> Room { Room { guild: "60", channel: "80", roles: ["42"] } }
+priv fn location(id: str) -> Location { Location { guild_id: "60", channel_id: "80", message_id: id.clone() } }
+
+@tag("postgres")
+test "Postgres webhook recovery, replies in both directions and retention" {
+    provide { crypto.Unaudited, std.sys.Host, tls.Disabled, Fake } {
+        let (db, _) = test_database(fixture)?
+        defer { db.close() }
+        let h = sample()
+        let _ = rows(mut db,"INSERT INTO identity_links VALUES ('1',$1,'Quartz')",[FIRST])?
+        presentations(mut db,mut h)?
+        assert h.revision == 1
+        observe(mut db,mut h,0,report(FIRST,"Echo"))?
+        Control.retry()
+        deliver(mut db,h)?
+        assert scalar(mut db,"SELECT delivery_state FROM bridge_events")? == "retry"
+        let _ = rows(mut db,"UPDATE bridge_events SET retry_at=now()")?
+        let .Some(job) = claim(mut db,h)? else { fail Malformed { at: 1 } }
+        assert attempt(job) is .Delivered(_)
+        assert claim(mut db,h)?.is_none()
+        let _ = rows(mut db,"UPDATE bridge_events SET retry_at=now()")?
+        deliver(mut db,h)?
+        assert Control.posts().len() == 1
+        assert scalar(mut db,"SELECT discord_webhook_message_id FROM bridge_events")? == "1001"
+        let reference = Reference { verified: .Some(location("1001")) }
+        let original = resolve_reply(mut db,h,room(),reference)?
+        assert original.source == .Some("wynn")
+        assert original.content == .Some("Echo")
+        let msg = Incoming { location: location("2002"), person: "1", text: "Two\n \n lines",
+            sent: std.time.format_rfc3339(std.sys.Clock.wall()), reply: .Some(reference.clone()) }
+        Control.enqueue(msg)
+        if Discord.receive() is .Some(m) { ingest(mut db,mut h,room(),m)? }
+        ingest(mut db,mut h,room(),msg)?
+        assert scalar(mut db,"SELECT count(*) FROM bridge_events")? == "2"
+        let ref = Reference { verified: .Some(location("2002")) }
+        let answer = resolve_reply(mut db,h,room(),ref)?
+        assert answer.source == .Some("discord")
+        assert answer.content == .Some("Two lines")
+        let _ = rows(mut db,"UPDATE bridge_events SET accepted_at=now()-interval '25 hours'")?
+        assert resolve_reply(mut db,h,room(),ref)?.source.is_none()
+        retain(mut db)?
+        assert scalar(mut db,"SELECT count(body) FROM bridge_events")? == "0"
+        assert std.json.encode(resolve_reply(mut db,h,room(),reference)?) == "{}"
+    }
+}
+
+test "wrong room, missing role, bot and webhook are denied" {
+    provide { std.sys.Host, tls.Disabled, Fake } {
+        let msg = Incoming { location: location("12"), person: "1", text: "test", sent: "" }
+        let m = Member { name: "Quartz", roles: ["42"] }
+        assert may_publish(room(),msg,m)
+        msg.location.channel_id = "81"
+        assert !may_publish(room(),msg,m)
+        msg.location.channel_id = "80"
+        msg.webhook = true
+        assert !may_publish(room(),msg,m)
+        msg.webhook = false
+        msg.bot = true
+        assert !may_publish(room(),msg,m)
+        msg.bot = false
+        m.roles = []
+        assert !may_publish(room(),msg,m)
+    }
+}
+
+test "reply bodies and links are separate capabilities and fit the released mod" {
+    let a = Author { display_name: "Quartz", discord_id: .Some("1") }
+    let quoted = Reply { source: .Some("discord"), author: .Some(a.clone()), content: .Some("Earlier"), discord_message: .Some(location("123")) }
+    let msg = Chat { id: FIRST, author: a, text: "Later", sent: "2026-01-01T00:00:00Z",
+        reply: .Some(quoted), location: .Some(location("456")) }
+    let plain = render(msg,[])
+    assert !plain.contains("reply") && !plain.contains("discord_message")
+    let replies = render(msg,["chat_replies"])
+    assert replies.contains("Earlier") && !replies.contains("discord_message")
+    let link = render(msg,["discord_links"])
+    assert !link.contains("Earlier") && link.contains("456")
+    let both = render(msg,["chat_replies","discord_links"])
+    assert both.contains("123") && both.contains("456")
+    msg.reply = .Some(Reply {})
+    assert render(msg,["chat_replies","discord_links"]).contains("\"reply\":{}")
+    for _ in 0..1995 { msg.text.push("🌑") }
+    let big = render(msg,["chat_replies","discord_links"])
+    assert big.len() <= 8192
+    assert std.json.decode<Server>(big)? is .Chat { .. }
+    for bad in ["0","-3","+3","01"," 1","1 ","18446744073709551616"] { assert !snowflake(bad) }
+}
+
+@tag("postgres")
+test "only unambiguous linked member mentions can ping and unknown receipts wait" {
+    provide { crypto.Unaudited, std.sys.Host, tls.Disabled, Fake } {
+        let (db, _) = test_database(fixture)?
+        defer { db.close() }
+        let h = sample()
+        let _ = rows(mut db,"INSERT INTO identity_links VALUES ('1',$1,'Quartz'),('2',$2,'Gneiss')",[FIRST,SECOND])?
+        observe(mut db,mut h,0,report(FIRST,"hey @quartz @Quartz @Gneiss @everyone"))?
+        let _ = rows(mut db,"UPDATE bridge_events SET retry_at=now()")?
+        let .Some(job) = claim(mut db,h)? else { fail Malformed { at: 0 } }
+        assert job.message.text == "hey <@1> <@1> @Gneiss @everyone"
+        assert job.message.allowed_users == ["1"]
+        for text in ["https://example.org/@Quartz","mail@Quartz","<@1>","@here","@everyone","`@Quartz`"] {
+            let post = Post { event_id: FIRST, channel: "bridge", username: "Rock", text: text.clone(), items: [] }
+            prepare_mentions(mut db,h,HOME,mut post)?
+            assert post.text == text && post.allowed_users.is_empty()
+        }
+        record(mut db,job,.Unknown)?
+        Control.delay_readback()
+        let _ = rows(mut db,"UPDATE bridge_events SET retry_at=now()")?
+        deliver(mut db,h)?
+        assert Control.posts().is_empty()
+        assert scalar(mut db,"SELECT delivery_state FROM bridge_events")? == "retry"
+        let _ = rows(mut db,"UPDATE bridge_events SET retry_at=now(),first_delivery_attempt_at=now()-interval '16 minutes'")?
+        deliver(mut db,h)?
+        assert scalar(mut db,"SELECT delivery_state FROM bridge_events")? == "failed"
+        assert Control.posts().is_empty()
+    }
+}
+
+@tag("postgres")
+test "economy retries keep the original destination and terminal failures stay terminal" {
+    provide { crypto.Unaudited, std.sys.Host, tls.Disabled, Fake } {
+        let (db, _) = test_database(fixture)?
+        defer { db.close() }
+        let h = sample()
+        let event = Event.BankDeposit { player: "Quartz", count: 3, item: "Stone" }
+        observe(mut db,mut h,1,notice(FIRST,event,""))?
+        observe(mut db,mut h,2,notice(SECOND,event,""))?
+        Control.retry()
+        deliver(mut db,h)?
+        assert scalar(mut db,"SELECT delivery_channel FROM bridge_events WHERE delivery_state='retry'")? == "eco"
+        let _ = rows(mut db,"UPDATE bridge_events SET retry_at=now()")?
+        deliver(mut db,h)?
+        assert Control.posts()[0].channel == "eco"
+        observe(mut db,mut h,1,notice(THIRD,event,""))?
+        observe(mut db,mut h,2,notice(FOURTH,event,""))?
+        let .Some(job) = claim(mut db,h)? else { fail Malformed { at: 0 } }
+        record(mut db,job,.Permanent)?
+        record(mut db,job,.Delivered("1234"))?
+        deliver(mut db,h)?
+        assert scalar(mut db,"SELECT count(*) FROM bridge_events WHERE delivery_state='failed' AND retry_at IS NULL")? == "1"
+        assert Control.posts().len() == 1
+        assert scalar(mut db,"SELECT count(*) FROM guild_activity")? == "2"
+    }
+}
+
+priv fn attempt(job: Attempt) -> Receipt needs { Discord } {
+    let msg = job.message
+    if job.readback {
+        let receipt = Discord.lookup(msg.channel,msg.event_id)
+        if !(receipt is .Absent) { return receipt }
+    }
+    if job.expired || msg.text.is_empty() { return .Permanent }
+    Discord.post(msg)
+}
+
+priv fn deliver(mut db: pg.Conn, hall: Hall) needs { Discord, std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+    let .Some(job) = claim(mut db,hall)? else { return }
+    record(mut db,job,attempt(job))?
+}

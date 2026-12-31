@@ -1,0 +1,25 @@
+namespace discord
+
+test "fields preserve saved text without a hint and reject impossible bounds" {
+    let name = Component.input("ign", .Short, true, "FrostBirch", "", 3, 16)
+    let form = components([Component.label("Name", name, "In game")])?
+    let label = json<Vec<std.json.Value>>(form)?[0]
+    let input = field(label, "component")
+    assert string(label, "description") == "In game"
+    assert string(input, "value") == "FrostBirch" && field(input, "placeholder").is_null()
+    assert number(input, "min_length")? == 3 && number(input, "max_length")? == 16
+    assert (try components([Component.input("a", .Paragraph, true, "", "", 3, 2)])) is .Err(.Malformed)
+    assert (try components([Component.input("b", .Short, true, "long", "", 1, 3)])) is .Err(.TooLong)
+}
+
+test "choices and buttons keep descriptions, defaults and custom emoji" {
+    let picks: Vec<Choice> = [Choice { label: "Raids", value: "raids", default: .Some(true), description: .Some("With friends") }]
+    let box = Component.select("a", .Checkboxes(picks.clone()), "", 0, 1, [], .Some(false))
+    let icon = Emoji { name: "Yes", id: .Some("123") }
+    let body = components([box, Component.button("go", "Send", 1, false, .Some(icon))])?
+    let parts = json<Vec<std.json.Value>>(body)?
+    assert parts[0].encode().contains("With friends") && parts[0].encode().contains("\"default\":true")
+    assert number(parts[0], "min_values")? == 0 && field(parts[0], "required").as_bool() == .Some(false)
+    assert string(field(parts[1], "emoji"), "id") == "123"
+    assert (try components([Component.select("b", .Strings(picks), "", 1, 2)])) is .Err(.Malformed)
+}

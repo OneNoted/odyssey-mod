@@ -1,0 +1,312 @@
+namespace hall
+
+@derive(std.Json)
+priv struct QuestText { one: str, many: str = "", note: str = "", goal: u64 = 0 }
+
+@derive(std.Json)
+priv struct Rates {
+    events: Map<str,EventPlan> = Map.new(), rewards: Map<str,u64> = Map.new(), zone: str = "UTC",
+    currency: Map<str,str> = Map.new(),
+    weekly_factor: u64 = 4, weekly_days: u64 = 4, disabled: Vec<str> = [],
+    daily: u64 = 0, weekly: u64 = 0, guild: u64 = 0, guild_goal: u64 = 0,
+    cards: Map<str,QuestText> = Map.new(), icons: Map<str,str> = Map.new(),
+    xp: Map<str,u64> = Map.new(), reasons: Map<str,str> = Map.new(),
+    full: u64 = 600, extra: u64 = 1200, days: u64 = 4,
+}
+
+priv const QUEST_KEYS: str = "ARRAY['cards','icons','daily','weekly','guild','guild_goal','weekly_factor','weekly_days','disabled']"
+
+priv fn install_levels(mut db: pg.Conn, b: Book, rates: Rates)
+    needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+    let ns = b.space
+    let _ = db.simple_query("""
+        CREATE TABLE IF NOT EXISTS $ns.rules(
+            version bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+            guild text NOT NULL, starts date NOT NULL, doc jsonb NOT NULL);
+        ALTER TABLE $ns.gain ADD COLUMN IF NOT EXISTS version bigint REFERENCES $ns.rules,
+          ADD COLUMN IF NOT EXISTS pending boolean NOT NULL DEFAULT false;
+        CREATE INDEX IF NOT EXISTS waiting_xp ON $ns.gain(guild) WHERE pending;
+        CREATE TABLE IF NOT EXISTS $ns.ledger(
+            id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY, guild text NOT NULL, person text NOT NULL,
+            key text NOT NULL, day date NOT NULL, kind text NOT NULL, reason text NOT NULL CHECK(reason<>''),
+            version bigint NOT NULL REFERENCES $ns.rules, raw bigint NOT NULL DEFAULT 0,
+            xp bigint NOT NULL DEFAULT 0, coins bigint NOT NULL DEFAULT 0,
+            reverses bigint UNIQUE REFERENCES $ns.ledger, actor text, created timestamptz NOT NULL DEFAULT now(),
+            UNIQUE(guild,person,key));
+        CREATE INDEX IF NOT EXISTS ledger_day ON $ns.ledger(guild,person,day);
+        CREATE TABLE IF NOT EXISTS $ns.profile(
+            guild text, person text, xp bigint NOT NULL DEFAULT 0, coins bigint NOT NULL DEFAULT 0,
+            level bigint NOT NULL DEFAULT 1, PRIMARY KEY(guild,person));
+        CREATE OR REPLACE FUNCTION $ns.apply_credit() RETURNS trigger LANGUAGE plpgsql AS '
+        BEGIN
+            IF TG_OP != ''INSERT'' AND to_regclass(''pg_temp.forget_target'') IS NOT NULL THEN
+              IF TG_OP = ''DELETE'' AND OLD.person=(SELECT person FROM pg_temp.forget_target) THEN RETURN OLD; END IF;
+              IF TG_OP = ''UPDATE'' AND OLD.actor=(SELECT person FROM pg_temp.forget_target)
+                AND NEW.actor IS NULL AND to_jsonb(OLD)-''actor''=to_jsonb(NEW)-''actor'' THEN RETURN NEW; END IF;
+            END IF;
+            IF TG_OP != ''INSERT'' THEN RAISE EXCEPTION ''Use a reversal''; END IF;
+            IF NEW.reverses IS NOT NULL AND (NEW.actor IS NULL OR NOT EXISTS (
+                SELECT FROM $ns.ledger WHERE id=NEW.reverses AND reverses IS NULL
+                  AND person=NEW.person AND guild=NEW.guild AND xp=-NEW.xp AND coins=-NEW.coins
+                  AND version=NEW.version)) THEN RAISE EXCEPTION ''Invalid reversal''; END IF;
+            INSERT INTO $ns.profile AS p(guild,person,xp,coins,level)
+              VALUES(NEW.guild,NEW.person,NEW.xp,NEW.coins,
+                floor((1+sqrt(1+greatest(NEW.xp,0)::numeric/25))/2))
+              ON CONFLICT(guild,person) DO UPDATE SET xp=p.xp+NEW.xp, coins=p.coins+NEW.coins,
+                level=greatest(p.level,floor((1+sqrt(1+greatest(p.xp+NEW.xp,0)::numeric/25))/2));
+            RETURN NEW;
+        END';
+        CREATE OR REPLACE TRIGGER apply_credit AFTER INSERT OR UPDATE OR DELETE ON $ns.ledger
+            FOR EACH ROW EXECUTE FUNCTION $ns.apply_credit();
+        """)?
+    for plan in rates.events.values_view() {
+        if !safe_text(plan.name,45) || !safe_text(plan.detail,256) || plan.minutes<1 || plan.minutes>10080 ||
+            !(plan.kind is "raid" | "war" | "world" | "guild_xp") || plan.goal==.Some(0) { fail .Config("event template") }
+    }
+    if !rates.events.is_empty() {
+        for size in ["Small","Normal","Big"] {
+            if (rates.rewards.get(size) ?? 1000)>80 { fail .Config("event reward") }
+        }
+    }
+    install_events(mut db,ns)?
+    install_cards(mut db,ns)?
+    install_week(mut db,ns)?
+    install_guild_quest(mut db,ns)?
+    install_shop(mut db,ns)?
+    if rates.xp.is_empty() { return }
+    if rates.full > 1000000 || rates.extra > 1000000 || rates.days > 100 { fail .Config("progression caps") }
+    for kind in ["presence","guild_xp","raid","war","cave","dungeon","quest","lootrun","world"] {
+        if !rates.xp.contains(kind) || (rates.reasons.get(kind) ?? "").trim().is_empty() { fail .Config("progression rate") }
+    }
+    let _ = rows(mut db,"""
+        WITH previous AS (
+          SELECT doc FROM $ns.rules WHERE guild=$1 ORDER BY version DESC LIMIT 1
+        ), seeded AS (
+          SELECT doc FROM previous WHERE doc?'guild_goal' AND doc#>'{cards,presence}' IS NOT NULL
+        )
+        INSERT INTO $ns.rules(guild,starts,doc)
+          SELECT $1,(now() AT TIME ZONE 'UTC')::date + (EXISTS(SELECT FROM seeded))::int,
+            $2::jsonb || coalesce((SELECT jsonb_object_agg(key,value) FROM previous,jsonb_each(doc)
+              WHERE key='normal' OR (key=ANY($QUEST_KEYS) AND EXISTS(SELECT FROM seeded))),'{}')
+          WHERE NOT EXISTS(SELECT FROM seeded WHERE doc-'normal'-'looks'-$QUEST_KEYS=$2::jsonb-$QUEST_KEYS)
+        """,[b.guild.clone(),std.json.encode(rates)])?
+}
+
+priv const NORMAL_DAY: str = "coalesce(nullif((doc->>'normal')::numeric,0),1000000000)"
+
+priv fn calibrate(mut db: pg.Conn, b: Book) needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+    let ns = b.space
+    let _ = rows(mut db,"""
+        WITH current_rules AS (
+            SELECT * FROM $ns.rules WHERE guild=$1 ORDER BY version DESC LIMIT 1
+        ), first_sample AS (
+            SELECT min(seen) AS start FROM $ns.gain WHERE guild=$1 AND kind='guild_xp'
+              AND EXISTS(SELECT FROM current_rules WHERE NOT doc?'normal')
+        ), days AS (
+            SELECT sum(amount) total FROM $ns.gain,first_sample
+            WHERE guild=$1 AND kind='guild_xp' AND now()>=start+interval '14 days'
+              AND seen<start+interval '14 days'
+            GROUP BY home,coalesce(person,account::text),(seen AT TIME ZONE 'UTC')::date
+        )
+        INSERT INTO $ns.rules(guild,starts,doc)
+          SELECT $1,(now() AT TIME ZONE 'UTC')::date+1,
+            doc||jsonb_build_object('normal',(SELECT percentile_disc(0.5) WITHIN GROUP(ORDER BY total) FROM days))
+          FROM current_rules WHERE EXISTS(SELECT FROM days)
+        """,[b.guild.clone()])?
+}
+
+priv fn settle_levels(mut db: pg.Conn, b: Book, speaker: str = "", sent: str = "") -> Vec<Vec<str>>
+    needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+    let ns = b.space
+    db.tx<Vec<Vec<str>>>({ mut tx: pg.Conn =>
+        let _ = scalar(mut tx,"SELECT guild FROM $ns.settings WHERE guild=$1 FOR UPDATE",[b.guild.clone()])?
+        let awards: Vec<Vec<str>> = []
+        if speaker.is_empty() { calibrate(mut tx,b)? }
+        else {
+            let chats = rows(mut tx,"UPDATE $ns.room_messages SET speaker=NULL WHERE speaker=$1 AND sent=$2::timestamptz RETURNING member_chat",[speaker.clone(),sent.clone()])?
+            awards = finish_quests(mut tx,b,sent,speaker,chats.find_index({ r => r[0]=="t" }).is_some())?
+            if one(b.doc.root,"levels") != "on" { return awards }
+        }
+        let _ = rows(mut tx,"""
+            WITH batch AS (
+                UPDATE $ns.gain SET pending=false WHERE guild=$1 AND pending
+                RETURNING *, (seen AT TIME ZONE 'UTC')::date AS day
+            ), activity AS (
+                SELECT *,row_number() OVER(PARTITION BY person,kind,seen ORDER BY amount-covered DESC,id) AS position
+                FROM batch WHERE person IS NOT NULL AND version IS NOT NULL AND amount>covered
+            ), active AS (
+                SELECT person,day,version FROM activity
+                UNION
+                (SELECT $2,(nullif($3,'')::timestamptz AT TIME ZONE 'UTC')::date,version
+                   FROM $ns.rules WHERE guild=$1 AND $2<>''
+                   AND NOT EXISTS(SELECT FROM $ns.history WHERE guild=$1 AND key LIKE 'levels/%' AND changed>=$3::timestamptz)
+                   AND starts<=(nullif($3,'')::timestamptz AT TIME ZONE 'UTC')::date
+                   ORDER BY version DESC LIMIT 1)
+            ), sources AS (
+                SELECT person,day,version,'presence' AS kind,'presence/'||day AS key,1::numeric AS units,false AS outside
+                  FROM active a WHERE NOT EXISTS(SELECT FROM $ns.ledger l
+                    WHERE l.guild=$1 AND l.person=a.person AND l.key='presence/'||a.day)
+                UNION ALL
+                SELECT person,day,version,kind,'gain/'||id,amount-covered,home='$OUTSIDE' FROM activity
+                  WHERE kind!='guild_xp' AND (position=1 OR kind NOT IN ('raid','war','world'))
+                UNION ALL
+                SELECT a.person,a.day,a.version,'guild_xp','gain/'||max(a.id),
+                  (SELECT sum(g.amount) FROM $ns.gain g WHERE g.guild=$1 AND g.person=a.person
+                    AND g.kind='guild_xp' AND g.version=a.version AND (g.seen AT TIME ZONE 'UTC')::date=a.day),false
+                  FROM activity a WHERE kind='guild_xp' GROUP BY a.person,a.day,a.version
+            ), priced AS (
+                SELECT s.*,doc,coalesce(CASE WHEN outside AND kind='raid' THEN
+                  coalesce(doc->'reasons'->>'outside_raid',(SELECT doc->'reasons'->>'outside_raid' FROM $ns.rules WHERE guild=$1 ORDER BY version DESC LIMIT 1))
+                  END,doc->'reasons'->>kind) AS reason,(doc->'xp'->>kind)::numeric AS rate,
+                  (doc->>'full')::numeric AS full_rate,(doc->>'extra')::numeric AS extra,
+                  coalesce((SELECT sum(raw) FROM $ns.ledger l WHERE l.guild=$1 AND l.person=s.person AND l.day=s.day),0) AS prior
+                FROM sources s JOIN $ns.rules USING(version)
+            ), points AS (
+                SELECT *,CASE WHEN kind='guild_xp' THEN greatest(0,
+                  floor(rate*least((doc->>'days')::numeric,units/$NORMAL_DAY)) -
+                  coalesce((SELECT sum(raw) FROM $ns.ledger l
+                    WHERE l.guild=$1 AND l.person=p.person AND l.day=p.day AND l.kind='guild_xp'),0))
+                  ELSE units*rate END AS value FROM priced p
+            ), totals AS (
+                SELECT *,prior+sum(value) OVER(PARTITION BY person,day ORDER BY kind='presence' DESC,key) AS total
+                FROM points WHERE value>0
+            )
+            INSERT INTO $ns.ledger(guild,person,day,version,kind,key,reason,raw,xp)
+            SELECT $1,person,day,version,kind,key,reason,least(value,full_rate+extra),
+              least(total,full_rate)+floor(least(extra,greatest(0,total-full_rate))/4)
+              -least(total-value,full_rate)-floor(least(extra,greatest(0,total-value-full_rate))/4)
+            FROM totals WHERE total-value<full_rate+extra ORDER BY person,day,total
+            ON CONFLICT DO NOTHING
+            """,[b.guild.clone(),speaker.clone(),sent.clone()])?
+        awards
+    })?
+}
+
+priv const AWARD_SCOPE: str = """
+    guild=$1 AND (version::text=$2 OR 'h'||id=$2 OR (kind='event' AND 'e'||split_part(key,'/',2)=$2))
+    AND reverses IS NULL AND item IS NULL
+    """
+
+priv fn award_name(target: str) -> str {
+    if target.starts_with("e") { return "event $target" }
+    if target.starts_with("h") { return "award $target" }
+    "rules $target"
+}
+
+priv fn reverse_awards(mut db: pg.Conn, b: Book, target: str, actor: str, reason: str, through: u64) -> Vec<Vec<str>>
+    needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+    let ns = b.space
+    if reason.trim().is_empty() || !snowflake(actor) { fail .Config("correction") }
+    rows(mut db,"""
+        WITH undone AS (
+            INSERT INTO $ns.ledger(guild,person,key,day,kind,reason,version,xp,coins,reverses,actor)
+            SELECT guild,person,'undo/'||id,day,'undo',$3,version,-xp,-coins,id,$4
+              FROM $ns.ledger WHERE $AWARD_SCOPE AND id<=$5::bigint
+              ORDER BY person,id ON CONFLICT DO NOTHING RETURNING person
+        ) SELECT DISTINCT person,count(*) OVER () FROM undone
+        """,[b.guild.clone(),target.clone(),reason.clone(),actor.clone(),"$through"])?
+}
+
+priv fn level_moment(level: u64) -> str { "{\"type\":\"moment\",\"kind\":\"level\",\"level\":$level}" }
+
+priv fn me(mut db: pg.Conn, b: Book, person: str, access: RoomAccess = RoomAccess {}) -> str needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+    if !b.progression { return r#"{"type":"me","level":null,"coins":null,"quests":null,"look":{}}"# }
+    let ns = b.space
+    scalar(mut db,"""
+        SELECT (CASE WHEN $3::bool THEN jsonb_build_object('level',level,'xp',xp,
+          'from',100*level*(level-1),'to',100*level*(level+1)) ELSE '{"level":null}'::jsonb END)
+          || jsonb_build_object('type','me','coins',CASE WHEN $4::bool THEN coins END,'look',coalesce((SELECT look FROM $ns.outfit WHERE guild=$1 AND person=$2),'{}'::jsonb))
+          || CASE WHEN NOT ($5::bool OR $6::bool OR $7::bool) THEN '{"quests":null}'::jsonb ELSE (
+            SELECT jsonb_build_object('quests',coalesce(jsonb_agg(jsonb_strip_nulls(jsonb_build_object(
+              'id',qid,'kind',period,'text',label,'icon',icon,'goal',goal,'done',done,'other',other,'people',people,
+              'ends_at',ends::text||'T00:00:00Z','coins',CASE WHEN $4::bool AND pay>0 THEN pay END,
+              'note',nullif(r.doc->'cards'->kind->>'note',''),
+              'can_swap',can_swap,'state',CASE WHEN finished AND pay>0 THEN 'paid'
+                WHEN finished THEN 'finished' WHEN ends=today THEN 'settling' ELSE 'open' END))
+              ORDER BY period='guild',period,ends DESC,slot),'[]'::jsonb))
+            FROM (
+              SELECT 'd'||id AS qid,'daily' AS period,kind,label,icon,goal,done,day+1 AS ends,pay,
+                CASE WHEN swap_issue IS NULL THEN true END AS can_swap,finished,slot,version,NULL::jsonb AS other,NULL::int AS people
+              FROM $ns.card_progress WHERE $5::bool AND guild=$1 AND person=$2 AND day BETWEEN today-1 AND today
+              UNION ALL
+              SELECT 'w'||id,'weekly',kind,label,icon,goal,CASE WHEN kind='presence' THEN days ELSE units END,
+                day+7,pay,NULL,by_days IS NOT NULL,0,version,CASE WHEN kind!='presence' THEN
+                  jsonb_build_object('text',$WEEK_TEXT,'done',days,'goal',$WEEK_DAYS) END,NULL
+              FROM $ns.week_progress JOIN $ns.rules USING(guild,version)
+              WHERE $6::bool AND guild=$1 AND person=$2 AND day BETWEEN today-7 AND today
+              UNION ALL
+              SELECT 'g'||w.id,'guild','raid',w.label,w.icon,w.goal,w.done,w.day+7,
+                CASE WHEN $8::bool THEN coalesce(l.coins,CASE WHEN w.done<w.goal THEN w.pay ELSE 0 END) ELSE 0 END,
+                NULL,w.done>=w.goal,0,w.version,NULL,w.people
+              FROM $ns.guild_week w LEFT JOIN $ns.ledger l ON l.guild=w.guild AND l.key='guild/'||w.id AND l.person=$2
+              WHERE $7::bool AND w.guild=$1 AND w.day BETWEEN today-7 AND today
+            ) c JOIN $ns.rules r USING(version)
+            WHERE ends>today OR NOT finished AND kind!='chat' AND
+              CASE WHEN period='guild' THEN EXISTS(SELECT FROM $ns.raid_counter
+                WHERE guild=$1 AND (seen AT TIME ZONE 'UTC')::date=today-1)
+              ELSE EXISTS(SELECT FROM $ns.counter k JOIN linked_accounts ON minecraft_uuid=account AND linked_at<=seen
+                WHERE k.guild=$1 AND discord_user_id=$2 AND (period='weekly' OR k.kind=c.kind)
+                  AND k.seen>=((today-1)::timestamp AT TIME ZONE 'UTC')
+                GROUP BY account,k.kind HAVING max(seen)<(today::timestamp AT TIME ZONE 'UTC')) END
+          ) END
+        FROM (SELECT coalesce(level,1) level,coalesce(xp,0) xp,coalesce(coins,0) coins,(now() AT TIME ZONE 'UTC')::date today FROM (VALUES(1)) v
+          LEFT JOIN $ns.profile ON guild=$1 AND person=$2) p
+        """,[b.guild.clone(),person.clone(),"${one(b.doc.root,"levels") == "on"}",
+            "${one(b.doc.root,"coins") == "on"}","${one(b.doc.root,"cards") == "on"}","${one(b.doc.root,"weekly")=="on"}",
+            "${one(b.doc.root,"guild_quest")=="on" && (room_member(access) || access.guild_chat)}","${room_member(access)}"])?
+}
+
+priv fn review_awards(mut db: pg.Conn, b: Book, p: Panel, note: str = "") -> str needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+    let ns = b.space
+    let versions = rows(mut db,"""
+        SELECT version,max(id),count(*),sum(xp),sum(coins) FROM $ns.ledger l
+        WHERE guild=$1 AND reverses IS NULL AND item IS NULL AND NOT EXISTS(SELECT FROM $ns.ledger WHERE reverses=l.id)
+        GROUP BY version ORDER BY version DESC LIMIT 5
+        """,[b.guild.clone()])?
+    let parts: Vec<discord.Component> = [discord.Component.text("## Review awards\nReview one award, an event or a rules version. Levels stay the same.")]
+    if !note.is_empty() { parts.push(discord.Component.text(note)) }
+    for v in versions {
+        let confirm = p.clone()
+        confirm.index = std.num.parse_u64(v[1]) ?? fail .Codec("award")
+        let detail = "**Rules ${v[0]}**  ·  ${v[2]} awards\n${v[3]} XP  ·  Wallet change ${v[4]}"
+        parts.push(discord.Component.section([discord.Component.text(detail)],
+            discord.Component.button(panel_id(confirm,"preview",v[0]),"Review rules ${v[0]}",2,false)))
+    }
+    if versions.is_empty() { parts.push(discord.Component.text("No awards to undo.")) }
+    let events = rows(mut db,"""
+        SELECT 'e'||split_part(key,'/',2),reason,day FROM $ns.ledger l
+        WHERE guild=$1 AND kind='event' AND reverses IS NULL AND item IS NULL AND coins>0
+          AND NOT EXISTS(SELECT FROM $ns.ledger WHERE reverses=l.id)
+        GROUP BY key,reason,day ORDER BY max(id) DESC LIMIT 25
+        """,[b.guild.clone()])?
+    if !events.is_empty() {
+        let options: Vec<discord.Choice> = []
+        for e in events {
+            options.push(discord.Choice { value: e[0].clone(),label: e[1].clone(),description: .Some("${e[2]} UTC · ${e[0]}") })
+        }
+        parts.push(discord.Component.row([discord.Component.select(panel_id(p,"payout"),.Strings(options),"Review an event")]))
+    }
+    parts.push(discord.Component.row([discord.Component.button(panel_id(p,"lookup"),"Find by ID",2,false),
+        discord.Component.button(panel_id(p,"view","progression"),"Back",2,false)]))
+    settings_body(parts) ?? content("Reopen /settings.")
+}
+
+priv fn confirm_awards(mut db: pg.Conn, b: Book, p: Panel, target: str) -> str
+    needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+    let ns = b.space
+    let preview = rows(mut db,"""
+        SELECT count(DISTINCT person),sum(xp),sum(coins),max(id),min(reason) FROM $ns.ledger l
+        WHERE $AWARD_SCOPE AND ($3::bigint=0 OR id<=$3::bigint)
+          AND NOT EXISTS(SELECT FROM $ns.ledger WHERE reverses=l.id)
+        """,[b.guild.clone(),target.clone(),"${p.index}"])?
+    let v = preview[0]
+    if v[0] == "0" { return review_awards(mut db,b,p,"No matching awards to undo.")? }
+    let confirm = p.clone()
+    confirm.index = std.num.parse_u64(v[3]) ?? fail .Codec("award")
+    let detail = if snowflake(target) { "" } else { "\n${v[4]}" }
+    settings_body([
+        discord.Component.text("## Undo ${award_name(target)}?$detail\n**People affected**  ${v[0]}\n**XP to take back**  ${v[1]}\n**Wallet total to reverse**  ${v[2]}\nLevels stay the same. This cannot be undone."),
+        discord.Component.row([discord.Component.button(panel_id(confirm,"reverse",target),"Confirm undo",4,false),
+            discord.Component.button(panel_id(p,"credits"),"Cancel",2,false)])
+    ]) ?? content("Reopen /settings.")
+}

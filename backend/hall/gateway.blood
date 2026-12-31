@@ -1,0 +1,289 @@
+namespace hall;
+
+priv fn identify_delay(mut db: pg.Conn, ns: str, app: str, step: discord.Identify) -> u64
+    needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+    if step is .Begin {
+        let _ = rows(mut db,"""
+            INSERT INTO $ns.gateway_starts AS g VALUES($1,clock_timestamp(),5)
+            ON CONFLICT(application) DO UPDATE SET started=excluded.started,
+                spacing=CASE WHEN excluded.started-g.started < interval '3 minutes' THEN least(120,g.spacing*2) ELSE 5 END
+            """,[app.clone()])?
+        return 0
+    }
+    let ms = scalar(mut db,"""
+        SELECT greatest(0,ceil(1000*extract(epoch FROM started+make_interval(secs=>spacing)-clock_timestamp())))::bigint
+        FROM $ns.gateway_starts WHERE application=$1
+        """,[app.clone()])?
+    if ms.is_empty() { 0 } else { std.num.parse_u64(ms) ?? fail .Codec("identify delay") }
+}
+
+priv fn get(rest: discord.Rest, path: str) -> Vec<std.json.Value>
+    needs { discord.Transport, std.sys.Clock, std.sys.Random } fails { discord.Error } {
+    let response = rest.call(discord.Request { method: .Get, path: path.clone() })?
+    if !json_input(response.body) { fail discord.Error.Malformed }
+    std.json.decode<Vec<std.json.Value>>(response.body) ?? fail discord.Error.Malformed
+}
+
+priv fn webhook(rest: discord.Rest, config: Config, channel: str) -> Route
+    needs { discord.Transport, std.sys.Clock, std.sys.Random } fails { discord.Error } {
+    let path = "/channels/$channel/webhooks"
+    let response = rest.call(discord.Request { method: .Get, path: path.clone(), repeat: .Never })?
+    let hooks = std.json.decode<Vec<std.json.Value>>(response.body) ?? fail discord.Error.Malformed
+    let owned: Vec<str> = []
+    let url = ""
+    for pass in 0..2 {
+        for hook in hooks {
+            if number(hook,"type") != 1 || string(hook,"application_id") != config.application
+                || string(hook,"channel_id") != channel || !snowflake(string(hook,"id")) { continue }
+            let id = string(hook,"id")
+            let token = string(hook,"token")
+            owned.push(id.clone())
+            if url.is_empty() && !token.is_empty() { url = "https://discord.com/api/webhooks/$id/$token" }
+        }
+        if !url.is_empty() { return Route { channel: channel.clone(), owned, url: std.Redacted.new(url) } }
+        if pass == 1 || !owned.is_empty() { fail discord.Error.Malformed }
+        let body = "{\"name\":${std.json.encode(config.brand)}}"
+        let res = rest.call(discord.Request { method: .Post, path: path.clone(), body, repeat: .Never })?
+        hooks = [std.json.Value.parse(res.body) ?? fail discord.Error.Malformed]
+    }
+    fail discord.Error.Malformed
+}
+
+priv fn synchronize(rest: discord.Rest, cfg: Config, resuming: bool = false) -> Directory
+    needs { discord.Transport, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { discord.Error } {
+    let base = "/guilds/${cfg.room.guild}"
+    let d = Directory { bot: cfg.application.clone() }
+    for role in get(rest,"$base/roles")? { put_role(mut d,cfg.room,role) }
+    for id in cfg.room.roles { if !d.labels.contains(id) { log("configured_role_missing",0) } }
+    if resuming { put_emoji(mut d,get(rest,"$base/emojis")?) }
+    let channels = get(rest,"$base/channels") ?? {
+        if resuming { fail discord.Error.Malformed }
+        log("channel_names_unavailable",0)
+        []
+    }
+    for channel in channels { put_channel(mut d,channel) }
+    let after: u64 = 0
+    loop {
+        let batch = get(rest,"$base/members?limit=1000&after=$after")?
+        let before = after
+        for data in batch {
+            put_member(mut d,data)
+            let id = string(field(data,"user"),"id")
+            if snowflake(id) { after = std.num.max(after,std.num.parse_u64(id) ?? 0) }
+        }
+        if batch.len() < 1000 || after == before { break }
+    }
+    if d.ignored > 0 { log("directory_records_ignored",0) }
+    d
+}
+
+priv fn since_id(ms: i64) -> str {
+    let delta = std.num.max(1i64,ms-1420070400000)
+    "${delta.to_u64() << 22}"
+}
+
+priv fn history_access(d: Directory, room: Room) -> bool {
+    let mask = 1024u64 | 65536u64
+    channel_permissions(d,room.guild,room.channel) & mask == mask
+}
+
+priv fn history(bus: Bus, rest: discord.Rest, room: Room, refresh: Refresh)
+    needs { discord.Transport, std.sys.Clock, std.sys.Random } fails { discord.Error } {
+    let floor = since_id(std.sys.Clock.wall().ns/1000000-86400000)
+    let after = std.num.max(std.num.parse_u64(refresh.after) ?? 0,std.num.parse_u64(floor) ?? 0)
+    while !bus.stop.load(.Acquire) {
+        let messages = get(rest,"/channels/${room.channel}/messages?limit=100&after=$after")?
+        messages.sort_by_key { msg => std.num.parse_u64(string(msg,"id")) ?? 0 }
+        let done = messages.len() < 100
+        if !done {
+            let last = std.num.parse_u64(string(messages[messages.len()-1],"id")) ?? 0
+            if last <= after { done = true }
+            after = last
+        }
+        report_back(bus,.History { epoch: refresh.epoch, messages, complete: done })
+        if done { return }
+    }
+}
+
+priv fn dispatch(mut db: pg.Conn, mut svc: Service, bus: Bus, event: discord.Event)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } fails { pg.Error } {
+    let .Dispatch { kind, data, arrived_ns, .. } = event else { return }
+    let value = std.json.Value.parse(data) ?? return
+    if svc.hall.book.progression && kind=="GUILD_CREATE" && string(value,"id")==svc.hall.book.guild &&
+        field(value,"guild_scheduled_events").is_array() {
+        let ns = svc.hall.book.space
+        let absent = rows(mut db,"""
+            SELECT mirror FROM $ns.event WHERE guild=$1 AND state='posted' AND starts>now() AND mirror IS NOT NULL
+              AND NOT EXISTS(SELECT FROM jsonb_array_elements($2::jsonb) item WHERE item->>'id'=mirror)
+            """,[svc.hall.book.guild.clone(),field(value,"guild_scheduled_events").encode()])?
+        for e in absent { let _ = cancel_event(mut db,mut svc,e[0],"Cancelled in Discord.",true)? }
+    }
+    if svc.hall.book.progression && string(value,"guild_id")==svc.hall.book.guild &&
+        (kind=="GUILD_SCHEDULED_EVENT_DELETE" || (kind=="GUILD_SCHEDULED_EVENT_UPDATE" && number(value,"status")==4)) {
+        let _ = cancel_event(mut db,mut svc,string(value,"id"),"Cancelled in Discord.",true)?
+        return
+    }
+    if kind == "INTERACTION_CREATE" {
+        let i = discord.parse_interaction(data,arrived_ns) ?? return
+        let mask = bits(field(value,"member"),"permissions")
+        let permissions = if needs_role_check(svc,i,mask) { mask } else { 0 }
+        if permissions!=0 || application_control(svc.config,i) {
+            let message = string(field(value,"message"),"id")
+            let roster = if i.custom_id.starts_with("odyssey_review:") { svc.hall.roster.clone() } else { Roster {} }
+            if bus.applications.try_send(ApplicationJob { interaction: i.clone(), message, roster, permissions }).is_err() {
+                let _ = bus.responses.try_send(ResponseJob { interaction: i.clone(), body: content("Please try again in a moment.") })
+            }
+            return
+        }
+        let rev = svc.hall.book.revision
+        let response = interaction(mut db,mut svc,i,value) catch {
+            pg.Error.Server(e) if request_error(e.code) => return,
+            e => fail e,
+        }
+        if response is .Some(job) { let _ = bus.responses.try_send(job.clone()) }
+        if i.custom_id.starts_with("v1.forget.") {
+            arm_audit(bus.audit.posts,0)
+            if owns(svc.config,.Applications) { let _ = bus.updates.try_send(.Applications(0)) }
+        }
+        if rev != svc.hall.book.revision && owns(svc.config,.Applications) { let _ = bus.updates.try_send(.Applications(0)) }
+    } else if kind == "MESSAGE_DELETE" || kind == "MESSAGE_DELETE_BULK" {
+        remove_messages(mut db,mut svc.hall,svc.config.room,value)?
+    } else if kind == "MESSAGE_CREATE" {
+        if !svc.config.check_channel.is_empty() && string(value,"channel_id") == svc.config.check_channel {
+            check_echo(mut svc.live.probe,svc.config,value)
+            return
+        }
+        if receive(svc.hall.directory,svc.config.room,value,false) is .Some(msg) {
+            ingest(mut db,mut svc.hall,svc.config.room,msg)?
+        }
+    } else {
+        amend(mut svc.hall.directory,svc.config.room,kind,value)
+        if owns(svc.config,.Guests) && (kind.starts_with("GUILD_MEMBER") || kind == "GUILD_ROLE_DELETE") {
+            svc.hall.revisit = true
+        }
+    }
+}
+
+@derive(Copy)
+priv struct Backoff { at: u64 = 0, delay: u64 = 0 }
+
+priv fn schedule(mut attempt: Backoff, bus: Bus, action: Sync, now: u64) {
+    if now >= attempt.at && bus.refresh.try_send(action.clone()).is_ok() { attempt.at = std.u64.MAX }
+}
+
+priv fn retried(mut attempt: Backoff, name: str, ok: bool) needs { std.sys.Clock, std.sys.Stdio } {
+    if ok {
+        if attempt.delay > 0 { log("${name}_recovered",0) }
+        attempt.delay = 0
+        attempt.at = std.u64.MAX
+    } else {
+        if attempt.delay == 0 { log("${name}_unavailable",0) }
+        attempt.delay = std.num.clamp(attempt.delay*2,5000,180000)
+        attempt.at = tick()+attempt.delay
+    }
+}
+
+priv fn setup_result(mut live: Live, lane: str, ok: bool) needs { std.sys.Clock, std.sys.Stdio } {
+    if !ok { let _ = live.routes.remove(lane) }
+    if lane == "eco" { retried(mut live.economy,"economy_webhook",ok) }
+    else { retried(mut live.bridge,"bridge_webhook",ok) }
+}
+
+priv fn remember(mut db: pg.Conn, mut svc: Service, lane: str, route: Route)
+    needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+    for id in route.owned {
+        let _ = rows(mut db,"""
+            INSERT INTO bridge_webhooks(webhook_id,guild_id,channel_id,application_id)
+            VALUES($1,$2,$3,$4) ON CONFLICT(webhook_id) DO UPDATE SET
+              guild_id=EXCLUDED.guild_id,channel_id=EXCLUDED.channel_id,application_id=EXCLUDED.application_id
+            """,[id.clone(),svc.config.room.guild.clone(),route.channel.clone(),svc.config.application.clone()])?
+    }
+    svc.live.routes.insert(lane.clone(),route.clone())
+    svc.hall.delivery = 0
+}
+
+priv fn apply_dispatch(mut db: pg.Conn, mut svc: Service, bus: Bus, event: discord.Event)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } fails { pg.Error } {
+    let .Dispatch { kind, seq, .. } = event else { return }
+    let command = kind == "INTERACTION_CREATE"
+    if seq <= svc.live.gateway.seq || (command && seq <= svc.live.gateway.commands) { return }
+    if command { svc.live.gateway.commands = seq }
+    dispatch(mut db,mut svc,bus,event)?
+    if command { svc.live.gateway.renew = 0 }
+    if !command || !svc.live.catchup { svc.live.gateway.seq = seq }
+}
+
+priv fn gateway_update(mut db: pg.Conn, mut svc: Service, bus: Bus, update: Update)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, tls.Tls } fails { pg.Error } {
+    match update {
+        .Gateway(event) => {
+            if event is .Disconnected || event is .Ready { .. } || event is .Resumed {
+                if event is .Disconnected {
+                    svc.live.restarts += 1
+                    svc.live.gateway.history_access = .None
+                }
+                svc.live.epoch += 1
+                svc.live.sync_at = if event is .Disconnected { std.u64.MAX } else { tick() }
+                svc.hall.directory.connected = false
+                if owns(svc.config,.Guests) { svc.hall.revisit = true }
+                if event is .Ready { .. } {
+                    begin_gateway(mut db,mut svc,event)?
+                    svc.live.pending.clear()
+                }
+                svc.live.gateway.online = !(event is .Disconnected)
+                svc.live.catchup = true
+                return
+            }
+            if event is .Dispatch { seq, .. } && seq <= svc.live.gateway.seq { return }
+            if svc.live.catchup && !(event is .Dispatch { kind: "INTERACTION_CREATE", .. }) {
+                if owns(svc.config,.Audit) && svc.live.pending.len() >= 1024 && event is .Dispatch { kind, .. } && kind.starts_with("GUILD_MEMBER") {
+                    bus.audit.refresh_members.store(true,.Release)
+                } else if svc.live.pending.len() >= 2048 { svc.live.fatal = true }
+                else { svc.live.pending.push(event.clone()) }
+            } else { apply_dispatch(mut db,mut svc,bus,event)? }
+        },
+        .Restored(directory) => {
+            svc.live.gateway.history_access = .Some(history_access(directory,svc.config.room))
+            svc.hall.directory = directory.clone()
+            svc.hall.directory.people_changed = true
+        },
+        .Synced { epoch, data } => {
+            if epoch != svc.live.epoch { return }
+            let .Some(setup) = data else {
+                svc.live.sync_at = tick()+5000
+                return
+            }
+            let emoji = std.mem.take(mut svc.hall.directory.emoji)
+            svc.hall.directory = setup.clone()
+            svc.hall.directory.people_changed = true
+            svc.hall.directory.emoji = emoji
+            if svc.live.routes.remove("bridge").is_some() { svc.live.bridge.at = 0 }
+            if svc.live.routes.remove("eco").is_some() { svc.live.economy.at = 0 }
+            presentations(mut db,mut svc.hall)?
+        },
+        .Hook { lane, channel, route } => {
+            if channel != (if lane == "eco" { svc.config.eco } else { svc.config.room.channel }) { return }
+            setup_result(mut svc.live,lane,route.is_some())
+            if route is .Some(found) { remember(mut db,mut svc,lane,found)? }
+        },
+        .Checked(id) => svc.live.probe.receipt = id.clone(),
+        .Registered(ok) => retried(mut svc.live.commands,"command_registration",ok),
+        .History { epoch, messages, complete } => {
+            if epoch != svc.live.epoch { return }
+            for data in messages {
+                if receive(svc.hall.directory,svc.config.room,data,true) is .Some(msg) {
+                    ingest(mut db,mut svc.hall,svc.config.room,msg)?
+                }
+            }
+            if complete {
+                svc.live.catchup = false
+                svc.hall.directory.connected = true
+                if owns(svc.config,.Guests) { svc.hall.revisit = true }
+                let pending = std.mem.take(mut svc.live.pending)
+                for event in pending { apply_dispatch(mut db,mut svc,bus,event)? }
+                presentations(mut db,mut svc.hall)?
+            } else if messages.is_empty() { svc.live.sync_at = tick()+5000 }
+        },
+        _ => (),
+    }
+}

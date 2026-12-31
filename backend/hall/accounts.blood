@@ -1,0 +1,104 @@
+namespace hall
+
+priv fn install_accounts(mut db: pg.Conn, ns: str) needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+    let _ = db.simple_query("""
+        CREATE TABLE IF NOT EXISTS $ns.accounts(
+            minecraft_uuid uuid PRIMARY KEY, discord_user_id text NOT NULL, minecraft_username text NOT NULL,
+            is_main boolean NOT NULL, linked_at timestamptz NOT NULL DEFAULT now());
+        CREATE UNIQUE INDEX IF NOT EXISTS main_account ON $ns.accounts(discord_user_id) WHERE is_main;
+        CREATE TABLE IF NOT EXISTS $ns.account_moves(
+            id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY, old_owner text NOT NULL, new_owner text NOT NULL,
+            account uuid NOT NULL, name text NOT NULL, moved timestamptz NOT NULL DEFAULT now(),
+            retry timestamptz DEFAULT now(), attempts int NOT NULL DEFAULT 0);
+        CREATE TABLE IF NOT EXISTS $ns.link_pause(digest bytea PRIMARY KEY, expires timestamptz NOT NULL);
+        CREATE TABLE IF NOT EXISTS $ns.room_sessions(
+            token_hash bytea PRIMARY KEY CHECK(length(token_hash)=32), minecraft_uuid uuid NOT NULL,
+            expires_at timestamptz NOT NULL DEFAULT now()+interval '12 hours');
+        CREATE INDEX IF NOT EXISTS room_expiry ON $ns.room_sessions(expires_at);
+        CREATE OR REPLACE TEMP VIEW room_tokens AS SELECT * FROM $ns.room_sessions;
+        CREATE OR REPLACE TEMP VIEW linked_accounts AS
+            SELECT minecraft_uuid,discord_user_id,minecraft_username,true AS is_main,linked_at FROM identity_links
+            UNION ALL SELECT minecraft_uuid,discord_user_id,minecraft_username,false,linked_at FROM $ns.accounts WHERE NOT is_main;
+        WITH retired AS (
+            DELETE FROM $ns.accounts a WHERE NOT EXISTS (
+                SELECT FROM identity_links l JOIN $ns.accounts m USING(discord_user_id,minecraft_uuid,linked_at)
+                WHERE m.is_main AND l.discord_user_id=a.discord_user_id)
+            OR EXISTS (SELECT FROM identity_links l WHERE l.minecraft_uuid=a.minecraft_uuid AND l.discord_user_id<>a.discord_user_id)
+            RETURNING minecraft_uuid
+        )
+        DELETE FROM $ns.room_sessions WHERE minecraft_uuid IN (SELECT minecraft_uuid FROM retired);
+        INSERT INTO $ns.accounts(minecraft_uuid,discord_user_id,minecraft_username,is_main,linked_at)
+        SELECT minecraft_uuid,discord_user_id,minecraft_username,true,linked_at FROM identity_links
+        ON CONFLICT(minecraft_uuid) DO UPDATE SET minecraft_username=excluded.minecraft_username,
+            discord_user_id=excluded.discord_user_id,is_main=true;
+        """)?
+}
+
+priv fn link_account(mut db: pg.Conn, pick: Selection, ns: str = "pg_temp", require_guest: bool = false) -> u16
+    needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+    db.tx<u16>({ mut tx: pg.Conn =>
+        let _ = tx.simple_query("LOCK TABLE $ns.accounts IN SHARE ROW EXCLUSIVE MODE")?
+        if require_guest && scalar(mut tx,"SELECT person FROM $ns.guest_passes WHERE person=$1 AND expires>clock_timestamp() FOR SHARE",[pick.person.clone()])?.is_empty() {
+            return 403u16
+        }
+        let args: Vec<str> = [pick.attempt.clone(),pick.person.clone(),pick.profile.uuid.clone(),pick.claim.clone()]
+        let claimed = rows(mut tx,"""
+            SELECT oauth_profiles,EXISTS(
+                SELECT FROM link_attempts done WHERE done.discord_user_id=$2 AND done.completed_at>l.created_at
+                  AND done.selected_minecraft_uuid<>$3::uuid
+            ) OR EXISTS(
+                SELECT FROM $ns.accounts a WHERE a.linked_at>l.created_at AND
+                  (a.discord_user_id=$2 OR a.minecraft_uuid IN (SELECT (p->>'uuid')::uuid FROM jsonb_array_elements(oauth_profiles) p)))
+            FROM link_attempts l WHERE id=$1::uuid AND discord_user_id=$2 AND completed_at IS NULL
+              AND expires_at>now() AND browser_session_hash IS NOT NULL AND oauth_completed_at IS NOT NULL
+              AND csrf_token_hash=decode($4,'hex') AND oauth_profiles @> jsonb_build_array(jsonb_build_object('uuid',$3::text))
+            FOR UPDATE
+            """,args)?
+        if claimed.is_empty() { return 400u16 }
+        if claimed[0][1] == "t" { return 409u16 }
+        let owners = rows(mut tx,"""
+            WITH moved AS (
+                DELETE FROM $ns.accounts a USING jsonb_to_recordset($1::jsonb) p(uuid uuid)
+                WHERE a.minecraft_uuid=p.uuid AND a.discord_user_id<>$2 RETURNING a.*
+            ), logged AS (
+                INSERT INTO $ns.account_moves(old_owner,new_owner,account,name)
+                SELECT discord_user_id,$2,minecraft_uuid,minecraft_username FROM moved RETURNING old_owner,account
+            ), revoked AS (
+                DELETE FROM $ns.room_sessions WHERE minecraft_uuid IN (SELECT account FROM logged)
+            )
+            SELECT DISTINCT old_owner FROM logged
+            """,[claimed[0][0].clone(),pick.person.clone()])?
+        for owner in owners {
+            let _ = rows(mut tx,"""
+                UPDATE $ns.accounts SET is_main=true WHERE minecraft_uuid=(
+                    SELECT minecraft_uuid FROM $ns.accounts WHERE discord_user_id=$1
+                    ORDER BY is_main DESC,linked_at,minecraft_uuid LIMIT 1)
+                """,[owner[0].clone()])?
+            mirror_main(mut tx,ns,owner[0])?
+        }
+        let _ = rows(mut tx,"UPDATE $ns.accounts SET is_main=false WHERE discord_user_id=$1 AND is_main",[pick.person.clone()])?
+        let _ = rows(mut tx,"""
+            INSERT INTO $ns.accounts(minecraft_uuid,discord_user_id,minecraft_username,is_main)
+            SELECT uuid,$2,username,uuid=$3::uuid FROM jsonb_to_recordset($1::jsonb) p(uuid uuid,username text)
+            ON CONFLICT(minecraft_uuid) DO UPDATE SET minecraft_username=excluded.minecraft_username,is_main=excluded.is_main
+            """,[claimed[0][0].clone(),pick.person.clone(),pick.profile.uuid.clone()])?
+        mirror_main(mut tx,ns,pick.person)?
+        let _ = rows(mut tx,"""
+            UPDATE link_attempts SET selected_minecraft_uuid=$2::uuid,completed_at=clock_timestamp(),
+                browser_session_hash=NULL,oauth_profiles=NULL,csrf_token_hash=NULL WHERE id=$1::uuid
+            """,[pick.attempt.clone(),pick.profile.uuid.clone()])?
+        200u16
+    })?
+}
+
+priv fn mirror_main(mut db: pg.Conn, ns: str, person: str) needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+    let _ = rows(mut db,"""
+        DELETE FROM identity_links l WHERE discord_user_id=$1 AND NOT EXISTS (
+            SELECT FROM $ns.accounts a WHERE a.discord_user_id=$1 AND a.is_main AND a.minecraft_uuid=l.minecraft_uuid)
+        """,[person.clone()])?
+    let _ = rows(mut db,"""
+        INSERT INTO identity_links(discord_user_id,minecraft_uuid,minecraft_username,linked_at)
+        SELECT discord_user_id,minecraft_uuid,minecraft_username,linked_at FROM $ns.accounts WHERE discord_user_id=$1 AND is_main
+        ON CONFLICT(discord_user_id) DO UPDATE SET minecraft_username=excluded.minecraft_username,updated_at=now()
+        """,[person.clone()])?
+}

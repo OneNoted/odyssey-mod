@@ -1,0 +1,71 @@
+namespace hall
+
+priv const WEEK_DAYS: str = "coalesce((doc->>'weekly_days')::int,4)"
+priv const WEEK_TEXT: str = "replace(doc#>>'{cards,presence,one}','{goal}',($WEEK_DAYS)::text)"
+
+priv fn personal_quests(b: Book) -> bool {
+    one(b.doc.root,"cards")=="on" || one(b.doc.root,"weekly")=="on"
+}
+
+priv fn install_week(mut db: pg.Conn, ns: str) needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+    let _ = db.simple_query("""
+        CREATE TABLE IF NOT EXISTS $ns.week(
+          id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY, guild text NOT NULL, person text NOT NULL, day date NOT NULL,
+          version bigint NOT NULL REFERENCES $ns.rules, kind text NOT NULL, goal bigint NOT NULL CHECK(goal>0),
+          label text NOT NULL, icon text NOT NULL, pay integer NOT NULL, chats date[] NOT NULL DEFAULT '{}',
+          by_days boolean, UNIQUE(guild,person,day));
+        ALTER TABLE $ns.gain ADD COLUMN IF NOT EXISTS for_weekly boolean NOT NULL DEFAULT false,
+          ADD COLUMN IF NOT EXISTS week_day date;
+        CREATE INDEX IF NOT EXISTS gain_week ON $ns.gain(guild,person,week_day);
+        CREATE OR REPLACE VIEW $ns.week_progress AS
+          SELECT w.*,greatest(CASE WHEN by_days IS FALSE THEN goal ELSE 0 END,play.total) AS units,
+            greatest(CASE WHEN by_days THEN $WEEK_DAYS ELSE 0 END,play.days) AS days
+          FROM $ns.week w JOIN $ns.rules USING(guild,version) CROSS JOIN LATERAL (
+            SELECT sum(amount) AS total,count(DISTINCT played) AS days FROM (
+              SELECT week_day AS played,CASE WHEN w.kind IN ('raid','war','world')
+                THEN max(amount-covered) FILTER(WHERE kind=w.kind) ELSE sum(amount) FILTER(WHERE kind=w.kind) END AS amount
+              FROM $ns.gain WHERE guild=w.guild AND person=w.person AND week_day BETWEEN w.day AND w.day+6
+              GROUP BY week_day,seen
+              UNION ALL SELECT unnest(w.chats),0
+            ) activity
+          ) play;
+        """)?
+}
+
+priv fn finish_week(mut db: pg.Conn,b: Book,at: str,speaker: str = "") -> Vec<Vec<str>> needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+    let ns = b.space
+    if speaker.is_empty() {
+        let _ = rows(mut db,"""
+            WITH eligible AS (
+              SELECT DISTINCT ON(g.id) g.id,least((g.seen AT TIME ZONE 'UTC')::date,w.day+6) AS played
+              FROM $ns.gain g JOIN $ns.week w USING(guild,person)
+              WHERE g.guild=$1 AND g.week_day IS NULL AND g.for_weekly AND g.amount>g.covered AND w.by_days IS NULL
+                AND g.seen<=$2::timestamptz AND g.seen>=$2::timestamptz-interval '8 days'
+                AND g.seen>=(w.day::timestamp AT TIME ZONE 'UTC') AND g.since<((w.day+7)::timestamp AT TIME ZONE 'UTC')
+                AND ($2::timestamptz AT TIME ZONE 'UTC')::date<=w.day+7
+              ORDER BY g.id,w.day
+            )
+            UPDATE $ns.gain g SET week_day=e.played FROM eligible e WHERE g.id=e.id
+            """,[b.guild.clone(),at.clone()])?
+    } else {
+        let _ = rows(mut db,"""
+            UPDATE $ns.week SET chats=array_append(chats,sent)
+            FROM (SELECT ($2::timestamptz AT TIME ZONE 'UTC')::date AS sent) t
+            WHERE guild=$1 AND person=$3 AND by_days IS NULL AND sent BETWEEN day AND day+6 AND sent<>ALL(chats)
+              AND NOT EXISTS(SELECT FROM $ns.history WHERE guild=$1 AND key LIKE 'weekly/%' AND changed>=$2::timestamptz)
+            """,[b.guild.clone(),at.clone(),speaker.clone()])?
+    }
+    rows(mut db,"""
+        WITH finished AS (
+          UPDATE $ns.week w SET by_days=p.units<p.goal,pay=CASE WHEN $3::bool THEN w.pay ELSE 0 END
+          FROM $ns.week_progress p JOIN $ns.rules USING(guild,version) WHERE w.id=p.id AND w.guild=$1 AND w.by_days IS NULL AND ($4='' OR w.person=$4)
+            AND ($2::timestamptz AT TIME ZONE 'UTC')::date BETWEEN w.day AND w.day+7
+            AND (p.units>=p.goal OR p.days>=$WEEK_DAYS) RETURNING w.*
+        )
+        INSERT INTO $ns.ledger(guild,person,day,key,version,kind,reason,coins)
+        SELECT guild,person,day,'week/'||id,version,'weekly',
+          CASE WHEN by_days THEN $WEEK_TEXT ELSE label END,pay
+        FROM finished JOIN $ns.rules USING(guild,version) ORDER BY person,id
+        RETURNING person,'w'||split_part(key,'/',2),reason,coins
+        """,[b.guild.clone(),at.clone(),"${one(b.doc.root,"coins")=="on"}",speaker.clone()])?
+}

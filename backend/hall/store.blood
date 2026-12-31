@@ -1,0 +1,68 @@
+namespace hall;
+
+priv fn rows(mut db: pg.Conn, sql: str, args: Vec<str> = []) -> Vec<Vec<str>>
+    needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+    let params = args.map { arg => pg.Param.text(arg) }
+    let result = db.query(sql, params, std.Hash.hash(sql), .Auto)?
+    let out: Vec<Vec<str>> = []
+    for row in result.rows {
+        let fields: Vec<str> = []
+        for field in row {
+            if field is .Some(bytes) { fields.push(std.bytes.to_str(bytes) ?? fail .Codec("utf8")) }
+            else { fields.push("") }
+        }
+        out.push(move fields)
+    }
+    out
+}
+
+priv fn scalar(mut db: pg.Conn, sql: str, args: Vec<str> = []) -> str
+    needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+    let result = rows(mut db, sql, args)?
+    if result.is_empty() { return "" }
+    result[0][0].clone()
+}
+
+priv fn known_schema(mut db: pg.Conn) -> bool needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+    let history = scalar(mut db, """
+        SELECT encode(sha256(convert_to(string_agg(version::text || encode(checksum,'hex'), ',' ORDER BY version)
+            FILTER (WHERE version<=33),'UTF8')),'hex')
+        FROM _sqlx_migrations HAVING bool_and(success)
+        """)?
+    if history != "59fdafe936ae3e95ddfb8697051f8880a0dde13af6a561e061c51f367b0d6c4e" { return false }
+    let layout = scalar(mut db, """
+        SELECT encode(sha256(convert_to(string_agg(t || ':' || attname || ':' || format_type(atttypid,atttypmod) || ':' || attnotnull::text,
+            ',' ORDER BY t COLLATE "C", attnum),'UTF8')),'hex')
+        FROM unnest(ARRAY['link_attempts','identity_links','minecraft_sessions','minecraft_auth_challenges',
+            'bridge_events','bridge_event_observers','guild_activity','bridge_webhooks']) t
+        JOIN pg_attribute ON attrelid=to_regclass(t) AND attnum>0 AND NOT attisdropped
+        """)?
+    layout == "d452e667794c29c62d0380bffb3efebe2976168af0f05b305a36d065d5dbb88a"
+}
+
+priv fn elect(mut db: pg.Conn) -> bool needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+    scalar(mut db, "SELECT pg_try_advisory_lock(7633174703761304684)")? == "t"
+}
+
+priv fn history_cursor(mut db: pg.Conn, replaying: bool) -> str needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+    scalar(mut db,"""
+        SELECT source_discord_id FROM bridge_events WHERE source='discord'
+          AND (NOT $1::boolean OR retry_at IS NULL OR accepted_at <= now()-interval '2 minutes')
+        ORDER BY length(source_discord_id) DESC, source_discord_id DESC LIMIT 1
+        """,["$replaying"])?
+}
+
+priv fn retain(mut db: pg.Conn) needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+    let _ = db.simple_query("""
+        UPDATE bridge_events SET retry_at=NULL WHERE source='discord' AND retry_at IS NOT NULL
+          AND accepted_at <= now()-interval '2 minutes';
+        UPDATE bridge_events SET body=NULL, item_shares='[]', guild_event=NULL, redacted_at=now()
+          WHERE accepted_at <= now()-interval '24 hours' AND redacted_at IS NULL;
+        DELETE FROM bridge_events WHERE created_at < now()-interval '30 days';
+        DELETE FROM link_attempts WHERE expires_at < now()-interval '1 day';
+        DELETE FROM minecraft_auth_challenges WHERE expires_at < now()-interval '1 day';
+        DELETE FROM minecraft_sessions WHERE expires_at < now()-interval '1 day';
+        """)?
+}
+
+priv fn hash(data: str) -> str { std.enc.hex_32(std.crypto.sha256(data)) }

@@ -1,0 +1,432 @@
+namespace hall
+
+@tag("postgres")
+test "economy retries alone and drains in order while bridge stays live" {
+    provide { crypto.Unaudited, std.sys.Host, tls.Disabled, discord.Offline, Fake } {
+        let db = local_database()?
+        defer { db.close() }
+        fixture(mut db)?
+        let rest = test_bot()?
+        defer rest.close()
+        let poll = std.sys.Poll.open()?
+        defer std.sys.Poll.close(mut poll)?
+        let bus = Bus { wake: poll.waker(std.sys.Token { raw: 0 })? }
+        defer release_bus(move bus)
+        let svc = sandbox_service()?
+        svc.config.eco = "81"
+        svc.live.bridge.at = std.u64.MAX
+        svc.live.commands.at = std.u64.MAX
+        let route = Route { channel: "80", owned: ["55"], url: std.Redacted.new("local") }
+        remember(mut db,mut svc,"bridge",route)?
+        let due = Timers { roster: std.u64.MAX, presentation: std.u64.MAX, cleanup: std.u64.MAX, heartbeat: std.u64.MAX }
+        let sockets: Vec<Socket> = []
+        provide { std.sim.SimClockStore, std.sim.SimClock } {
+            for pair in [(FIRST,SECOND,"Stone"),(THIRD,FOURTH,"Coal")] {
+                let event = Event.BankDeposit { player: "Quartz", count: 3, item: pair.2.clone() }
+                observe(mut db,mut svc.hall,1,notice(pair.0,event,""))?
+                observe(mut db,mut svc.hall,2,notice(pair.1,event,""))?
+            }
+            observe(mut db,mut svc.hall,0,report(HOME,"Hello"))?
+            let _ = rows(mut db,"UPDATE bridge_events SET retry_at=now() WHERE source='wynn'")?
+            for pause in [5000u64,10000u64,0u64] {
+                work(mut db,mut svc,mut due,bus,mut sockets)?
+                assert bus.refresh.try_recv() is .Ok(.Hook("eco"))
+                if pause == 5000 { discord.Fake.reply(503,"{}") }
+                else if pause > 0 { discord.Fake.reply(403,"{}") }
+                else { discord.Fake.reply(200,r#"[{"type":1,"id":"56","channel_id":"81","token":"fake","application_id":"90"}]"#) }
+                let found = (try webhook(rest,svc.config,svc.config.eco)).ok()
+                gateway_update(mut db,mut svc,bus,.Hook { lane: "eco", channel: "81", route: found })?
+                assert svc.hall.directory.connected && !svc.live.catchup
+                if pause == 5000 {
+                    let .Ok(task) = bus.bridge.try_recv() else { fail NotFound {} }
+                    assert task.job.message.text == "Hello"
+                    report_back(bus,.Posted { job: task.job.clone(), result: .Delivered("900") })
+                }
+                if pause > 0 {
+                    std.sys.Clock.sleep(std.time.millis(pause.to_i64()-1))
+                    work(mut db,mut svc,mut due,bus,mut sockets)?
+                    assert bus.refresh.len() == 0 && bus.eco.len() == 0
+                    std.sys.Clock.sleep(std.time.millis(1))
+                }
+            }
+            assert discord.Fake.requests().len() == 3
+            for item in ["Stone","Coal"] {
+                std.sys.Clock.sleep(std.time.millis(100))
+                work(mut db,mut svc,mut due,bus,mut sockets)?
+                let .Ok(task) = bus.eco.try_recv() else { fail NotFound {} }
+                assert task.job.message.text.contains(item)
+                report_back(bus,.Posted { job: task.job.clone(), result: attempt(task.job) })
+            }
+            work(mut db,mut svc,mut due,bus,mut sockets)?
+            assert Control.posts().len() == 2 && bus.eco.len() == 0 && bus.refresh.len() == 0
+            assert scalar(mut db,"SELECT count(*) FROM bridge_events WHERE delivery_state='delivered'")? == "3"
+        }
+    }
+}
+
+@tag("postgres")
+test "startup replay is bounded, ordered, authorized and sent only once per account" {
+    provide { crypto.Unaudited, std.sys.Host, tls.Disabled } {
+        let db = local_database()?
+        defer { db.close() }
+        fixture(mut db)?
+        let h = sample()
+        let peer = h.peers[0].clone()
+        let other = h.peers[1].clone()
+        h.peers.clear()
+        h.replay.until = tick()+120000
+        let stamp = std.time.format_rfc3339(std.sys.Clock.wall())
+        for n in 1u64..103 {
+            let msg = Incoming { person: "1", location: location("$n"), text: "Line $n", sent: stamp.clone() }
+            ingest(mut db,mut h,room(),msg)?
+        }
+        assert h.replay.lines.len() == 100
+        assert h.replay.lines[0].text == "Line 3" && h.replay.lines[99].text == "Line 102"
+        peer.guild = AWAY
+        replay(mut db,mut h,room(),mut peer)?
+        assert peer.tx.is_empty()
+        peer.guild = HOME
+        replay(mut db,mut h,room(),mut peer)?
+        for n in 3u64..103 {
+            let .Frame { frame, consumed } = http.ws_decode_frame(peer.tx.view_of(),8192) else { fail NotFound {} }
+            assert wire_text(frame)? is .Chat { content, .. } && content == "Line $n"
+            peer.tx.consume(consumed)
+        }
+        replay(mut db,mut h,room(),mut peer)?
+        assert peer.tx.is_empty()
+        h.replay.until = tick()
+        replay(mut db,mut h,room(),mut other)?
+        assert other.tx.is_empty()
+        assert scalar(mut db,"SELECT count(*) FROM bridge_events WHERE retry_at IS NULL")? == "100"
+    }
+}
+
+@tag("postgres")
+test "original commands and Applications controls never receive a Hall response" {
+    provide { crypto.Unaudited, std.sys.Host, tls.Disabled } {
+        let db = local_database()?
+        defer { db.close() }
+        fixture(mut db)?
+        let svc = sandbox_service()?
+        svc.config.audit_channel = "98"
+        svc.config.territory_channel = "99"
+        for name in ["prune","prune-access","audit-log","ffa","Territory details"] {
+            assert command(mut db,mut svc,name)?.is_none()
+        }
+        assert command(mut db,mut svc,"","1",svc.config.wire.application_settings)?.is_none()
+    }
+}
+
+test "forbidden command registration backs off alone and stops after recovery" {
+    provide { std.sys.Host, tls.Disabled, discord.Offline } {
+        let cfg = sandbox_service()?.config
+        let rest = test_bot()?
+        defer rest.close()
+        let poll = std.sys.Poll.open()?
+        defer std.sys.Poll.close(mut poll)?
+        let bus = Bus { wake: poll.waker(std.sys.Token { raw: 0 })? }
+        defer release_bus(move bus)
+        provide { std.sim.SimClockStore, std.sim.SimClock } {
+            let retry = Backoff {}
+            for ms in [5000i64,10000i64,20000i64,40000i64,80000i64,160000i64,180000i64,180000i64,0i64] {
+                schedule(mut retry,bus,.Commands,tick())
+                assert bus.refresh.try_recv() is .Ok(.Commands)
+                if ms > 0 { discord.Fake.reply(403,"{}") } else { discord.Fake.reply(200,"[]") }
+                retried(mut retry,"command_registration",(try register_commands(rest,cfg)).is_ok())
+                std.sys.Clock.sleep(std.time.millis(if ms > 0 { ms-1 } else { 360000 }))
+                schedule(mut retry,bus,.Commands,tick())
+                assert bus.refresh.len() == 0
+                std.sys.Clock.sleep(std.time.millis(1))
+            }
+            assert discord.Fake.requests().len() == 9 && retry.delay == 0
+        }
+    }
+}
+
+@tag("postgres")
+test "a new leader recovers only undispatched Discord lines and checks the sender again" {
+    provide { crypto.Unaudited, std.sys.Host, tls.Disabled } {
+        let db = local_database()?
+        defer { db.close() }
+        fixture(mut db)?
+        let initial = sample()
+        let sent = std.time.format_rfc3339(std.sys.Clock.wall())
+        let old = Incoming { person: "1", location: location("121"), text: "Delivered", sent: sent.clone() }
+        let gap = Incoming { person: "1", location: location("122"), text: "Waiting", sent: sent.clone() }
+        ingest(mut db,mut initial,room(),old)?
+        initial.peers.clear()
+        ingest(mut db,mut initial,room(),gap)?
+        let next = sample()
+        let peer = next.peers[0].clone()
+        let second = next.peers[1].clone()
+        next.peers.clear()
+        next.replay.until = tick()+120000
+        ingest(mut db,mut next,room(),old)?
+        ingest(mut db,mut next,room(),gap)?
+        ingest(mut db,mut next,room(),gap)?
+        assert next.replay.lines.len() == 1 && next.replay.lines[0].text == "Waiting"
+        next.directory.members.clear()
+        replay(mut db,mut next,room(),mut second)?
+        assert second.tx.is_empty()
+        next.directory = sample_directory()
+        replay(mut db,mut next,room(),mut peer)?
+        assert !peer.tx.is_empty()
+        assert scalar(mut db,"SELECT count(*) FROM bridge_events WHERE retry_at IS NULL")? == "2"
+        next.replay = Replay { until: tick()+120000 }
+        ingest(mut db,mut next,room(),gap)?
+        assert next.replay.lines.is_empty()
+    }
+}
+
+@tag("postgres")
+test "after a night without mods every reconnect takes one history request at the latest expired marker" {
+    provide { crypto.Unaudited, std.sys.Host, tls.Disabled, discord.Offline } {
+        let db = local_database()?
+        defer { db.close() }
+        fixture(mut db)?
+        let rest = test_bot()?
+        defer rest.close()
+        let poll = std.sys.Poll.open()?
+        defer std.sys.Poll.close(mut poll)?
+        let bus = Bus { wake: poll.waker(std.sys.Token { raw: 0 })? }
+        defer release_bus(move bus)
+        let last = since_id(std.sys.Clock.wall().ns/1000000-180000)
+        let fresh = since_id(std.sys.Clock.wall().ns/1000000)
+        let _ = rows(mut db,"""
+            INSERT INTO bridge_events(event_id,source,source_discord_id,normalized_body_hash,delivery_state,accepted_at,retry_at)
+            SELECT gen_random_uuid(),'discord',($1::bigint-n*60000::bigint*4194304)::text,
+              decode(repeat('00',32),'hex'),'not_applicable',now()-make_interval(mins=>3+n),now()
+            FROM generate_series(0,480) n
+            """,[last.clone()])?
+        let h = sample()
+        h.peers.clear()
+        ingest(mut db,mut h,room(),Incoming { person: "1", location: location(fresh), text: "hello",
+            sent: std.time.format_rfc3339(std.sys.Clock.wall()) })?
+        for n in 0..5 {
+            if n == 2 { retain(mut db)? }
+            let after = history_cursor(mut db,n < 4)?
+            if n < 4 { assert after == last } else { assert after == fresh }
+            discord.Fake.reply(200,"[]")
+            history(bus,rest,room(),Refresh { epoch: n, after: after.clone(), room: room(), eco: "81" })?
+            assert discord.Fake.requests()[n].url.ends_with("&after=$after")
+        }
+        assert discord.Fake.requests().len() == 5
+        assert scalar(mut db,"SELECT count(*) FROM bridge_events WHERE retry_at IS NOT NULL")? == "1"
+    }
+}
+
+@tag("postgres")
+test "lost webhooks pause each queue and drain it in order with the original ping" {
+    provide { crypto.Unaudited, std.sys.Host, tls.Disabled } {
+        for lane in ["bridge","eco"] {
+            let db = local_database()?
+            defer { db.close() }
+            fixture(mut db)?
+            let rest = test_bot()?
+            defer rest.close()
+            let poll = std.sys.Poll.open()?
+            defer std.sys.Poll.close(mut poll)?
+            let bus = Bus { wake: poll.waker(std.sys.Token { raw: 0 })? }
+            defer release_bus(move bus)
+            let svc = sandbox_service()?
+            svc.config.eco = "81"
+            svc.live.commands.at = std.u64.MAX
+            let due = Timers { roster: std.u64.MAX, presentation: std.u64.MAX, cleanup: std.u64.MAX, heartbeat: std.u64.MAX }
+            let sockets: Vec<Socket> = []
+            let bridge = lane == "bridge"
+            let channel = if bridge { "80" } else { "81" }
+            let _ = rows(mut db,"INSERT INTO identity_links VALUES ('1',$1,'Quartz')",[FIRST])?
+            provide { std.sim.SimClockStore, std.sim.SimClock, discord.Offline } {
+                for pair in [(FIRST,SECOND,"Stone"),(THIRD,FOURTH,"Coal"),(AWAY,HOME,"Salt")] {
+                    if bridge { observe(mut db,mut svc.hall,0,report(pair.0,"${pair.2} @Quartz"))? }
+                    else {
+                        let event = Event.BankDeposit { player: "Quartz", count: 3, item: pair.2.clone() }
+                        observe(mut db,mut svc.hall,1,notice(pair.0,event,""))?
+                        observe(mut db,mut svc.hall,2,notice(pair.1,event,""))?
+                    }
+                }
+                let _ = rows(mut db,"UPDATE bridge_events SET retry_at=now()")?
+                for name in ["bridge","eco"] {
+                    let route = Route { channel: channel.clone(), owned: ["55"],
+                        url: std.Redacted.new("https://discord.com/api/webhooks/55/fake") }
+                    gateway_update(mut db,mut svc,bus,.Hook { lane: name.clone(), channel: if name == "bridge" { "80" } else { "81" }, route: .Some(route) })?
+                }
+                for n in 0..4 {
+                    if n == 2 {
+                        work(mut db,mut svc,mut due,bus,mut sockets)?
+                        assert !svc.live.routes.contains(lane) && svc.live.routes.len() == 1
+                        for pause in [5000i64,10000i64] {
+                            std.sys.Clock.sleep(std.time.millis(pause-1))
+                            work(mut db,mut svc,mut due,bus,mut sockets)?
+                            assert bus.refresh.len() == 0 && bus.eco.len() == 0 && bus.bridge.len() == 0
+                            std.sys.Clock.sleep(std.time.millis(1))
+                            work(mut db,mut svc,mut due,bus,mut sockets)?
+                            let .Ok(.Hook(name)) = bus.refresh.try_recv() else { fail NotFound {} }
+                            assert name == lane
+                            let hook = "{\"id\":\"56\",\"type\":1,\"application_id\":\"90\",\"channel_id\":\"$channel\",\"token\":\"fresh\"}"
+                            if !bridge { discord.Fake.reply(200,"[$hook]") }
+                            else {
+                                discord.Fake.reply(200,"[]")
+                                if pause == 5000 { discord.Fake.reply(403,"{}") }
+                                else { discord.Fake.reply(200,hook) }
+                            }
+                            let route = (try webhook(rest,svc.config,channel)).ok()
+                            gateway_update(mut db,mut svc,bus,.Hook { lane: lane.clone(), channel: channel.clone(), route: route.clone() })?
+                            if route.is_some() { break }
+                        }
+                    }
+                    std.sys.Clock.sleep(std.time.millis(100))
+                    work(mut db,mut svc,mut due,bus,mut sockets)?
+                    let outgoing = if bridge { bus.bridge.try_recv() } else { bus.eco.try_recv() }
+                    let .Ok(task) = outgoing else { fail NotFound {} }
+                    let item = if n == 0 { "Stone" } else if n == 3 { "Salt" } else { "Coal" }
+                    assert task.job.message.text.contains(item) && task.job.number == 1
+                    if bridge { assert task.job.message.allowed_users == ["1"] }
+                    if n >= 2 { assert task.route.owned == ["56"] }
+                    if n == 1 { discord.Fake.reply(404,if bridge { r#"{"code":10015}"# } else { "{}" }) }
+                    else { discord.Fake.push(.Accept) }
+                    let result = post(rest,task.route,task.job,"")
+                    if n == 1 { assert result is .MissingWebhook } else { assert result is .Delivered(_) }
+                    report_back(bus,.Posted { job: task.job.clone(), result })
+                }
+                work(mut db,mut svc,mut due,bus,mut sockets)?
+                assert scalar(mut db,"SELECT count(*) FROM bridge_events WHERE delivery_state='delivered'")? == "3"
+                gateway_update(mut db,mut svc,bus,.Synced { epoch: 0, data: .Some(sample_directory()) })?
+                work(mut db,mut svc,mut due,bus,mut sockets)?
+                assert bus.refresh.try_recv() is .Ok(.Hook("bridge")) && bus.refresh.try_recv() is .Ok(.Hook("eco"))
+            }
+        }
+    }
+}
+
+@tag("postgres")
+test "missing webhooks warn managers without taking mods offline" {
+    provide { crypto.Unaudited, std.sys.Host, tls.Disabled } {
+        let db = local_database()?
+        defer { db.close() }
+        let svc = configured(mut db)?
+        let poll = std.sys.Poll.open()?
+        defer std.sys.Poll.close(mut poll)?
+        let bus = Bus { wake: poll.waker(std.sys.Token { raw: 0 })? }
+        defer release_bus(move bus)
+        gateway_update(mut db,mut svc,bus,.Hook { lane: "bridge", channel: "80", route: .None })?
+        assert routed(mut db,mut svc,"/health/ready")?.status == 200
+        assert press(mut db,mut svc)?.contains("Bridge webhook unavailable")
+        let route = Route { channel: "82", owned: ["55"], url: std.Redacted.new("local") }
+        gateway_update(mut db,mut svc,bus,.Hook { lane: "bridge", channel: "82", route: .Some(route.clone()) })?
+        assert !svc.live.routes.contains("bridge")
+        route.channel = "80"
+        gateway_update(mut db,mut svc,bus,.Hook { lane: "bridge", channel: "80", route: .Some(route) })?
+        assert !press(mut db,mut svc)?.contains("Bridge webhook unavailable")
+        svc.hall.directory.connected = false
+        assert routed(mut db,mut svc,"/health/ready")?.status == 200
+        assert routed(mut db,mut svc,"/health/chat")?.status == 503
+        assert routed(mut db,mut svc,"/api/v1/auth/minecraft/challenge","","192.0.2.1","POST")?.status == 200
+        svc.hall.roster.until = 0
+        assert routed(mut db,mut svc,"/health/ready")?.status == 503
+    }
+}
+
+@tag("postgres")
+test "an idle lane wakes for a new line and remembers the retry deadline" {
+    provide { crypto.Unaudited, std.sys.Host, tls.Disabled } {
+        let db = local_database()?
+        defer { db.close() }
+        fixture(mut db)?
+        let poll = std.sys.Poll.open()?
+        defer std.sys.Poll.close(mut poll)?
+        let bus = Bus { wake: poll.waker(std.sys.Token { raw: 0 })? }
+        defer release_bus(move bus)
+        let svc = sandbox_service()?
+        svc.live.bridge.at = std.u64.MAX
+        svc.live.commands.at = std.u64.MAX
+        remember(mut db,mut svc,"bridge",Route { channel: "80", owned: [], url: std.Redacted.new("local") })?
+        let due = Timers { roster: std.u64.MAX, presentation: std.u64.MAX, cleanup: std.u64.MAX, heartbeat: std.u64.MAX }
+        let sockets: Vec<Socket> = []
+        provide { std.sim.SimClockStore, std.sim.SimClock } {
+            work(mut db,mut svc,mut due,bus,mut sockets)?
+            assert deadline(svc,due,tick()) == std.u64.MAX
+            observe(mut db,mut svc.hall,0,report(FIRST,"Echo"))?
+            assert deadline(svc,due,tick()) == 0
+            work(mut db,mut svc,mut due,bus,mut sockets)?
+            let .Ok(task) = bus.bridge.try_recv() else { fail NotFound {} }
+            report_back(bus,.Posted { job: task.job.clone(), result: .Retry(10) })
+            work(mut db,mut svc,mut due,bus,mut sockets)?
+            assert svc.hall.delivery > tick()+5000 && svc.hall.delivery <= tick()+10000
+            std.sys.Clock.sleep(std.time.seconds(2))
+            work(mut db,mut svc,mut due,bus,mut sockets)?
+            assert deadline(svc,due,tick()) == svc.hall.delivery && bus.bridge.len() == 0
+        }
+    }
+}
+
+@tag("postgres")
+test "crash loops back off across elections and an ordinary release starts immediately" {
+    provide { crypto.Unaudited, std.sys.Host, tls.Disabled } {
+        let db = local_database()?
+        defer { db.close() }
+        let svc = configured(mut db)?
+        let ns = svc.hall.book.space
+        assert identify_delay(mut db,ns,"90",.Check)?==0
+        let elapsed: u64 = 0
+        for seconds in [5u64,10u64,20u64,40u64,80u64,120u64,120u64] {
+            let _ = identify_delay(mut db,ns,"90",.Begin)?
+            let wait = identify_delay(mut db,ns,"90",.Check)?
+            assert wait <= seconds*1000 && wait > seconds*1000-1000
+            elapsed += wait
+            let _ = rows(mut db,"UPDATE pg_temp.gateway_starts SET started=started-make_interval(secs=>spacing)")?
+            assert identify_delay(mut db,ns,"90",.Check)?==0
+        }
+        assert elapsed>380000
+        let _ = rows(mut db,"UPDATE pg_temp.gateway_starts SET started=now()-interval '10 minutes'")?
+        assert identify_delay(mut db,ns,"90",.Check)?==0
+        let _ = identify_delay(mut db,ns,"90",.Begin)?
+        assert identify_delay(mut db,ns,"90",.Check)?<=5000
+        assert identify_delay(mut db,ns,"91",.Check)?==0
+    }
+}
+
+@tag("postgres")
+test "members can speak while the gateway connects but a cached guest role cannot admit anyone" {
+    provide { crypto.Unaudited, std.sys.Host, tls.Disabled } {
+        let db = local_database()?
+        defer { db.close() }
+        let svc = open_room(mut db)?
+        svc.config.features = [.Guests]
+        svc.config.room.guest_roles = ["42"]
+        install_guests(mut db,"pg_temp")?
+        let _ = svc.hall.roster.players.remove(FOURTH)
+        svc.hall.directory.members.insert("4",Member { name: "Jasper", roles: ["42"] })
+        svc.hall.directory.connected = false
+        let poll = std.sys.Poll.open()?
+        defer std.sys.Poll.close(mut poll)?
+        let bus = Bus { wake: poll.waker(std.sys.Token { raw: 0 })? }
+        defer release_bus(move bus)
+        let due = Timers { roster: std.u64.MAX, presentation: std.u64.MAX, cleanup: std.u64.MAX, heartbeat: std.u64.MAX }
+        let sockets: Vec<Socket> = []
+        room_frame(mut db,mut svc,3,HI3)?
+        room_frame(mut db,mut svc,0,HI3)?
+        assert string(v3_out(mut svc.hall.peers[3])?[0],"state")=="none"
+        let welcome = v3_out(mut svc.hall.peers[0])?
+        assert string(welcome[0],"state")=="member"
+        let grant = number(field(welcome[0],"relay"),"grant")
+        room_frame(mut db,mut svc,0,r#"{"type":"say","id":"a","text":"first"}"#)?
+        room_frame(mut db,mut svc,0,"{\"type\":\"line\",\"id\":\"b\",\"grant\":$grant,\"author\":\"Quartz\",\"text\":\"second\"}")?
+        room_frame(mut db,mut svc,0,r#"{"type":"say","id":"c","text":"third"}"#)?
+        work(mut db,mut svc,mut due,bus,mut sockets)?
+        assert bus.bridge.len()==0 && svc.hall.peers[3].tx.is_empty()
+        let _ = rows(mut db,"UPDATE bridge_events SET retry_at=now()")?
+        let route = Route { channel: "80", owned: ["55"], url: std.Redacted.new("local") }
+        gateway_update(mut db,mut svc,bus,.Hook { lane: "bridge", channel: "80", route: .Some(route) })?
+        gateway_update(mut db,mut svc,bus,.History { epoch: 0, messages: [], complete: true })?
+        for text in ["first","second","third"] {
+            work(mut db,mut svc,mut due,bus,mut sockets)?
+            let .Ok(task) = bus.bridge.try_recv() else { fail NotFound {} }
+            assert task.job.message.text==text
+            report_back(bus,.Posted { job: task.job.clone(), result: .Accepted })
+        }
+        work(mut db,mut svc,mut due,bus,mut sockets)?
+        assert bus.bridge.len()==0
+        assert string(v3_out(mut svc.hall.peers[3])?[0],"state")=="guest"
+    }
+}

@@ -1,0 +1,179 @@
+namespace discord
+
+@derive(Copy, Eq, Show)
+pub enum Stop {
+    Closed, Unauthorized, ShardingRequired, InvalidShard, InvalidVersion, InvalidIntents,
+    DisallowedIntents, InvalidGateway, WrongApplication, SessionLimit { reset_after_ms: u64 }
+}
+
+@derive(Eq)
+pub enum Event {
+    Ready { user: Id, application: Id, session: str, url: str, seq: u64, intents: u64 }
+    Resumed
+    Disconnected
+    Dispatch { kind: str, seq: u64, data: str, arrived_ns: u64 }
+}
+
+@derive(Eq)
+pub enum Effect {
+    Send(str)
+    Event(Event)
+    Reconnect { after_ms: u64 }
+    Stop(Stop)
+}
+
+pub struct Resume {
+    pub id: std.Redacted<str>
+    pub url: str
+    pub seq: u64
+}
+
+pub struct Session {
+    priv token: std.Redacted<str>
+    priv intents: Intents
+    priv jitter: f64
+    priv seq: Option<u64> = .None
+    priv session: str = ""
+    priv resume_url: str = ""
+    priv interval: u64 = 0
+    priv beat: u64 = 0
+    priv awaiting: bool = false
+    priv backoff: u64 = 1000
+}
+
+pub fn Session.new(token: std.Redacted<str>, intents: Intents, jitter: f64) -> Session {
+    Session {
+        token: std.Redacted.new(token.expose().to_owned()), intents,
+        jitter: if jitter >= 0.0 && jitter < 1.0 { jitter } else { 0.5 }
+    }
+}
+
+priv fn gateway_url(raw: str) -> str fails { Error } {
+    if !raw.starts_with("wss://") { fail .Malformed }
+    let host = raw.strip_prefix("wss://") ?? fail Error.Malformed
+    let parts = host.split("/")
+    if parts.len() > 2 || (parts.len() == 2 && !parts[1].is_empty()) ||
+        !valid_segment(parts[0]) || !parts[0].ends_with(".discord.gg") { fail .Malformed }
+    "wss://${parts[0]}/?v=10&encoding=json"
+}
+
+priv fn restore(mut s: Session, saved: Resume) {
+    if saved.id.expose().is_empty() { return }
+    let url = gateway_url(saved.url) ?? return
+    s.resume_url = url
+    s.session = saved.id.expose().to_owned()
+    s.seq = .Some(saved.seq)
+}
+
+priv fn hello(mut s: Session, interval: u64, now: u64) -> Vec<Effect> fails { Error } {
+    if interval == 0 || interval > 600_000 || s.interval != 0 { fail .Malformed }
+    s.interval = interval * MS
+    s.beat = now.saturating_add((s.interval.to_f64() * s.jitter).to_u64())
+    let token = std.json.encode(s.token.expose())
+    if s.seq is .Some(seq) {
+        let id = std.json.encode(s.session)
+        return [.Send("{\"op\":6,\"d\":{\"token\":$token,\"session_id\":$id,\"seq\":$seq}}")]
+    }
+    let props = r#"{"os":"linux","browser":"odyssey","device":"odyssey"}"#
+    [.Send("{\"op\":2,\"d\":{\"token\":$token,\"intents\":${s.intents.bits},\"properties\":$props}}")]
+}
+
+priv fn heartbeat(mut s: Session) -> Vec<Effect> {
+    s.awaiting = true
+    [.Send("{\"op\":1,\"d\":${std.json.encode(s.seq)}}")]
+}
+
+pub fn Session.next_deadline(s: Session) -> Option<u64> {
+    if s.interval == 0 { .None } else { .Some(s.beat) }
+}
+
+pub fn Session.tick(mut s: Session, now: u64) -> Vec<Effect> {
+    if s.interval == 0 || now < s.beat { return [] }
+    if s.awaiting { return s.closed(.None, now) }
+    s.beat = now.saturating_add(s.interval)
+    heartbeat(mut s)
+}
+
+pub fn Session.closed(mut s: Session, code: Option<u16>, now: u64) -> Vec<Effect> {
+    let _ = now
+    s.interval = 0
+    s.awaiting = false
+    match code ?? 0 {
+        4004 => return [.Stop(.Unauthorized)]
+        4010 => return [.Stop(.InvalidShard)]
+        4011 => return [.Stop(.ShardingRequired)]
+        4012 => return [.Stop(.InvalidVersion)]
+        4013 => return [.Stop(.InvalidIntents)]
+        4014 => return [.Stop(.DisallowedIntents)]
+        4003 | 4007 | 4009 => {
+            s.session = ""
+            s.resume_url = ""
+            s.seq = .None
+        }
+        _ => ()
+    }
+    let delay = s.backoff + (s.backoff.to_f64() * s.jitter).to_u64()
+    s.backoff = std.num.min(s.backoff * 2, 60_000)
+    [.Reconnect { after_ms: std.num.min(delay, 60_000) }]
+}
+
+priv fn dispatch(mut s: Session, kind: str, seq: u64, data: str, now: u64) -> Vec<Effect> fails { Error } {
+    if s.seq is .Some(last) {
+        if seq <= last { return [] }
+        if kind == "READY" { fail .Malformed }
+    } else if kind != "READY" { fail .Malformed }
+    if kind.is_empty() || !data.starts_with("{") { fail .Malformed }
+    let events: Vec<Effect> = []
+    if kind == "READY" {
+        let d = json<std.json.Value>(data)?
+        let user = Id.from_str(string(field(d, "user"), "id"))?
+        let application = Id.from_str(string(field(d, "application"), "id"))?
+        let session = string(d, "session_id")
+        if session.is_empty() { fail .Malformed }
+        let url = string(d, "resume_gateway_url")
+        s.resume_url = gateway_url(url)?
+        s.session = session.clone()
+        events.push(.Event(.Ready { user, application, session, url, seq, intents: s.intents.bits }))
+        s.backoff = 1000
+    } else if kind == "RESUMED" {
+        events.push(.Event(.Resumed))
+        s.backoff = 1000
+    }
+    s.seq = .Some(seq)
+    events.push(.Event(.Dispatch { kind: kind.clone(), seq, data: data.clone(), arrived_ns: now }))
+    events
+}
+
+priv fn decode_frame(mut s: Session, frame: str, now: u64) -> Vec<Effect> fails { std.json.Bad, Error } {
+    let c = std.json.Cursor.new(frame)
+    let check = c
+    check.skip_value()?
+    if !check.at_end() { fail Error.Malformed }
+    let op = c.field("op")?.as_u64()?
+    if op == 7 { return s.closed(.None, now) }
+    if op == 10 { return hello(mut s, c.field("d")?.field("heartbeat_interval")?.as_u64()?, now)? }
+    if s.interval == 0 { fail Error.Malformed }
+    match op {
+        0 => {
+            let data = std.text.from_utf8_slice(c.field("d")?.raw()?) ?? fail Error.Malformed
+            dispatch(mut s, c.field("t")?.as_str()?, c.field("s")?.as_u64()?, data, now)?
+        }
+        1 => heartbeat(mut s)
+        9 => {
+            if c.field("d")?.as_bool()? { return s.closed(.None, now) }
+            let _ = s.closed(.Some(4007), now)
+            [.Reconnect { after_ms: 1000 + (s.jitter * 4000.0).to_u64() }]
+        }
+        11 => { s.awaiting = false; [] }
+        _ => []
+    }
+}
+
+pub fn Session.receive(mut s: Session, frame: str, now: u64) -> Vec<Effect> {
+    if frame.len() > 8 * 1024 * 1024 { return s.closed(.None, now) }
+    decode_frame(mut s, frame, now) ?? s.closed(.None, now)
+}
+
+pub fn request_members(guild: Id) -> str {
+    "{\"op\":8,\"d\":{\"guild_id\":\"${guild.text()}\",\"query\":\"\",\"limit\":0}}"
+}

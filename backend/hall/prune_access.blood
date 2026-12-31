@@ -1,0 +1,109 @@
+namespace hall
+
+priv struct Moderator { user: str, channel: str }
+
+priv fn install_prune(mut db: pg.Conn, cfg: Config) needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+    let ns = settings_space(cfg)
+    let _ = db.simple_query("""
+        CREATE TABLE IF NOT EXISTS $ns.prune_previews (
+          guild text, actor text, channel text NOT NULL, confirm text NOT NULL, cancel text NOT NULL,
+          expires timestamptz NOT NULL DEFAULT now()+interval '2 minutes', plan jsonb NOT NULL,
+          PRIMARY KEY(guild,actor))
+        """)?
+    let _ = rows(mut db,"""
+        INSERT INTO prune_access(guild_id,role_ids) VALUES($1,ARRAY(SELECT jsonb_array_elements_text($2::jsonb)))
+        ON CONFLICT DO NOTHING
+        """,[cfg.room.guild.clone(),std.json.encode(cfg.prune_roles)])?
+}
+
+priv fn prune_roles(mut db: pg.Conn, guild: str) -> Vec<str> needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+    let json = scalar(mut db,"SELECT to_json(role_ids) FROM prune_access WHERE guild_id=$1",[guild.clone()])?
+    std.json.decode<Vec<str>>(json) ?? fail .Codec("prune roles")
+}
+
+priv fn live_member(rest: discord.Rest, room: Room, user: str) -> Directory
+    needs { discord.Transport, std.sys.Clock, std.sys.Random } fails { discord.Error } {
+    let base = "/guilds/${room.guild}"
+    let guild = discord_object(rest,base)?
+    let d = Directory { bot: user.clone() }
+    if string(guild,"id") != room.guild { fail .Malformed }
+    for role in array(field(guild,"roles")) { put_role(mut d,room,role) }
+    put_member(mut d,discord_object(rest,"$base/members/$user")?)
+    if d.ignored != 0 || !d.members.contains(user) || !d.info.contains(room.guild) { fail .Malformed }
+    if user == string(guild,"owner_id") {
+        let everyone = d.info.get(room.guild) ?? fail discord.Error.Malformed
+        everyone.bits |= 8
+        d.info.insert(room.guild.clone(),everyone)
+    }
+    d
+}
+
+priv fn prune_access(mut db: pg.Conn, rest: discord.Rest, cfg: Config, scope: Moderator, options: Map<str,std.json.Value>) -> str
+    needs { std.sys.Net, std.sys.Poll, discord.Transport, std.sys.Clock, std.sys.Random, tls.Tls } fails { pg.Error, discord.Error } {
+    let guild = cfg.room.guild
+    let d = live_member(rest,cfg.room,scope.user)?
+    if guild_permissions(d,guild) & 40 == 0 { return "You need Manage Server." }
+    let action = (options.get("action") ?? .Null).as_str() ?? ""
+    let role = (options.get("role") ?? .Null).as_str() ?? ""
+    let current = prune_roles(mut db,guild)?
+    if action != "list" {
+        if !(action is "add" | "remove") || !snowflake(role) { return "Choose a role to add or remove." }
+        let previous = std.json.encode(current)
+        current.retain { id => id != role && d.info.contains(id) }
+        if action == "add" {
+            if role == guild || !(d.info.get_view(role) is .Some(entry) && !entry.managed) { return "Choose an existing, non-managed role." }
+            if current.len() >= 32 { return "Only 32 roles can have prune access." }
+            current.push(role.clone())
+        }
+        let saved = scalar(mut db,"""
+            UPDATE prune_access SET role_ids=ARRAY(SELECT jsonb_array_elements_text($2::jsonb))
+            WHERE guild_id=$1 AND to_jsonb(role_ids)=$3::jsonb RETURNING guild_id
+            """,[guild.clone(),std.json.encode(current),previous])?
+        if saved.is_empty() { return "The list changed. Check it before trying again." }
+    }
+    let names = current.map { id =>
+        if d.info.contains(id) { "<@&$id>" } else { "Deleted role $id" }
+    }
+    if names.is_empty() { "Only administrators can prune." } else { "Administrators and ${std.text.join(names,", ")} can prune." }
+}
+
+priv fn can_prune(mut db: pg.Conn, rest: discord.Rest, cfg: Config, scope: Moderator) -> bool
+    needs { std.sys.Net, std.sys.Poll, discord.Transport, std.sys.Clock, std.sys.Random, tls.Tls } fails { pg.Error } {
+    let guild = cfg.room.guild
+    let d = live_member(rest,cfg.room,scope.user) ?? return false
+    let roles = prune_roles(mut db,guild)?
+    let .Some(actor) = d.members.get_view(scope.user) else { return false }
+    if guild_permissions(d,guild) & 8 == 0 && actor.roles.find_index({ id => roles.contains(id) && id != guild }).is_none() { return false }
+    let base = "/channels/${scope.channel}"
+    let target = discord_object(rest,base) ?? return false
+    if string(target,"guild_id") != guild || string(target,"id") != scope.channel { return false }
+    let kind = field(target,"type").as_u64() ?? return false
+    let thread = kind is 10 | 11 | 12
+    let channel = scope.channel.clone()
+    if thread {
+        channel = string(target,"parent_id")
+        if !snowflake(channel) { return false }
+        target = discord_object(rest,"/channels/$channel") ?? return false
+        if string(target,"guild_id") != guild || string(target,"id") != channel { return false }
+    }
+    let parent = field(target,"type").as_u64() ?? return false
+    if !(parent is 0 | 5) && !(thread && (parent is 15 | 16)) { return false }
+    if !field(target,"permission_overwrites").is_array() { return false }
+    put_channel(mut d,target)
+    for user in [scope.user.clone(),cfg.application.clone()] {
+        let bot = user == cfg.application
+        if bot {
+            let fresh = live_member(rest,cfg.room,user) ?? return false
+            d = move fresh
+            put_channel(mut d,target)
+        }
+        let bits = channel_permissions(d,guild,channel)
+        let required = if bot { 74752u64 } else { 66560u64 }
+        if bits & required != required { return false }
+        if kind == 12 && bits & 17179869184 == 0 {
+            let membership = discord_object(rest,"$base/thread-members/$user") ?? return false
+            if string(membership,"user_id") != user { return false }
+        }
+    }
+    true
+}

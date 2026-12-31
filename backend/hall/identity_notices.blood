@@ -1,0 +1,55 @@
+namespace hall
+
+priv fn direct_message(rest: discord.Rest, person: str, nonce: str, body: str) -> bool
+    needs { discord.Transport, std.sys.Clock, std.sys.Random } {
+    if !snowflake(person) { return false }
+    let dm = rest.call(discord.Request { method: .Post, path: "/users/@me/channels",
+        body: "{\"recipient_id\":\"$person\"}" }) ?? return false
+    let private = std.json.Value.parse(dm.body) ?? return false
+    let channel = string(private,"id")
+    let recipients = field(private,"recipients")
+    if !snowflake(channel) || field(private,"type").as_u64() != .Some(1) || recipients.len() != 1
+        || string(recipients.at(0) ?? return false,"id") != person { return false }
+    let job = BotJob { key: nonce.clone(), channel, nonce: nonce.clone(), attempt: 1, since_ms: 0 }
+    bot_write(rest,job,body,[],5) is .Delivered(_)
+}
+
+priv fn move_notices(mut db: pg.Conn, rest: discord.Rest, ns: str, alarm: AuditAlarm)
+    needs { std.sys.Net, std.sys.Poll, discord.Transport, std.sys.Clock, std.sys.Random, tls.Tls } fails { pg.Error } {
+    let moves = rows(mut db,"""
+        WITH expired AS (
+            UPDATE $ns.account_moves SET retry=NULL WHERE retry IS NOT NULL AND moved<=now()-interval '15 minutes'
+        )
+        SELECT id,old_owner,name FROM $ns.account_moves WHERE retry<=now() AND moved>now()-interval '15 minutes' ORDER BY id LIMIT 4
+        """)?
+    for row in moves {
+        let body = content("A verified Wynncraft sign-in moved ${row[2]} to another Discord account. Its previous sessions have ended.")
+        let sent = direct_message(rest,row[1],"move${row[0]}",body)
+        let _ = rows(mut db,"""
+            UPDATE $ns.account_moves SET attempts=attempts+1,retry=CASE WHEN NOT $2::boolean AND attempts<3
+                THEN now()+interval '30 seconds' END WHERE id=$1
+            """,[row[0].clone(),"$sent"])?
+    }
+    let delay = scalar(mut db,"SELECT greatest(0,ceil(extract(epoch FROM min(retry)-now())*1000))::bigint FROM $ns.account_moves HAVING min(retry) IS NOT NULL")?
+    if !delay.is_empty() { arm_audit(alarm,tick()+(std.num.parse_u64(delay) ?? 5000)) }
+}
+
+priv fn identity_worker(bus: Bus, rest: discord.Rest, cfg: Config, connection: pg.Config)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Stdio, tls.Tls, crypto.Crypto } {
+    if cfg.links.is_none() { return }
+    provide { http.DnsLookup, http.ClientFetch(worker_http(cfg.lab)), discord.Online } {
+        while !bus.stop.load(.Acquire) {
+            let _ = bus.identity.wake.recv() ?? return
+            let db = pg.connect(connection) ?? { arm_audit(bus.identity,tick()+5000); continue }
+            defer { db.close() }
+            if owns(cfg,.Guests) && (try guest_reminders(mut db,rest,cfg,bus.identity)).is_err() {
+                log("guest_reminders_failed",0)
+                arm_audit(bus.identity,tick()+5000)
+            }
+            if (try move_notices(mut db,rest,settings_space(cfg),bus.identity)).is_err() {
+                log("identity_notice_failed",0)
+                arm_audit(bus.identity,tick()+5000)
+            }
+        }
+    }
+}

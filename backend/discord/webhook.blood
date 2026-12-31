@@ -1,0 +1,34 @@
+namespace discord
+
+priv fn webhook_path(url: str) -> str fails { Error } {
+    let path = url.strip_prefix("https://discord.com/api/") ?? fail Error.Malformed
+    let rest = path.strip_prefix("v10/") ?? path.clone()
+    let parts = rest.split("/")
+    if parts.len() != 3 || parts[0] != "webhooks" || !valid_segment(parts[2]) { fail .Malformed }
+    let _ = Id.from_str(parts[1])?
+    "/$rest"
+}
+
+priv fn posted(response: Response) -> Id fails { Error } {
+    let value = std.json.Value.parse(response.body) ?? fail Error.Network { sent: true }
+    Id.from_str(string(value, "id")) ?? fail Error.Network { sent: true }
+}
+
+pub fn webhook_post(r: Rest, url: str, body: str, files: Vec<File>) -> Id
+    needs { Transport, std.sys.Clock, std.sys.Random } fails { Error }
+{
+    let base = webhook_path(url)?
+    let req = Request {
+        method: .Post, path: "$base?wait=true&with_components=true",
+        body: body.clone(), files: files.clone(), repeat: .Never
+    }
+    posted(execute(r, req, false, .None)?)?
+}
+
+pub fn webhook_edit(r: Rest, url: str, message: Id, body: str)
+    needs { Transport, std.sys.Clock, std.sys.Random } fails { Error }
+{
+    let base = webhook_path(url)?
+    let path = "$base/messages/${message.text()}?with_components=true"
+    let _ = execute(r, Request { method: .Patch, path, body: body.clone() }, false, .None)?
+}

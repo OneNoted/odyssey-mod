@@ -1,0 +1,547 @@
+namespace hall;
+
+@derive(std.Json)
+priv struct Log {
+    event: str, connections: u64,
+    @std.Json(omit_empty) reason: Option<str> = .None,
+}
+
+priv fn log(event: str, connections: u64, reason: Option<str> = .None) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(std.json.encode(Log { event: event.clone(), connections, reason: reason.clone() }))
+}
+
+@derive(Copy)
+priv struct Timers {
+    event_send: u64 = std.u64.MAX,
+    audit: u64 = 0,
+    identity: u64 = 0,
+    land_send: u64 = 0, land_scan: u64 = 0,
+    roster: u64 = 0,
+    heartbeat: u64 = 0,
+    presentation: u64 = 0,
+    cleanup: u64 = 0,
+    applications: u64 = 0,
+}
+
+priv struct Live {
+    gateway: GatewayProgress = GatewayProgress {},
+    restarts: u64 = 0,
+    events_at: u64 = std.u64.MAX,
+    epoch: u64 = 0,
+    sync_at: u64 = std.u64.MAX,
+    probe: Probe = Probe {},
+    bridge: Backoff = Backoff {},
+    economy: Backoff = Backoff {},
+    commands: Backoff = Backoff {},
+    routes: Map<str,Route> = Map.new(),
+    busy: Set<str> = Set.new(),
+    pending: Vec<discord.Event> = [],
+    catchup: bool = false,
+    fatal: bool = false,
+}
+
+priv fn work(mut db: pg.Conn, mut svc: Service, mut due: Timers, bus: Bus, mut sockets: Vec<Socket>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Random, tls.Tls } fails { pg.Error } {
+    let now = tick()
+    if !svc.leading {
+        while due.heartbeat != 0 {
+            let .Ok(update) = bus.updates.try_recv() else { return }
+            if update is .Unlocked { break }
+            let .Automation { number, result } = update else { fail .Io("standby") }
+            finish_api(mut sockets,number,result)
+        }
+        let .Some(book) = elect_book(mut db,svc.config)? else {
+            due.heartbeat = std.u64.MAX
+            let _ = bus.start.try_send(.Wait)
+            return
+        }
+        install_accounts(mut db,book.space)?
+        apply_book(mut svc,move book)
+        if svc.hall.book.progression {
+            settle_levels(mut db,svc.hall.book)?
+            progress_chat(mut db,mut svc.hall)?
+        }
+        svc.leading = true
+        svc.live.sync_at = std.u64.MAX
+        svc.settings_key = .Some(std.Redacted.new(std.crypto.sha256(random_token()?)))
+        svc.hall.replay.until = now+120000
+        due.heartbeat = now+1000
+        log("leader",0)
+        if owns(svc.config,.Audit) { bus.audit.bridge.store(std.num.parse_u64(svc.config.room.channel) ?? 0,.Release) }
+        if restore_gateway(mut db,mut svc,bus)? is .Some(saved) {
+            let _ = bus.refresh.try_send(.Resume { room: svc.config.room.clone(), saved })
+        } else { let _ = bus.start.try_send(.Lead(.None)) }
+    }
+    if now >= svc.hall.replay.until && svc.hall.replay.until > 0 { svc.hall.replay = Replay {} }
+    if now >= due.heartbeat {
+        due.heartbeat = now+1000
+        if !db.check_idle() { fail .Closed }
+        refresh_room(mut db,mut svc)?
+    }
+    for _ in 0..32 {
+        let .Ok(update) = bus.updates.try_recv() else { break }
+        svc.hall.revoked = .None
+        match update {
+            .ShopArt { interaction, permissions, style } => {
+                let job = finish_picture(mut db,mut svc,interaction,permissions,style)?
+                if bus.uploads.try_send(move job).is_err() { log("shop_reply_dropped",0) }
+            },
+            .RoleCheck { interaction, permissions, lower } => {
+                if std.sys.Clock.now().saturating_sub(interaction.taken) >= 3000000000 { continue }
+                let revision = svc.hall.book.revision
+                let reply = settings_action(mut db,mut svc,interaction,permissions,lower)?
+                let _ = bus.responses.try_send(ResponseJob { interaction: interaction.clone(), reply: .Some(reply) })
+                if revision != svc.hall.book.revision { due.applications = 0 }
+            },
+            .Guests => {
+                retire_guests(mut db,svc)?
+                svc.hall.revisit = true
+                arm_audit(bus.identity,0)
+            },
+            .Applications(at) => due.applications = std.num.min(due.applications,at),
+            .Roster(result) => {
+                if result is .Some(roster) {
+                    let fresh = roster.clone()
+                    restore_departures(mut db,mut fresh)?
+                    if owns(svc.config,.Progression) {
+                        accept_outside(mut db,svc,mut fresh)?
+                        progress_roster(mut db,mut svc.hall,fresh)?
+                    }
+                    fresh.readings.clear()
+                    svc.hall.roster = move fresh
+                    retire_guests(mut db,svc)?
+                    due.roster = now+120000
+                    refresh_names(mut svc.hall)
+                    refresh_room(mut db,mut svc)?
+                    log("roster_updated",svc.hall.peers.len())
+                } else {
+                    due.roster = now+30000
+                    log("roster_unavailable",svc.hall.peers.len())
+                }
+            },
+            .Territories { body, until } => update_map(mut svc.territories,body,until),
+            .Automation { number, result } => finish_api(mut sockets,number,result),
+            .Login { number, result, v3 } => {
+                for socket in mut sockets {
+                    if socket.number == number && socket.waiting {
+                        let res = try { if v3 { finish_v3_login(mut db,result)? } else { finish_login(mut db,svc.config.wire,svc.hall.roster,result)? } } catch {
+                            pg.Error.Server(e) if request_error(e.code) => {
+                                count_sign_in(mut svc,"database")
+                                finish_request(mut socket,invalid())
+                                continue
+                            },
+                            e => fail e,
+                        }
+                        sign_in_result(mut svc,res,true)
+                        if res.status == 200 { due.presentation = 0 }
+                        finish_request(mut socket,res)
+                    }
+                }
+            },
+            .Link { number, result, roles } => {
+                let .Some(cfg) = svc.config.links else { continue }
+                for socket in mut sockets {
+                    if socket.number == number && socket.waiting {
+                        let res = try { if roles == link_roles(svc.config.room) { finish_link(mut db,cfg.pages,result,svc.hall.book.space,owns(svc.config,.Guests))? } else { link_error(cfg.pages,503) } } catch {
+                            pg.Error.Server(e) if request_error(e.code) => invalid(),
+                            e => fail e,
+                        }
+                        if res.status == 200 {
+                            due.presentation = 0
+                            if result is .Eligible { .. } {
+                                retire_guests(mut db,svc)?
+                                refresh_room(mut db,mut svc)?
+                                arm_audit(bus.identity,0)
+                            }
+                        }
+                        finish_request(mut socket,res)
+                    }
+                }
+            },
+            .Posted { job, result } => {
+                let _ = svc.live.busy.remove(job.message.channel)
+                if result is .MissingWebhook { setup_result(mut svc.live,job.message.channel,false) }
+                record(mut db,job,result)?
+                svc.hall.delivery = 0
+            },
+            .Identify(step) => {
+                let ns = svc.hall.book.space
+                if step is .Check {
+                    let _ = rows(mut db,"DELETE FROM $ns.gateway_session WHERE application=$1",[svc.config.application.clone()])?
+                }
+                let ms = identify_delay(mut db,ns,svc.config.application,step)?
+                let _ = bus.identify.try_send(ms)
+            },
+            .Offline => svc.live.fatal = true,
+            _ => gateway_update(mut db,mut svc,bus,update)?,
+        }
+    }
+    if svc.live.fatal || bus.stop.load(.Acquire) { fail .Io("gateway") }
+    checkpoint_gateway(mut db,mut svc,bus,now)?
+    if owns(svc.config,.Audit) {
+        if !svc.live.catchup && bus.audit.refresh_members.swap(false,.AcqRel) { svc.live.sync_at = now }
+        audit_tick(bus.audit,svc.config.room.channel,now)
+        due.audit = audit_deadline(bus.audit)
+    }
+    if svc.hall.revisit { refresh_room(mut db,mut svc)? }
+    if svc.live.events_at<=now {
+        svc.live.events_at = event_deadline(mut db,mut svc.hall)?
+        arm_audit(bus.event_send,0)
+    }
+    if svc.hall.book.progression {
+        fire_audit(bus.event_send,now)
+        due.event_send = bus.event_send.at.load(.Acquire)
+    }
+    if svc.refresh && due.roster != std.u64.MAX {
+        due.roster = 0
+        svc.refresh = false
+    }
+    if svc.config.links.is_some() {
+        fire_audit(bus.identity,now)
+        due.identity = bus.identity.at.load(.Acquire)
+    }
+    if owns(svc.config,.Territory) { territory_tick(bus,mut due,svc.hall.roster,now) }
+    if now >= due.roster && bus.roster.try_send(player_checks(mut db,svc.hall)?).is_ok() { due.roster = std.u64.MAX }
+    if now >= due.cleanup {
+        retain(mut db)?
+        let _ = db.simple_query("DELETE FROM room_tokens WHERE expires_at<=now(); DELETE FROM ${svc.hall.book.space}.link_pause WHERE expires<=now()")?
+        expire_room(mut db,svc.hall.book.space)?
+        if !svc.hall.book.guild.is_empty() {
+            let ns = svc.hall.book.space
+            let _ = db.simple_query("DELETE FROM $ns.ping_uses WHERE used_at < now()-interval '1 day'")?
+        }
+        svc.hall.answers.retain { _, answer => answer.expires > now }
+        svc.hall.limits.retain { _, times => !times.is_empty() && times[times.len()-1]+60000 > now }
+        svc.budgets.retain { _, next => next > now }
+        svc.confirmations.retain { _, c => c.expires > now }
+        svc.drafts.retain { _, d => d.expires > now }
+        due.cleanup = now+60000
+    }
+    advance(mut db,mut svc.hall,tick())?
+    if svc.hall.revisit { refresh_room(mut db,mut svc)? }
+    if now >= svc.hall.steps_at { flush_steps(mut svc.hall) }
+    if svc.hall.progress_due {
+        svc.hall.progress_due = false
+        let states = private_progress(mut db,svc.hall,Set.new(),true)?
+        for id in states.keys_view() {
+            if states.get_view(id) is .Some(json) { send_person(mut svc.hall,id,json) }
+        }
+    }
+    if tick() >= svc.hall.roster.until { return }
+    if now >= svc.live.sync_at {
+        let after = history_cursor(mut db,now < svc.hall.replay.until)?
+        let sync = Refresh { epoch: svc.live.epoch, after, room: svc.config.room.clone(), eco: svc.config.eco.clone(),
+            history_access: svc.live.gateway.history_access }
+        if bus.refresh.try_send(.Directory(move sync)).is_ok() {
+            svc.live.gateway.history_access = .None
+            svc.live.sync_at = std.u64.MAX
+            svc.live.catchup = true
+            svc.hall.directory.connected = false
+        }
+    }
+    let refresh_people = if svc.hall.directory.people_changed { bus.updates.len() == 0 }
+        else { svc.hall.directory.connected && now >= svc.hall.people_due }
+    if refresh_people { update_people(mut db,mut svc.hall,now)? }
+    if !svc.hall.directory.connected { return }
+    if owns(svc.config,.Applications) && now >= due.applications {
+        let _ = bus.application_delivery.try_send(ApplicationWorld { bot: svc.hall.directory.bot.clone(), guild: svc.config.room.guild.clone(),
+            roster: svc.hall.roster.clone(), emoji: application_icons(svc.config,svc.hall.directory.emoji) })
+        due.applications = now+60000
+    }
+    if snowflake(svc.config.room.channel) { schedule(mut svc.live.bridge,bus,.Hook("bridge"),now) }
+    if snowflake(svc.config.eco) { schedule(mut svc.live.economy,bus,.Hook("eco"),now) }
+    schedule(mut svc.live.commands,bus,.Commands,now)
+    if !svc.config.check_channel.is_empty() && !svc.live.probe.queued && svc.live.routes.contains("bridge")
+        && svc.live.routes.contains("eco") && bus.refresh.try_send(.Check).is_ok() { svc.live.probe.queued = true }
+    if now >= due.presentation && (due.presentation == 0 || !svc.hall.peers.is_empty()) {
+        presentations(mut db,mut svc.hall)?
+        due.presentation = now+10000
+    }
+    if now >= svc.hall.delivery {
+        svc.hall.delivery = std.u64.MAX
+        for lane in ["bridge","eco"] {
+            if svc.live.busy.contains(lane) { continue }
+            let .Some(route) = svc.live.routes.lookup(lane) else { continue }
+            let (pending,delay) = next_delivery(mut db,svc.hall,lane)?
+            let .Some(job) = pending else {
+                if delay != std.u64.MAX { svc.hall.delivery = std.num.min(svc.hall.delivery,tick()+delay) }
+                continue
+            }
+            let task = Outgoing { job: job.clone(), route: route.clone() }
+            let accepted = if lane == "eco" { bus.eco.try_send(move task).is_ok() }
+                else { bus.bridge.try_send(move task).is_ok() }
+            if accepted { let _ = svc.live.busy.insert(lane.clone()) }
+            else {
+                record(mut db,job,.Retry(1))?
+                svc.hall.delivery = 0
+            }
+        }
+    }
+}
+
+priv fn deadline(svc: Service, due: Timers, now: u64) -> u64 {
+    if !svc.leading { return due.heartbeat }
+    if svc.hall.revisit || svc.hall.progress_due || (svc.refresh && due.roster != std.u64.MAX) { return 0 }
+    let at = std.num.min(svc.hall.steps_at,std.num.min(due.cleanup,due.roster))
+    if svc.config.links.is_some() { at = std.num.min(at,due.identity) }
+    at = std.num.min(at,std.num.min(svc.live.events_at,due.event_send))
+    if owns(svc.config,.Audit) { at = std.num.min(at,due.audit) }
+    if owns(svc.config,.Territory) {
+        at = std.num.min(at,due.land_send)
+        if now < svc.hall.roster.until && !svc.hall.roster.guilds.is_empty() { at = std.num.min(at,due.land_scan) }
+    }
+    at = std.num.min(at,due.heartbeat)
+    if svc.hall.replay.until > 0 { at = std.num.min(at,svc.hall.replay.until) }
+    for r in svc.hall.recent { at = std.num.min(at,r.until) }
+    if now >= svc.hall.roster.until { return at }
+    at = std.num.min(at,svc.live.sync_at)
+    if !svc.hall.directory.connected { return at }
+    if owns(svc.config,.Applications) { at = std.num.min(at,due.applications) }
+    if snowflake(svc.config.room.channel) { at = std.num.min(at,svc.live.bridge.at) }
+    if snowflake(svc.config.eco) { at = std.num.min(at,svc.live.economy.at) }
+    at = std.num.min(at,svc.hall.people_due)
+    if !svc.hall.peers.is_empty() || due.presentation == 0 { at = std.num.min(at,due.presentation) }
+    std.num.min(at,std.num.min(svc.live.commands.at,svc.hall.delivery))
+}
+
+priv fn drain(fds: [std.os.Fd], mut sockets: Vec<Socket>, mut hall: Hall)
+    needs { std.sys.Net, std.sys.Clock } {
+    for s in mut sockets {
+        if s.upgraded && !s.closing {
+            if hall.peers.find_index({ p => p.number == s.number }) is .Some(i) {
+                if hall.peers[i].close == 0 { s.tx.push_bytes(hall.peers[i].tx.view_of()) }
+            }
+            close_frame(mut s,1012,"service_restart")
+        }
+    }
+    let deadline = tick()+2000
+    while tick() < deadline {
+        let done = true
+        for i in 0..sockets.len() {
+            if flush(fds[i],mut sockets[i].tx) && !sockets[i].tx.is_empty() { done = false }
+        }
+        if done { return }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+}
+
+priv fn peer_address(fd: std.os.Fd) -> str needs { std.os.Libc } fails { std.os.Errno } {
+    let addr = std.os.sockaddr_in(0,0)
+    let len = std.os.SockLen { len: std.mem.size_of<std.os.SockAddrIn>().to_u32() }
+    let _ = std.os.Libc.getpeername(fd.borrow().raw_fd(),mut addr,mut len)?
+    std.os.sockaddr_decode(addr,len.len)?.ip().text()
+}
+
+priv fn serve(mut db: pg.Conn, mut svc: Service, listener: std.os.Fd, stop: std.sys.SignalWatcher, mut poll: std.sys.Poller, bus: Bus)
+    needs { std.sys.Net, std.os.Libc, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Signals, std.sys.Stdio, tls.Tls }
+    fails { pg.Error, std.sys.IoError, NotFound } {
+    let fds = Vec.new_linear<std.os.Fd>()
+    defer { fds.drain_with { move fd: std.os.Fd => std.sys.Net.close_quiet(move fd) } }
+    let sockets: Vec<Socket> = []
+    let due = Timers {}
+    let ready: Vec<std.sys.PollEvent> = []
+    let cursor: u64 = 0
+    let read = std.sys.Interest.of(.Readable)
+    std.sys.Poll.register_fd(mut poll,listener.borrow(),std.sys.Token { raw: std.u64.MAX },read)?
+    if std.sys.Signals.poll_fd(stop) is .Some(signal) {
+        std.sys.Poll.register_fd(mut poll,signal,std.sys.Token { raw: std.u64.MAX-1 },read)?
+    }
+    while std.sys.Signals.try_recv(stop)?.is_none() {
+        work(mut db,mut svc,mut due,bus,mut sockets)?
+        if ready.find_index({ e => e.token.raw == std.u64.MAX }).is_some() {
+            match try std.sys.Net.accept_nonblocking(listener) {
+                .Ok(fd) => {
+                    if sockets.len() < 512 && (try peer_address(fd)) is .Ok(ip) {
+                        svc.next_id += 1
+                        sockets.push(Socket { number: svc.next_id, ip: ip.clone(), active_at: tick(), ping_at: tick()+20000 })
+                        fds.push_linear(move fd)
+                        std.sys.Poll.register_fd(mut poll,fds.view_linear()[sockets.len()-1].borrow(),std.sys.Token { raw: svc.next_id },read)?
+                    } else { std.sys.Net.close_quiet(move fd) }
+                },
+                .Err(e) => { if !(e.kind is .WouldBlock) { fail e } },
+            }
+        }
+        let checked = false
+        let now = tick()
+        if std.mem.take(mut svc.hall.revoked) is .Some(revoked) {
+            enforce(mut svc.hall,revoked,now)?
+            checked = true
+        }
+        let closed: Vec<u64> = []
+        for offset in 0..sockets.len() {
+            let i = (cursor+offset)%sockets.len()
+            let number = sockets[i].number
+            let event = ready.find_index({ e => e.token.raw == number })
+            if event.is_none() && socket_due(sockets[i],svc.hall) > now { continue }
+            let readable = event is .Some(pos) && (ready[pos].readable || ready[pos].hangup || ready[pos].error)
+            if drive(mut db,mut svc,mut sockets[i],fds.view_linear()[i],mut checked,readable)? {
+                if std.mem.take(mut svc.api_job) is .Some(job) && !enqueue_api(bus,move job) {
+                    finish_request(mut sockets[i],api_error(429))
+                }
+                if sockets[i].proof.is_some() {
+                    let .Some(query) = std.mem.take(mut sockets[i].proof) else { fail NotFound {} }
+                    if !enqueue_proof(bus,ProofJob { proof: query.clone(), room: svc.config.room.clone(), deadline: sockets[i].wait_until }) {
+                        let busy = if query is .Link { task, .. } && svc.config.links is .Some(cfg) {
+                            if task is .Exchange { .. } { link_error(cfg.pages,503) } else { retry_picker(cfg.pages) }
+                        } else {
+                            count_sign_in(mut svc,"busy")
+                            upstream()
+                        }
+                        finish_request(mut sockets[i],busy)
+                    }
+                }
+                let s = sockets[i]
+                let blocked = !s.tx.is_empty() || (s.upgraded && !svc.hall.peers[s.peer].tx.is_empty())
+                let paused = s.waiting || s.held.is_some()
+                if blocked != s.blocked || paused != s.paused {
+                    let interest = if blocked { std.sys.Interest.of(.Writable) } else if paused { read.with(.Edge) } else { read }
+                    std.sys.Poll.modify_fd(mut poll,fds.view_linear()[i].borrow(),std.sys.Token { raw: number },interest)?
+                    sockets[i].blocked = blocked
+                    sockets[i].paused = paused
+                }
+            } else { closed.push(i) }
+        }
+        if checked { cursor += 1 }
+        if svc.hall.chat_due { progress_chat(mut db,mut svc.hall)? }
+        let disconnected = false
+        closed.sort()
+        while closed.try_pop() is .Some(i) {
+            std.sys.Poll.deregister_fd(mut poll,fds.view_linear()[i].borrow())?
+            let removed = sockets.swap_remove(i)?
+            let _ = svc.uploads.remove(removed.number)
+            std.sys.Net.close_quiet(fds.swap_remove(i)?)
+            if removed.upgraded {
+                disconnected = true
+                let _ = svc.hall.peers.swap_remove(removed.peer)?
+                if removed.peer < svc.hall.peers.len() {
+                    let moved = svc.hall.peers[removed.peer].number
+                    let index = sockets.find_index({ s => s.number == moved }) ?? fail NotFound {}
+                    sockets[index].peer = removed.peer
+                }
+            }
+        }
+        if disconnected { advance(mut db,mut svc.hall,tick())? }
+        ready.clear()
+        let until = deadline(svc,due,tick())
+        for s in sockets { until = std.num.min(until,socket_due(s,svc.hall)) }
+        let wait: Option<u64> = if bus.updates.len() > 0 { .Some(0) }
+            else if until == std.u64.MAX { .None }
+            else { .Some(std.u64.saturating_sub(until,tick())*1000000) }
+        let _ = std.sys.Poll.wait(mut poll,mut ready,wait)?
+    }
+    log("draining",svc.hall.peers.len())
+    recheck(mut db,mut svc.hall)?
+    drain(fds.view_linear(),mut sockets,mut svc.hall)
+    while !svc.live.busy.is_empty() {
+        let update = bus.updates.recv() ?? fail pg.Error.Io("drain")
+        if update is .Posted { job, result } {
+            let _ = svc.live.busy.remove(job.message.channel)
+            record(mut db,job,result)?
+        }
+    }
+}
+
+priv fn run(lab: Option<u16>) needs { std.sys.Net, std.os.Libc, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, std.sys.Signals, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.tasks.Tasks, tls.Tls, crypto.Crypto }
+    fails { pg.Error, std.sys.IoError, Malformed } {
+    let issues: Vec<str> = []
+    let (cfg,connection,token) = config(lab.is_some(),mut issues) ?? {
+        std.sys.Stdio.eprintln("{\"event\":\"setup_errors\",\"problems\":${std.json.encode(issues)}}")
+        fail Malformed { at: 0 }
+    }
+    cfg.lab = lab
+    cfg.bench_levels = lab.is_some() && std.sys.Env.var("LAB_LEVELS") == .Some("1")
+    cfg.shared_lab = lab.is_some() && std.sys.Env.var("LAB_SHARED") == .Some("1")
+    let fixture = isolated_lab(cfg)
+    if fixture { cfg.links = .None }
+    let check = std.sys.Env.arg(0) == .Some("check")
+    let db = first_connection(connection)?
+    defer { db.close() }
+    if fixture && !check { seed_lab(mut db)? } else {
+        let root = std.sys.Env.var("HALL_ROOT") ?? "."
+        cfg.rust_schema = prepare_database(mut db,"$root/backend/hall/baseline.sql",cfg,check) ?? {
+            log("unknown_schema",0)
+            fail pg.Error.Config("schema")
+        }
+    }
+    if check {
+        check_installation(mut db,cfg,mut issues)?
+        if !issues.is_empty() {
+            std.sys.Stdio.eprintln("{\"event\":\"setup_errors\",\"problems\":${std.json.encode(issues)}}")
+            fail Malformed { at: 0 }
+        }
+        std.sys.Stdio.eprintln("{\"event\":\"check_ok\",\"tree\":${std.json.encode(cfg.tree)}}")
+        return
+    }
+    let guild = discord.Id.from_str(cfg.room.guild) ?? fail Malformed { at: 0 }
+    let application = discord.Id.from_str(cfg.application) ?? fail Malformed { at: 0 }
+    let rest = if lab is .Some(port) { discord.Rest.loopback(guild,application,port) } else {
+        discord.Rest.new(discord.Config { token, guild, application, intents: discord.Intents.for_bot(false) })
+    }
+    defer rest.close()
+    if std.sys.Env.arg(0) == .Some("publish-role-panel") {
+        if !owns(cfg,.Panel) { fail Malformed { at: 0 } }
+        provide { http.DnsLookup, http.ClientFetch(worker_http(lab)), discord.Online } {
+            if !publish_panel(mut db,rest,cfg)? { log("panel_unverified",0); fail Malformed { at: 0 } }
+        }
+        log("panel_verified",0)
+        return
+    }
+    let stop = std.sys.Signals.open([.Term,.Int])?
+    defer std.sys.Signals.close(move stop)?
+    let listener = std.sys.Net.listen(cfg.bind,std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move listener)
+    std.sys.Net.set_nonblocking(listener,true)?
+    let svc = Service { config: cfg, hall: Hall { roster: Roster {} } }
+    log("listening",0)
+    supervise(mut db,mut svc,listener,stop,rest,connection)?
+    log("stopped",0)
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, tls.awslc.Sys, tls.awslc.Live, crypto.awslc.Sys, crypto.awslc.Live } { start(false) }
+}
+
+pub fn start(local: bool) -> u8 needs { std.sys.Net, std.os.Libc, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, std.sys.Signals, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.tasks.Tasks, tls.Tls, crypto.Crypto } {
+    let deleting = std.sys.Env.arg(0)==.Some("forget")
+    let person = std.sys.Env.arg(1) ?? ""
+    if (deleting && (!snowflake(person) || anonymous_id(person))) ||
+        (!deleting && std.sys.Env.arg(0) is .Some(arg) && (std.sys.Env.arg(1).is_some() || (arg != "check" && arg != "publish-role-panel"))) {
+        std.sys.Stdio.eprintln("Usage: hall [check | publish-role-panel | forget <discord id> [minecraft uuid ...]]")
+        return 2u8
+    }
+    try {
+        if deleting {
+            let extra: Vec<str> = []
+            while std.sys.Env.arg(2+extra.len()) is .Some(id) {
+                if !valid_id(id) {
+                    std.sys.Stdio.eprintln("Use a Minecraft UUID with dashes.")
+                    return 2u8
+                }
+                extra.push(id)
+            }
+            let connection = (try pg.Config.from_url(setting_value("DATABASE_URL"))).ok() ?? fail Malformed { at: 0 }
+            let db = pg.connect(connection)?
+            defer { db.close() }
+            if !baseline_layout(mut db)? { fail pg.Error.Config("schema") }
+            if !forget(mut db,"hall",person,std.Redacted.new(setting_value("WYNN_OAUTH_CLIENT_SECRET")),Roster {},.Some(extra))? {
+                std.sys.Stdio.eprintln("A Minecraft account belongs to another person. Nothing was deleted.")
+                return 1u8
+            }
+            std.sys.Stdio.eprintln(FORGOTTEN)
+            return 0u8
+        }
+        let lab: Option<u16> = if local {
+            let port = std.num.parse_u16(std.sys.Env.var("LAB_PORT") ?? "") ?? fail Malformed { at: 0 }
+            .Some(port)
+        } else { .None }
+        run(lab)?
+        0u8
+    } catch {
+        Malformed { .. } => { log("invalid_config",0)
+            1u8 },
+        std.sys.IoError { kind, .. } => { log("io_error",0,.Some(kind.message()))
+            1u8 },
+        e => { log("database_error",0,.Some(database_reason(e)))
+            1u8 },
+    }
+}

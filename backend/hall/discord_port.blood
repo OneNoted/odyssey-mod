@@ -1,0 +1,64 @@
+namespace hall;
+
+priv struct Room { guild: str, channel: str, roles: Vec<str>, guest_roles: Vec<str> = [], speakers: Option<Vec<str>> = .None }
+priv struct Member { name: str, username: str = "", roles: Vec<str>, badge: Option<Role> = .None }
+priv struct Reference { verified: Option<Location>, fallback: str = "" }
+
+priv struct Incoming {
+    location: Location,
+    person: str,
+    text: str,
+    sent: str,
+    attachments: u64 = 0,
+    original: str = "",
+    files: Vec<Media> = [],
+    users: Vec<str> = [],
+    roles: Vec<str> = [],
+    bot: bool = false,
+    webhook: bool = false,
+    reply: Option<Reference> = .None,
+}
+
+@derive(std.Json)
+priv struct Post {
+    event_id: str,
+    channel: str,
+    username: str,
+    text: str,
+    items: Vec<Item>,
+    avatar: str = "",
+    first_ms: i64 = 0,
+    taken: Vec<str> = [],
+    allowed_users: Vec<str> = [],
+    allowed_roles: Vec<str> = [],
+}
+
+priv enum Receipt {
+    Delivered(str),
+    Accepted,
+    Absent,
+    Unknown,
+    Retry(u64),
+    MissingWebhook,
+    Permanent,
+}
+
+priv fn snowflake(s: str) -> bool {
+    let n = std.num.parse_u64(s) ?? return false
+    n != 0 && "$n" == s
+}
+
+priv fn badge(member: Member) -> Option<Role> {
+    let .Some(role) = member.badge else { return .None }
+    let colors = role.colors
+    let values: Vec<u32> = [colors.primary,colors.secondary ?? 1,colors.tertiary ?? 1]
+    for v in values { if v == 0 || v > 0xffffff { return .None } }
+    if !safe_text(role.label,100) || role.label.trim().is_empty() { return .None }
+    .Some(role.clone())
+}
+
+priv fn game_author(hall: Hall, player: Player) -> Author {
+    let author = Author { display_name: player.username.clone(), minecraft_uuid: .Some(player.uuid.clone()), wynn_rank: .Some(player.rank.clone()) }
+    if hall.entries.get_view(player.uuid) is .Some(entry) { author.role = .Some(entry.role.clone()) }
+    author
+}

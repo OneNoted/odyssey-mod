@@ -1,0 +1,169 @@
+namespace hall
+
+@derive(std.Json)
+priv struct PruneFilters {
+    count: u64 = 1000, start: i64 = 0, end: i64 = std.i64.MAX, user: str = "", player: str = "",
+    bridge: bool = false, text: str = "", pins: bool = false, oldest: bool = false,
+}
+
+@derive(std.Json)
+priv struct PrunePlan { ids: Vec<str> = [], breaks: Vec<u64> = [], filters: PruneFilters, scanned: u64 = 0, limited: bool = false }
+
+priv fn command_options(i: discord.Interaction) -> Map<str,std.json.Value> fails { Malformed } {
+    let bad = Malformed { at: 0 }
+    let result: Map<str,std.json.Value> = Map.new()
+    for item in array(std.json.Value.parse(i.options) ?? fail bad) {
+        let key = string(item,"name")
+        if result.contains(key) { fail bad }
+        result.insert(key,field(item,"value"))
+    }
+    result
+}
+
+priv fn prune_date(text: str) -> i64 fails { Malformed } {
+    let value = if text.len() == 10 { "${text}T00:00:00Z" } else { text.clone() }
+    let ns = std.time.parse_rfc3339(value)?.ns
+    if ns < 1420070400000000000 || ns/1000000 >= 5818116911103 { fail Malformed { at: 0 } }
+    ns
+}
+
+priv fn prune_filters(options: Map<str,std.json.Value>) -> PruneFilters fails { Malformed } {
+    let bad = Malformed { at: 0 }
+    let f = PruneFilters {}
+    for key in options.keys_view() {
+        let v = options.get(key) ?? fail bad
+        match key {
+            "count" => f.count = v.as_u64() ?? fail bad,
+            "from" => f.start = prune_date(v.as_str() ?? fail bad)?,
+            "before" => f.end = prune_date(v.as_str() ?? fail bad)?,
+            "user" => { f.user = v.as_str() ?? fail bad
+                if !snowflake(f.user) { fail bad } },
+            "player" => { f.player = v.as_str() ?? fail bad
+                if !valid_ign(f.player) { fail bad } },
+            "bridge-only" => f.bridge = v.as_bool() ?? fail bad,
+            "include-pinned" => f.pins = v.as_bool() ?? fail bad,
+            "oldest-first" => f.oldest = v.as_bool() ?? fail bad,
+            "contains" => {
+                let text = v.as_str() ?? fail bad
+                if text.is_empty() || text.char_count() > 100 { fail bad }
+                f.text = std.text.lower(text)
+            },
+            _ => fail bad,
+        }
+    }
+    if !f.player.is_empty() { f.bridge = true }
+    if (!options.contains("count") && f.start == 0 && f.end == std.i64.MAX) || f.count == 0 || f.count > 1000
+        || f.start >= f.end || (f.oldest && f.start == 0) || (f.bridge && !f.user.is_empty()) { fail bad }
+    f
+}
+
+priv fn bridge_people(mut db: pg.Conn, cfg: Config, scope: Moderator, batch: Vec<std.json.Value>, enabled: bool) -> Map<str,str>
+    needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+    let people: Map<str,str> = Map.new()
+    if !enabled || (scope.channel != cfg.room.channel && scope.channel != cfg.eco) { return people }
+    let ids = batch.map { msg => string(msg,"id") }
+    let known = rows(mut db,"""
+        SELECT discord_webhook_message_id,canonical_minecraft_name FROM bridge_events
+        WHERE source='wynn' AND discord_webhook_message_id IN (SELECT jsonb_array_elements_text($1::jsonb))
+        """,[std.json.encode(ids)])?
+    for row in known { people.insert(row[0].clone(),row[1].clone()) }
+    let owned: Set<str> = Set.new()
+    for row in rows(mut db,"SELECT webhook_id FROM bridge_webhooks WHERE guild_id=$1 AND channel_id=$2 AND application_id=$3",
+        [cfg.room.guild.clone(),scope.channel.clone(),cfg.application.clone()])? { let _ = owned.insert(row[0].clone()) }
+    for msg in batch {
+        let id = string(msg,"id")
+        if people.contains(id) || string(msg,"application_id") != cfg.application || !owned.contains(string(msg,"webhook_id")) { continue }
+        let name = string(field(msg,"author"),"username")
+        let who = ""
+        for home in cfg.homes {
+            let tail = name.strip_prefix("[${home.prefix}] ") ?? continue
+            let candidate = if (try tail.rsplit_once("] ")) is .Ok(parts) { parts.after.clone() } else { tail.clone() }
+            if valid_ign(candidate) { who = candidate }
+        }
+        people.insert(id,who)
+    }
+    people
+}
+
+priv fn matches_prune(f: PruneFilters, channel: str, m: std.json.Value, people: Map<str,str>) -> bool {
+    if !snowflake(string(m,"id")) || string(m,"channel_id") != channel || (!f.pins && field(m,"pinned").as_bool() != .Some(false)) { return false }
+    let kind = field(m,"type").as_u64() ?? return false
+    if !(kind == 0 || (kind >= 6 && kind <= 12) || (kind >= 14 && kind <= 20) || (kind >= 22 && kind <= 29)
+        || (kind >= 31 && kind <= 32) || (kind >= 36 && kind <= 39) || kind == 44 || kind == 46) { return false }
+    let time = std.time.parse_rfc3339(string(m,"timestamp")) ?? return false
+    if time.ns < f.start || time.ns >= f.end { return false }
+    if !f.user.is_empty() && (string(field(m,"author"),"id") != f.user || !field(m,"webhook_id").is_null()) { return false }
+    if f.bridge {
+        let .Some(player) = people.lookup(string(m,"id")) else { return false }
+        if !f.player.is_empty() && !std.text.eq_ignore_ascii_case(f.player,player) { return false }
+    }
+    f.text.is_empty() || std.text.lower(string(m,"content")).contains(f.text)
+}
+
+priv fn scan_prune(mut db: pg.Conn, rest: discord.Rest, cfg: Config, scope: Moderator, filters: PruneFilters) -> PrunePlan
+    needs { std.sys.Net, std.sys.Poll, discord.Transport, std.sys.Clock, std.sys.Random, tls.Tls } fails { pg.Error, discord.Error } {
+    let plan = PrunePlan { filters: filters.clone() }
+    let deadline = tick()+60000
+    let cursor = if filters.oldest { (std.num.parse_u64(since_id(filters.start/1000000)) ?? 1).saturating_sub(1) }
+        else if filters.end != std.i64.MAX { std.num.parse_u64(since_id((filters.end+999999)/1000000)) ?? 0 } else { std.u64.MAX }
+    while plan.scanned < 10000 {
+        if tick() >= deadline { fail discord.Error.TooLate { sent: false } }
+        let page = if filters.oldest { "&after=$cursor" } else if cursor == std.u64.MAX { "" } else { "&before=$cursor" }
+        let batch = get(rest,"/channels/${scope.channel}/messages?limit=100$page")?
+        if batch.len() > 100 { fail discord.Error.Malformed }
+        batch.sort_by_key { msg => std.num.parse_u64(string(msg,"id")) ?? 0 }
+        if !filters.oldest { batch.reverse() }
+        let start = plan.ids.len()
+        let people = bridge_people(mut db,cfg,scope,batch,filters.bridge)?
+        for msg in batch {
+            let id = string(msg,"id")
+            let next = std.num.parse_u64(id) ?? fail discord.Error.Malformed
+            if (filters.oldest && next <= cursor) || (!filters.oldest && next >= cursor) { fail discord.Error.Malformed }
+            cursor = next
+            plan.scanned += 1
+            let time = std.time.parse_rfc3339(string(msg,"timestamp")) ?? fail discord.Error.Malformed
+            if (filters.oldest && time.ns >= filters.end) || (!filters.oldest && time.ns < filters.start) { return plan }
+            if matches_prune(filters,scope.channel,msg,people) {
+                if start > 0 && plan.ids.len() == start { plan.breaks.push(start) }
+                plan.ids.push(id)
+                if plan.ids.len() == filters.count { plan.limited = true; return plan }
+            }
+        }
+        if batch.len() < 100 { return plan }
+    }
+    plan.limited = true
+    plan
+}
+
+priv fn preview_prune(mut db: pg.Conn, cfg: Config, scope: Moderator, plan: PrunePlan) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Random, tls.Tls } fails { pg.Error, discord.Error } {
+    let count = plan.ids.len()
+    if count == 0 { return content("No matches in ${plan.scanned} messages.") }
+    let ns = settings_space(cfg)
+    let guild = cfg.room.guild
+    let ids = discord.Cid.derive(std.crypto.sha256(random_token()?),"prune/$guild/${scope.user}/${scope.channel}")
+    let yes = ids.seal(1,"prune","confirm")?
+    let no = ids.seal(1,"prune","cancel")?
+    let _ = db.simple_query("DELETE FROM $ns.prune_previews WHERE expires<=now()")?
+    let saved = scalar(mut db,"""
+        INSERT INTO $ns.prune_previews(guild,actor,channel,confirm,cancel,plan)
+        SELECT $1,$2,$3,$4,$5,$6::jsonb WHERE (SELECT count(*) FROM $ns.prune_previews WHERE actor<>$2)<128
+        ON CONFLICT(guild,actor) DO UPDATE SET channel=excluded.channel,confirm=excluded.confirm,cancel=excluded.cancel,
+        expires=excluded.expires,plan=excluded.plan RETURNING actor
+        """,[guild.clone(),scope.user.clone(),scope.channel.clone(),hash(yes),hash(no),std.json.encode(plan)])?
+    if saved.is_empty() { return content("Too many pending previews. Try again shortly.") }
+    let f = plan.filters
+    let text = "**$count messages** in <#${scope.channel}>\n${if f.oldest { "Oldest" } else { "Newest" }} first · Pins ${if f.pins { "included" } else { "excluded" }}"
+    if f.start != 0 { text.push("\nFrom <t:${f.start/1000000000}:f>") }
+    if f.end != std.i64.MAX { text.push("\nBefore <t:${f.end/1000000000}:f>") }
+    if f.bridge { text.push("\nBridge only ${f.player}") }
+    if !f.user.is_empty() { text.push("\nUser <@${f.user}>") }
+    if !f.text.is_empty() { text.push("\nContains \u{0060}${f.text.replace("\u{0060}","'")}\u{0060}") }
+    if plan.limited { text.push("\nStopped after checking ${plan.scanned} messages.") }
+    text.push("\nSample")
+    for n in 0..std.num.min(3u64,count) { text.push("  [${n+1}](https://discord.com/channels/$guild/${scope.channel}/${plan.ids[n]})") }
+    text.push("\nConfirm within two minutes. Only this selection will be deleted.")
+    let row = discord.components([discord.Component.row([discord.Component.button(yes,"Delete $count messages",4,false),
+        discord.Component.button(no,"Cancel",2,false)])])?
+    "{\"content\":${std.json.encode(text)},\"allowed_mentions\":{\"parse\":[]},\"components\":$row}"
+}

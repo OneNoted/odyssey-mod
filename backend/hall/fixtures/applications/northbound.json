@@ -1,0 +1,85 @@
+{"pages": [
+  {"title": "About you", "questions": [
+    {"key": "ign", "label": "Minecraft username", "description": null, "required": true, "kind": {"short_text": {"min": 3, "max": 16, "placeholder": null}}},
+    {"key": "region", "label": "Region", "description": null, "required": true, "kind": {"single_choice": {"options": [
+      {"value": "na", "label": "NA", "description": null},
+      {"value": "eu", "label": "EU", "description": null},
+      {"value": "asia", "label": "Asia", "description": null},
+      {"value": "oceania", "label": "Oceania", "description": null},
+      {"value": "south_america", "label": "South America", "description": null}], "style": "radio"}}},
+    {"key": "timezone", "label": "Time zone", "description": null, "required": true, "kind": {"single_choice": {"options": [
+      {"value": "utc-10", "label": "UTC−10 · Honolulu", "description": null},
+      {"value": "utc-9", "label": "UTC−9 · Anchorage", "description": null},
+      {"value": "utc-8", "label": "UTC−8 · Los Angeles", "description": null},
+      {"value": "utc-7", "label": "UTC−7 · Phoenix", "description": null},
+      {"value": "utc-6", "label": "UTC−6 · Chicago", "description": null},
+      {"value": "utc-5", "label": "UTC−5 · New York, Toronto", "description": null},
+      {"value": "utc-4", "label": "UTC−4 · Caracas", "description": null},
+      {"value": "utc-3", "label": "UTC−3 · Buenos Aires", "description": null},
+      {"value": "utc-2", "label": "UTC−2 · Vila dos Remédios", "description": null},
+      {"value": "utc-1", "label": "UTC−1 · Praia", "description": null},
+      {"value": "utc0", "label": "UTC · London", "description": null},
+      {"value": "utc+1", "label": "UTC+1 · Stockholm", "description": null},
+      {"value": "utc+2", "label": "UTC+2 · Helsinki", "description": null},
+      {"value": "utc+3", "label": "UTC+3 · Istanbul", "description": null},
+      {"value": "utc+4", "label": "UTC+4 · Dubai", "description": null},
+      {"value": "utc+5", "label": "UTC+5 · Karachi", "description": null},
+      {"value": "utc+5_30", "label": "UTC+5:30 · Mumbai", "description": null},
+      {"value": "utc+6", "label": "UTC+6 · Dhaka", "description": null},
+      {"value": "utc+7", "label": "UTC+7 · Bangkok", "description": null},
+      {"value": "utc+8", "label": "UTC+8 · Singapore", "description": null},
+      {"value": "utc+9", "label": "UTC+9 · Tokyo", "description": null},
+      {"value": "utc+9_30", "label": "UTC+9:30 · Darwin", "description": null},
+      {"value": "utc+10", "label": "UTC+10 · Brisbane", "description": null},
+      {"value": "utc+11", "label": "UTC+11 · Nouméa", "description": null},
+      {"value": "utc+12", "label": "UTC+12 · Auckland", "description": null}], "style": "select"}}},
+    {"key": "age", "label": "Age", "description": null, "required": true, "kind": {"single_choice": {"options": [
+      {"value": "13_15", "label": "13–15", "description": null},
+      {"value": "16_17", "label": "16–17", "description": null},
+      {"value": "18_20", "label": "18–20", "description": null},
+      {"value": "21_plus", "label": "21+", "description": null}], "style": "radio"}}},
+    {"key": "playtime", "label": "Wynncraft time per day", "description": null, "required": true, "kind": {"single_choice": {"options": [
+      {"value": "lt_1h", "label": "<1h", "description": null},
+      {"value": "1_2h", "label": "1–2h", "description": null},
+      {"value": "2_3h", "label": "2–3h", "description": null},
+      {"value": "3_5h", "label": "3–5h", "description": null},
+      {"value": "5h_plus", "label": "5h+", "description": null}], "style": "radio"}}}
+  ]},
+  {"title": "Your history", "questions": [
+    {"key": "account", "label": "Is this your main account?", "description": null, "required": true, "kind": {"single_choice": {"options": [
+      {"value": "main", "label": "Main", "description": null},
+      {"value": "alt", "label": "Alt", "description": null}], "style": "radio"}}},
+    {"key": "main_ign", "label": "Main account username", "description": "Only if this is an alt", "required": false, "kind": {"short_text": {"min": 3, "max": 16, "placeholder": null}}},
+    {"key": "stay", "label": "How long do you plan to stay?", "description": null, "required": true, "kind": {"single_choice": {"options": [
+      {"value": "long_term", "label": "Long term", "description": null},
+      {"value": "few_months", "label": "A few months", "description": null},
+      {"value": "few_weeks", "label": "A few weeks", "description": null},
+      {"value": "unsure", "label": "Unsure", "description": null}], "style": "radio"}}},
+    {"key": "wars", "label": "Guild wars", "description": null, "required": true, "kind": {"single_choice": {"options": [
+      {"value": "experienced", "label": "Experienced", "description": null},
+      {"value": "some", "label": "Some experience", "description": null},
+      {"value": "new_interested", "label": "New and interested", "description": null},
+      {"value": "not_interested", "label": "Not interested", "description": null}], "style": "radio"}}},
+    {"key": "guild_history", "label": "Past guilds and why you left", "description": null, "required": false, "kind": {"paragraph": {"min": 1, "max": 4000, "placeholder": null}}}
+  ]},
+  {"title": "Why Northbound", "questions": [
+    {"key": "motivation", "label": "Why do you want to join?", "description": "And how would you contribute?", "required": true, "kind": {"paragraph": {"min": 1, "max": 4000, "placeholder": null}}},
+    {"key": "activities", "label": "What do you enjoy?", "description": null, "required": true, "kind": {"multi_choice": {"options": [
+      {"value": "raids", "label": "Raids", "description": null},
+      {"value": "wars", "label": "Wars", "description": null},
+      {"value": "lootruns", "label": "Lootruns", "description": null},
+      {"value": "dungeons", "label": "Dungeons", "description": null},
+      {"value": "quests", "label": "Quests", "description": null},
+      {"value": "professions", "label": "Professions", "description": null},
+      {"value": "events", "label": "Events", "description": null},
+      {"value": "hanging_out", "label": "Hanging out", "description": null}], "min": 1, "max": 8}}},
+    {"key": "found_us", "label": "How did you find us?", "description": null, "required": true, "kind": {"single_choice": {"options": [
+      {"value": "friend", "label": "Friend", "description": null},
+      {"value": "in_game", "label": "In game", "description": null},
+      {"value": "discord", "label": "Discord", "description": null},
+      {"value": "forums", "label": "Forums", "description": null},
+      {"value": "other", "label": "Other", "description": null}], "style": "radio"}}},
+    {"key": "know_members", "label": "Do you know anyone in Odyssey?", "description": null, "required": false, "kind": {"short_text": {"min": 1, "max": 200, "placeholder": null}}},
+    {"key": "message", "label": "Anything else?", "description": null, "required": false, "kind": {"paragraph": {"min": 1, "max": 4000, "placeholder": null}}}
+  ]}
+]}

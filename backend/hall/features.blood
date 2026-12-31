@@ -1,0 +1,61 @@
+namespace hall
+
+@derive(Copy,Eq)
+priv enum Feature { Applications, Audit, Automation, Prune, Panel, Territory, Progression, Guests }
+
+priv fn configured_features(raw: str, mut issues: Vec<str>) -> Vec<Feature> {
+    let list: Vec<Feature> = []
+    if raw.trim().is_empty() { return list }
+    for name in tokens(raw) {
+        let f: Feature = match name {
+            "applications" => .Applications,
+            "audit" => .Audit,
+            "automation" => .Automation,
+            "prune" => .Prune,
+            "panel" => .Panel,
+            "territory" => .Territory,
+            "guests" => .Guests,
+            "progression" => .Progression,
+            _ => { issues.push("HALL_FEATURES contains an unknown feature"); continue },
+        }
+        if !list.contains(f) { list.push(f) }
+    }
+    list
+}
+
+priv fn owns(cfg: Config, feature: Feature) -> bool { cfg.features.contains(feature) }
+
+priv fn channel_issues(cfg: Config, mut issues: Vec<str>) {
+    let channels: Set<str> = Set.new()
+    for (key,id,required) in [
+        ("HALL_CHANNEL",cfg.room.channel.clone(),false),
+        ("HALL_ECO_CHANNEL",cfg.eco.clone(),false),
+        ("HALL_CHECK_CHANNEL",cfg.check_channel.clone(),false),
+        ("DISCORD_AUDIT_LOG_CHANNEL_ID",cfg.audit_channel.clone(),owns(cfg,.Audit)),
+        ("DISCORD_TERRITORY_CHANNEL_ID",cfg.territory_channel.clone(),owns(cfg,.Territory))] {
+        if id.is_empty() && !required { continue }
+        if !snowflake(id) || !channels.insert(id.clone()) { issues.push("$key needs a separate Discord channel ID") }
+    }
+}
+
+priv const FFA_CODE: str = "odyssey_ffa"
+priv const PANEL_CODE: str = "odyssey_rite"
+
+priv fn control_feature(id: str) -> Option<Feature> {
+    if id.starts_with("v1.guest.") { return .Some(.Guests) }
+    if id.starts_with("v1.prune.") { return .Some(.Prune) }
+    let parts = id.split_once(":") ?? return .None
+    match parts.before {
+        "odyssey_apply" | "odyssey_review" | "odyssey_outcome" | "odyssey_settings" => .Some(.Applications),
+        "odyssey_prune" => .Some(.Prune),
+        code if code == PANEL_CODE => .Some(.Panel),
+        code if code == FFA_CODE => .Some(.Territory),
+        _ => .None,
+    }
+}
+
+priv fn automation_path(path: str) -> bool {
+    path == "/api/v1/links" || path.starts_with("/api/v1/automations/")
+}
+
+priv fn prune_prefix(brand: str) -> str { "$brand prune requested by " }

@@ -1,0 +1,146 @@
+namespace hall;
+
+@derive(std.Json)
+priv struct Challenge { challenge_id: str, server_id: str, expires_in: u64 = 60, proof_version: u8 = 2 }
+
+@derive(std.Json)
+priv struct Complete { challenge_id: str, username: str, client_nonce: Option<str> }
+
+@derive(std.Json)
+priv struct Session { token: str, expires_at: str, minecraft_uuid: str }
+
+@derive(std.Json)
+priv struct Joined { id: str, name: str }
+
+@derive(std.Json)
+priv struct Problem { error: str, message: str, retryable: bool }
+
+priv enum Proof {
+    Minecraft { number: u64, username: str, server: str, v3: bool },
+    Link { number: u64, task: LinkTask },
+}
+priv struct Response { status: u16, body: str, public_seconds: u64 = 0, headers: str = "Content-Type: application/json\r\n", proof: Option<Proof> = .None }
+
+priv fn problem(status: u16, code: str, message: str) -> Response {
+    Response { status, body: std.json.encode(Problem { error: code.clone(), message: message.clone(),
+        retryable: status == 429 || status == 502 || status == 503 }) }
+}
+
+priv fn invalid() -> Response { problem(400, "invalid_request", "The request is invalid") }
+priv fn denied() -> Response { problem(401, "token_invalid", "The token is invalid or expired") }
+priv fn outside(wire: Transport) -> Response { problem(403, wire.outside, "This account is outside the home guilds") }
+priv fn unavailable() -> Response { problem(503, "roster_unavailable", "Guild roster unavailable") }
+priv fn upstream() -> Response { problem(502, "upstream_error", "Identity service unavailable") }
+
+priv fn random_token() -> str needs { std.sys.Random } fails { pg.Error } {
+    std.enc.base64_str(std.sys.Random.bytes(32) ?? fail .Io("random"), .UrlNoPad)
+}
+
+priv fn challenge(mut db: pg.Conn, ip: str) -> Challenge
+    needs { std.sys.Net, std.sys.Poll, std.sys.Random, tls.Tls } fails { pg.Error } {
+    let id = random_token()?
+    let seed = std.enc.hex_str(std.sys.Random.bytes(20) ?? fail .Io("random"))
+    let _ = rows(mut db, """
+        INSERT INTO minecraft_auth_challenges(challenge_hash,server_id,client_ip,expires_at)
+        VALUES(decode($1,'hex'),$2,$3::inet,now()+interval '60 seconds')
+        """, [hash(id),seed.clone(),ip.clone()])?
+    Challenge { challenge_id: id, server_id: seed }
+}
+
+priv fn nonce(s: str) -> Vec<u8> fails { Malformed } {
+    if s.len() != 43 { fail Malformed { at: 0 } }
+    let bytes = std.enc.base64_decode_vec(s,.UrlNoPad)?
+    if bytes.len() != 32 || std.enc.base64_str(bytes,.UrlNoPad) != s { fail Malformed { at: 0 } }
+    bytes
+}
+
+priv fn part(mut buf: std.bytes.Bytes, field: [u8]) {
+    buf.push_u32_be(field.len.to_u32())
+    buf.push_bytes(field)
+}
+
+priv fn proof(domain: str, origin: str, challenge: Challenge, client: Vec<u8>) -> str fails { Malformed } {
+    let id = challenge.challenge_id
+    let seed = challenge.server_id
+    let _ = nonce(id)?
+    if seed.len() != 40 || !std.enc.is_lower_hex(seed) { fail Malformed { at: 0 } }
+    let data = std.bytes.Bytes.new()
+    part(mut data,domain)
+    part(mut data,"account")
+    part(mut data,origin)
+    part(mut data,id)
+    part(mut data,std.enc.hex_decode_vec(seed)?)
+    part(mut data,client)
+    let digest = std.crypto.sha256(data.view_of())
+    std.enc.hex_str(digest[0..20])
+}
+
+priv fn consume(mut db: pg.Conn, ip: str, id: str) -> str needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+    scalar(mut db, """
+        UPDATE minecraft_auth_challenges SET consumed_at=now()
+        WHERE challenge_hash=decode($1,'hex') AND client_ip=$2::inet AND consumed_at IS NULL
+          AND expires_at>now() RETURNING server_id::text
+        """, [hash(id),ip.clone()])?
+}
+
+priv fn verify(username: str, server: str, lab: Option<u16> = .None) -> Option<Joined> needs { http.Client, std.sys.Clock } fails { Malformed } {
+    let origin = if lab is .Some(port) { "http://127.0.0.1:$port" } else { "https://sessionserver.mojang.com" }
+    let url = "$origin/session/minecraft/hasJoined?username=$username&serverId=$server"
+    for attempt in 0u64..3 {
+        if attempt != 0 { std.sys.Clock.sleep(std.time.millis(250)) }
+        let res = request(url)?
+        if res.status == 204 && attempt == 2 { return .None }
+        if res.status == 204 || res.status >= 500 { continue }
+        if res.status != 200 { return .None }
+        let body = res.text() ?? fail Malformed { at: 0 }
+        if !json_input(body) { fail Malformed { at: 0 } }
+        let profile = std.json.decode<Joined>(body) ?? fail Malformed { at: 0 }
+        if !valid_ign(profile.name) { fail Malformed { at: 0 } }
+        profile.id = (pg.decode_uuid(profile.id) ?? fail Malformed { at: 0 }).text()
+        return .Some(profile)
+    }
+    fail Malformed { at: 0 }
+}
+
+priv fn begin_login(mut db: pg.Conn, ip: str, origin: str, wire: Transport, body: str, number: u64, v3: bool = false) -> Response
+    needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+    let form = std.json.decode<Complete>(body) ?? return invalid()
+    let client = nonce(form.client_nonce ?? "") ?? return problem(426, "session_proof_required", "Session proof v2 required")
+    if !valid_ign(form.username) || form.challenge_id.is_empty() || form.challenge_id.len() > 128 { return invalid() }
+    let seed = consume(mut db,ip,form.challenge_id)?
+    if seed.is_empty() { return denied() }
+    let server = proof(wire.proof_domain,origin,Challenge { challenge_id: form.challenge_id.clone(), server_id: seed },client) ?? return invalid()
+    Response { status: 0, body: "", proof: .Some(.Minecraft { number, username: form.username.clone(), server, v3 }) }
+}
+
+priv fn finish_login(mut db: pg.Conn, wire: Transport, roster: Roster, result: Result<Option<Joined>,Malformed>) -> Response
+    needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, tls.Tls } fails { pg.Error } {
+    let .Ok(profile_result) = result else { return upstream() }
+    let .Some(profile) = profile_result else { return invalid() }
+    if tick() >= roster.until { return unavailable() }
+    if !roster.players.contains(profile.id) { return outside(wire) }
+    let token = random_token()?
+    let expires = scalar(mut db, """
+        WITH account AS (
+            UPDATE identity_links SET minecraft_username=$2, updated_at=now()
+            WHERE minecraft_uuid=$1::uuid RETURNING minecraft_uuid
+        )
+        INSERT INTO minecraft_sessions(token_hash,minecraft_uuid,expires_at)
+        SELECT decode($3,'hex'),minecraft_uuid,now()+interval '12 hours' FROM account
+        RETURNING to_char(expires_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"')
+        """, [profile.id.clone(),profile.name.clone(),hash(token)])?
+    if expires.is_empty() { return problem(403,"identity_not_linked","This account is not linked") }
+    Response { status: 200, body: std.json.encode(Session { token, expires_at: expires, minecraft_uuid: profile.id.clone() }) }
+}
+
+@derive(Eq)
+priv struct Account { person: str, uuid: str }
+
+priv fn session(mut db: pg.Conn, digest: str) -> Option<Account> needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+    let result = rows(mut db, """
+        SELECT discord_user_id,minecraft_uuid FROM minecraft_sessions JOIN identity_links USING(minecraft_uuid)
+        WHERE token_hash=decode($1,'hex') AND revoked_at IS NULL AND expires_at>now()
+        """, [digest.clone()])?
+    if result.is_empty() || !snowflake(result[0][0]) { return .None }
+    .Some(Account { person: result[0][0].clone(), uuid: result[0][1].clone() })
+}

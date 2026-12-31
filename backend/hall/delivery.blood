@@ -1,0 +1,118 @@
+namespace hall;
+
+priv struct Attempt { channel_post: bool = false, message: Post, number: u64, expired: bool, readback: bool, space: str }
+
+priv fn claim(mut db: pg.Conn, hall: Hall, lane: str = "") -> Option<Attempt> needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+    let result = rows(mut db, """
+        UPDATE bridge_events SET delivery_attempts=delivery_attempts+1,
+            first_delivery_attempt_at=coalesce(first_delivery_attempt_at,now()),retry_at=now()+interval '30 seconds'
+        WHERE event_id=(
+            SELECT event_id FROM bridge_events
+            WHERE delivery_state IN ('pending','retry') AND ($1='' OR delivery_channel=$1)
+            ORDER BY created_at,event_id LIMIT 1 FOR UPDATE
+        ) AND retry_at<=now() RETURNING event_id,origin_guild_uuid,canonical_minecraft_name,body,item_shares,guild_event,
+            delivery_channel,delivery_attempts,now()>=first_delivery_attempt_at+interval '15 minutes'
+            OR accepted_at<=now()-interval '24 hours',source,wynn_rank,author_minecraft_uuid,
+            (extract(epoch from first_delivery_attempt_at)*1000)::bigint
+        """,[lane.clone()])?
+    if result.is_empty() { return .None }
+    let row = result[0]
+    let count = std.num.parse_u64(row[7]) ?? fail .Codec("attempt")
+    let prefix = if hall.roster.guilds.get_view(row[1]) is .Some(g) { g.prefix.clone() } else { "" }
+    let who = if row[2].is_empty() { "Guild" } else { row[2].clone() }
+    let items = std.json.decode<Vec<Item>>(row[4]) ?? []
+    let text = if row[9] == "guild_event" {
+        if (try std.json.decode<Event>(row[5])).ok() is .Some(event) { describe(event).text } else { "" }
+    } else { plain(row[3],items) }
+    let rank = if hall.entries.get_view(row[11]) is .Some(entry) { entry.role.label.clone() } else { row[10].clone() }
+    rank = bounded(rank,74-prefix.char_count()-who.char_count(),1)
+    let title = if rank.is_empty() { "[$prefix] $who" } else { "[$prefix] [$rank] $who" }
+
+    let message = Post { event_id: row[0].clone(), channel: row[6].clone(), username: title, text, items, avatar: row[11].clone() }
+    message.first_ms = std.num.parse_i64(row[12]) ?? fail .Codec("timestamp")
+    let readback = count > 1
+    let space = hall.book.space.clone()
+    if row[9] == "wynn" {
+        message.text = row[3].clone()
+        prepare_mentions(mut db,hall,row[1],mut message)?
+        if readback && !message.allowed_roles.is_empty() {
+            readback = scalar(mut db,"SELECT bool_and(notify_on=$2::int) FROM $space.ping_uses WHERE event_id=$1::uuid",[row[0].clone(),row[7].clone()])? != "t"
+            if readback { message.allowed_roles.clear() }
+        }
+    }
+    if readback {
+        let prior = rows(mut db,"SELECT discord_webhook_message_id FROM bridge_events WHERE delivery_channel=$1 AND discord_webhook_message_id IS NOT NULL AND terminal_at>now()-interval '30 minutes'",[lane.clone()])?
+        for id in prior { message.taken.push(id[0].clone()) }
+    }
+    .Some(Attempt { message, number: count, readback, space, expired: row[8] == "t" || prefix.is_empty() })
+}
+
+priv fn record(mut db: pg.Conn, job: Attempt, receipt: Receipt) needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+    if job.channel_post { return record_channel(mut db,job,receipt)? }
+    let message_id = if receipt is .Delivered(id) && snowflake(id) { id.clone() } else { "" }
+    let id = job.message.event_id.clone()
+    let count = "${job.number}"
+    if !message_id.is_empty() || receipt is .Accepted || receipt is .Permanent || job.expired {
+        let ns = job.space
+        let _ = rows(mut db, """
+            WITH done AS (UPDATE bridge_events SET terminal_at=now(),retry_at=NULL,discord_webhook_message_id=nullif($3,''),
+              delivery_state=$4,
+              item_shares=(SELECT coalesce(jsonb_agg(item-'png' ORDER BY n),'[]')
+                FROM jsonb_array_elements(item_shares) WITH ORDINALITY AS shares(item,n))
+            WHERE event_id=$1::uuid AND delivery_attempts=$2::integer AND terminal_at IS NULL RETURNING event_id)
+            UPDATE $ns.room_messages SET discord=$3,uploader=NULL
+            WHERE id IN (SELECT event_id FROM done) AND $3<>''
+            """,[id,count,message_id,if receipt is .Delivered(_) || receipt is .Accepted { "delivered" } else { "failed" }])?
+    } else if receipt is .MissingWebhook {
+        let _ = rows(mut db,"""
+            UPDATE bridge_events SET delivery_state='pending',retry_at=now(),
+              delivery_attempts=delivery_attempts-1,
+              first_delivery_attempt_at=CASE WHEN delivery_attempts>1 THEN first_delivery_attempt_at END
+            WHERE event_id=$1::uuid AND delivery_attempts=$2::integer AND terminal_at IS NULL
+            """,[id,count])?
+    } else {
+        let delay = if receipt is .Retry(seconds) { std.num.clamp(seconds,1,900) }
+            else { std.num.min(60u64,1u64 << std.num.min(6u64,job.number-1)) }
+        let advance = if receipt is .Retry(_) && !job.message.allowed_roles.is_empty() {
+            "UPDATE ${job.space}.ping_uses SET notify_on=notify_on+1 WHERE event_id IN (SELECT event_id FROM scheduled) AND notify_on=$2::int"
+        } else { "SELECT event_id FROM scheduled" }
+        let _ = rows(mut db, """
+            WITH scheduled AS (
+              UPDATE bridge_events SET delivery_state='retry',
+                retry_at=least(now()+make_interval(secs=>$3::integer),first_delivery_attempt_at+interval '15 minutes')
+              WHERE event_id=$1::uuid AND delivery_attempts=$2::integer AND terminal_at IS NULL
+              RETURNING event_id
+            ) $advance
+            """,[id,count,"$delay"])?
+    }
+}
+
+priv fn prepare_mentions(mut db: pg.Conn, hall: Hall, guild: str, mut post: Post, channel: bool = false) -> bool
+    needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+    let targets: Map<str,str> = Map.new()
+    if post.text.contains("@") {
+        let links = rows(mut db,"SELECT discord_user_id,minecraft_uuid FROM linked_accounts")?
+        for link in links {
+            let .Some(player) = hall.roster.players.get_view(link[1]) else { continue }
+            if (channel || player.guild.uuid == guild) && member(hall.directory,link[0]).is_some() && snowflake(link[0]) {
+                targets.insert(std.text.ascii_lower_str(player.username),link[0].clone())
+            }
+        }
+        if channel {
+            for p in hall.peers {
+                if p.v3 && p.close == 0 && p.access.person == p.account.person && (p.access.state=="member" || p.access.state=="guest") {
+                    for a in p.access.accounts { targets.insert(std.text.ascii_lower_str(a.name),p.account.person.clone()) }
+                }
+            }
+        }
+        for ping in hall.book.doc.pings {
+            for alias in values(ping,"aliases") { let _ = targets.remove(alias) }
+        }
+    }
+    let ids = current_roles(mut db,hall,post,guild)?
+    let rendered = annotate(post.text,post.items,targets,aliases_for(hall,.Some(ids)))
+    post.allowed_roles = rendered.roles.clone()
+    post.text = rendered.text.clone()
+    post.allowed_users = rendered.users.clone()
+    rendered.clipped
+}

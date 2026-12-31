@@ -1,0 +1,114 @@
+namespace hall;
+
+@derive(std.Json)
+@std.Json(tag: "type", rename_all: "snake_case", deny_unknown_fields)
+priv enum Client {
+    ObserverState { v: u8, active: bool },
+    GuildObservation {
+        v: u8, id: str, author_username: str, content: str,
+        @std.Json(omit_empty, default) item_shares: Vec<Item>,
+    },
+    GuildEvent {
+        v: u8, id: str, event: Event,
+        @std.Json(omit_empty) actor_username: Option<str>,
+    },
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct Item {
+    kind: str,
+    encoded: str,
+    name: str,
+    color: u32,
+    @std.Json(omit_empty) png: Option<str> = .None,
+}
+
+@derive(std.Json)
+@std.Json(tag: "type", rename_all: "snake_case", deny_unknown_fields)
+priv enum Server {
+    Welcome { v: u8, identity: Identity, guild: Guild, capabilities: Vec<str>, presentation_revision: u64 },
+    PresentationSnapshot { v: u8, revision: u64, entries: Vec<Entry>, complete: bool },
+    PresentationUpsert { v: u8, revision: u64, presentation: Entry },
+    PresentationRemove { v: u8, revision: u64, minecraft_uuid: str },
+    ObservationResult {
+        v: u8, id: str, status: str,
+        @std.Json(omit_empty) event_id: Option<str>,
+        @std.Json(omit_empty) reason: Option<str>,
+    },
+    Chat {
+        v: u8, event_id: str, source: str, author: Author, content: str, sent_at: str,
+        @std.Json(omit_empty) origin_guild: Option<Guild>,
+        @std.Json(omit_empty) discord_message: Option<Location>,
+        @std.Json(omit_empty) reply: Option<Reply>,
+    },
+    Error { v: u8, code: str, message: str, retryable: bool },
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct Identity { uuid: str, username: str }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct Guild { uuid: str, prefix: str }
+
+@derive(std.Json, Eq)
+@std.Json(deny_unknown_fields)
+priv struct Entry { minecraft_uuid: str, minecraft_username: str, role: Role }
+
+@derive(std.Json, Eq)
+@std.Json(deny_unknown_fields)
+priv struct Role { label: str, colors: Colors }
+
+@derive(std.Json, Eq, Copy)
+@std.Json(deny_unknown_fields)
+priv struct Colors {
+    primary: u32,
+    @std.Json(omit_empty) secondary: Option<u32> = .None,
+    @std.Json(omit_empty) tertiary: Option<u32> = .None,
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct Location { guild_id: str, channel_id: str, message_id: str }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct Author {
+    display_name: str,
+    @std.Json(omit_empty) discord_id: Option<str> = .None,
+    @std.Json(omit_empty) minecraft_uuid: Option<str> = .None,
+    @std.Json(omit_empty) role: Option<Role> = .None,
+    @std.Json(omit_empty) wynn_rank: Option<str> = .None,
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct Reply {
+    @std.Json(omit_empty) source: Option<str> = .None,
+    @std.Json(omit_empty) author: Option<Author> = .None,
+    @std.Json(omit_empty) content: Option<str> = .None,
+    @std.Json(omit_empty) discord_message: Option<Location> = .None,
+}
+
+priv fn valid_id(s: str) -> bool {
+    s.len() == 36 && (try pg.decode_uuid(s)).is_ok()
+}
+
+priv fn valid_ign(s: str) -> bool {
+    !s.is_empty() && s.len() <= 16 && !s.contains(" ") && name(s, false)
+}
+
+priv fn valid_client(frame: Client) -> bool {
+    match frame {
+        .ObserverState { v, .. } => v == 2,
+        .GuildObservation { v, id, author_username, content, .. } =>
+            v == 2 && valid_id(id) && valid_ign(author_username) && !content.is_empty()
+                && std.text.char_count(content) <= 400 && !content.contains("\n")
+                && !content.contains("\r") && !content.contains("\0"),
+        .GuildEvent { v, id, event, actor_username } =>
+            v == 2 && valid_id(id) && valid_event(event)
+                && (actor_username.is_none() || valid_ign(actor_username ?? "")),
+    }
+}

@@ -1,0 +1,139 @@
+namespace hall
+
+@tag("postgres")
+test "A private preview reaches both games without changing any record" {
+    provide { crypto.Unaudited, std.sys.Host, tls.Disabled } {
+        let (db, svc) = test_database(event_service)?
+        defer { db.close() }
+        sample_shop(mut db)?
+        for p in mut svc.hall.peers {
+            p.v3 = true
+            p.hello = true
+            if p.number<=2 { p.account.person = "1" }
+            p.access = RoomAccess { state: "member", person: p.account.person.clone() }
+        }
+        let menu = signed(svc,"jump")
+        let page = press(mut db,mut svc,menu,["progression"])?
+        assert page.contains("Preview") && page.contains("Shards")
+        let id = signed(svc,"demo")
+        let _ = press(mut db,mut svc,id,["level"],"","1","0")?
+        let _ = press(mut db,mut svc,id,["level"],"","2")?
+        let _ = press(mut db,mut svc,id,["bad"])?
+        let examples = array(field(v3_examples()?,"server"))
+        for kind in ["level","coins","card","progress","event","gift"] {
+            assert press(mut db,mut svc,id,[kind.clone()])?.contains("Preview sent")
+            for index in [0u64,1] {
+                let sent = v3_out(mut svc.hall.peers[index])?
+                assert sent.len()==1 && string(sent[0],"kind")==kind
+                assert field(sent[0],"preview").as_bool() ?? false
+                if kind=="level" { assert examples.find_index({ f => same_json(f,sent[0]) }).is_some() }
+            }
+        }
+        for level in [20u64,30,40,50,10] {
+            let _ = press(mut db,mut svc,id,["level"])?
+            for index in [0u64,1] { assert number(v3_out(mut svc.hall.peers[index])?[0],"level")==level }
+        }
+        assert svc.hall.peers[2].tx.is_empty() && svc.hall.peers[3].tx.is_empty()
+        assert scalar(mut db,"SELECT (SELECT count(*) FROM ledger)+(SELECT count(*) FROM history)+(SELECT count(*) FROM event)+(SELECT count(*) FROM card)+(SELECT count(*) FROM receipt)")?=="0"
+    }
+}
+
+@tag("postgres")
+test "Two readings send one step per bar, then the tick, only to the contributor" {
+    provide { crypto.Unaudited, std.sys.Host, tls.Disabled } {
+        let db = local_database()?
+        defer { db.close() }
+        let h = event_service(mut db)?.hall
+        h.book.doc.root.fields.insert("cards",["on"])
+        h.book.doc.root.fields.insert("coins",["off"])
+        h.peers[0].account.person = "11"
+        for p in mut h.peers {
+            p.v3 = true
+            p.hello = true
+            p.access = RoomAccess { state: "member", person: p.account.person.clone() }
+        }
+        let day = scalar(mut db,"SELECT (now() AT TIME ZONE 'UTC')::date")?
+        let _ = db.simple_query("""
+            ALTER TABLE event ALTER COLUMN id RESTART WITH 10;
+            INSERT INTO event(guild,creator,channel,interaction,version,template,label,icon,kind,starts,ends,settle,pay,state,goal)
+              VALUES('60','1','81','9',1,'goal','A hundred raids','raid','raid','${day}T08:00Z','${day}T12:00Z','${day}T12:02Z',0,'running',100);
+            INSERT INTO gain(guild,account,home,joined,person,kind,amount,for_events,since,seen)
+              VALUES('60','$SECOND','$HOME',1,'12','raid',3,true,'${day}T09:00Z','${day}T09:02Z');
+            ALTER TABLE card ALTER COLUMN id RESTART WITH 41;
+            INSERT INTO card(guild,person,day,slot,version,kind,goal,label,icon,pay)
+              VALUES('60','11','$day',1,1,'raid',2,'Complete 2 guild raids','raid',0)
+            """)?
+        for (minute,raids) in [("00",50i64),("02",51),("04",52),("04",52)] {
+            let r = sample_roster(minute,raids)?
+            r.refreshed_at = "${day}T10:${minute}:00Z"
+            progress_roster(mut db,mut h,r)?
+        }
+        let states = v3_out(mut h.peers[0])?
+        assert states.len()==2 && string(states[1],"type")=="me"
+        assert h.steps_at != std.u64.MAX
+        flush_steps(mut h)
+        let sent = v3_out(mut h.peers[0])?
+        let examples = array(field(v3_examples()?,"server"))
+        assert sent.len()==3 && string(sent[2],"kind")=="card" && string(sent[2],"id")=="d41"
+        assert field(sent[2],"coins").is_null()
+        for i in [0u64,1] { assert examples.find_index({ f => same_json(f,sent[i]) }).is_some() }
+        assert h.peers[1].tx.is_empty() && h.steps_at==std.u64.MAX
+    }
+}
+
+test "A burst sends after 200 ms from the first step" {
+    provide { std.sim.SimClockStore, std.sim.SimClock } {
+        let h = sample()
+        h.peers[0].v3 = true
+        h.peers[0].access = RoomAccess { state: "member", person: "1" }
+        let start = tick()
+        queue_step(mut h,"1",Step { id: "d1", text: "Two raids", icon: "raid", by: 1, done: 1, goal: 2 })
+        assert h.steps_at == start+200
+    }
+}
+
+@tag("postgres")
+test "Four active days announce the weekly reward once on every connection" {
+    provide { crypto.Unaudited, std.sys.Host, tls.Disabled } {
+        let db = local_database()?
+        defer { db.close() }
+        let h = sample()
+        h.book = test_book(mut db)?
+        h.book.doc.root.fields.insert("levels",["off"])
+        h.book.doc.root.fields.insert("weekly",["on"])
+        h.book.doc.root.fields.insert("coins",["on"])
+        for i in 0..2 {
+            h.peers[i].v3 = true
+            h.peers[i].account.person = "11"
+            h.peers[i].access = RoomAccess { state: "member",person: "11" }
+        }
+        let monday = scalar(mut db,"SELECT date_trunc('week',now() AT TIME ZONE 'UTC')::date")?
+        let _ = db.simple_query("""
+            INSERT INTO week(guild,person,day,version,kind,goal,label,icon,pay)
+              VALUES('60','11','$monday',1,'raid',8,'Complete 8 guild raids','raid',80);
+            INSERT INTO room_messages(id,sent,data,speaker,member_chat)
+              SELECT gen_random_uuid(),(('$monday'::date+n)::timestamp AT TIME ZONE 'UTC'),'{}','11',true
+              FROM generate_series(0,4) n
+            """)?
+        for _ in 0..2 { progress_chat(mut db,mut h)?; flush_steps(mut h) }
+        for i in 0..2 {
+            let frames = v3_out(mut h.peers[i])?
+            assert frames.len()==2 && string(frames[0],"type")=="me"
+            assert same_json(frames[1],std.json.Value.parse(card_moment("w1","Be around on 4 days",80))?)
+        }
+    }
+}
+
+test "A late progress step keeps the reward that arrived first" {
+    provide { std.sys.Host, tls.Disabled } {
+        let h = sample()
+        h.peers[0].v3 = true
+        h.peers[0].access = RoomAccess { state: "member",person: "1" }
+        queue_awards(mut h,[["1","w1","Be around on 4 days","80"]])
+        queue_step(mut h,"1",Step { id: "w1",icon: "raid",text: "Complete 8 guild raids",by: 1,done: 2,goal: 8 })
+        flush_steps(mut h)
+        let frames = v3_out(mut h.peers[0])?
+        assert frames.len()==2 && string(frames[0],"kind")=="progress" && number(frames[0],"done")==2
+        assert same_json(frames[1],std.json.Value.parse(card_moment("w1","Be around on 4 days",80))?)
+    }
+}

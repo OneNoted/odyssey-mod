@@ -1,0 +1,6 @@
+set -eu
+uv venv --allow-existing .build/play-env
+uv pip install --python .build/play-env/bin/python aiohttp==3.13.3
+ulimit -v 5700000
+cd backend
+blood build "$@" hall.play.main -o ../.build/play

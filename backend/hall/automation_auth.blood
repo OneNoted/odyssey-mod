@@ -1,0 +1,194 @@
+namespace hall
+
+priv const ACTIONS: str = "https://token.actions.githubusercontent.com"
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct Automation {
+    @std.Json(default) destinations: Map<str,str>,
+    clients: Vec<Caller>,
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct Caller {
+    id: str, auth: Policy,
+    @std.Json(default) destinations: Vec<str>,
+    @std.Json(default) allow_files: bool,
+    allow_send: Option<bool>,
+    @std.Json(default) read_links: bool,
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct Policy {
+    type: str,
+    @std.Json(default) sha256: str,
+    @std.Json(default) expires_at: str,
+    @std.Json(default) repository: str,
+    @std.Json(default) repository_id: str,
+    @std.Json(default) owner_id: str,
+    @std.Json(default) workflow: str,
+    @std.Json(default) refs: Vec<str>,
+    environment: Option<str>,
+    @std.Json(default) subjects: Vec<str>,
+}
+
+priv fn automation_name(s: str) -> bool {
+    if s.len() > 128 || s.trim_matches(".").is_empty() { return false }
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if !std.text.is_ascii_alnum(c) && c != 45 && c != 46 && c != 95 && c != 58 { return false }
+    }
+    true
+}
+
+priv fn allowed_ref(p: Policy, name: str) -> bool {
+    for pattern in p.refs {
+        if pattern == name || (pattern.ends_with("*") && name.starts_with(pattern[0..pattern.len()-1])) { return true }
+    }
+    false
+}
+
+priv fn overlap(a: Policy, b: Policy) -> bool {
+    if a.type != b.type { return false }
+    if a.type == "token" { return a.sha256 == b.sha256 }
+    if a.repository != b.repository || a.repository_id != b.repository_id || a.owner_id != b.owner_id
+        || a.workflow != b.workflow || a.environment != b.environment { return false }
+    if !a.subjects.is_empty() && !b.subjects.is_empty() && a.subjects.find_index({ s => b.subjects.contains(s) }).is_none() { return false }
+    for pattern in a.refs {
+        if allowed_ref(b,pattern) { return true }
+    }
+    for pattern in b.refs {
+        if allowed_ref(a,pattern) { return true }
+    }
+    false
+}
+
+priv fn policy_ok(p: Policy) -> bool {
+    if p.type == "token" {
+        return p.sha256.len() == 64 && p.sha256 == std.text.ascii_lower_str(p.sha256) && (try std.enc.hex_decode_vec(p.sha256)).is_ok()
+            && (try std.time.parse_rfc3339(p.expires_at)).is_ok() && p.refs.is_empty() && p.repository.is_empty()
+            && p.owner_id.is_empty() && p.repository_id.is_empty() && p.workflow.is_empty() && p.environment.is_none() && p.subjects.is_empty()
+    }
+    if p.type != "github_actions" || !p.sha256.is_empty() || !p.expires_at.is_empty() { return false }
+    let repo = p.repository.split_once("/") ?? return false
+    let name = p.workflow.strip_prefix(".github/workflows/") ?? return false
+    if !automation_name(repo.before) || !automation_name(repo.after) || repo.before.len() > 39 || repo.after.len() > 100
+        || p.repository.contains(":") || !snowflake(p.repository_id) || !snowflake(p.owner_id) || !safe_text(name,255)
+        || name.contains("/") || name.contains("\\") || name.contains("@") || !(name.ends_with(".yml") || name.ends_with(".yaml"))
+        || p.refs.is_empty() || p.subjects.len() > 16 { return false }
+    if p.environment is .Some(env) && !safe_text(env,255) { return false }
+    for s in p.subjects { if !safe_text(s,1024) || s.len() > 1024 { return false } }
+    for pattern in p.refs {
+        let stem = pattern.strip_suffix("*") ?? pattern.clone()
+        if !(stem.starts_with("refs/heads/") || stem.starts_with("refs/tags/")) || !safe_text(stem,1024)
+            || stem.ends_with("/") && !pattern.ends_with("*") { return false }
+        for bad in ["..","//"," ","*","?","[","~","^",":","@{","\\","/."] { if stem.contains(bad) { return false } }
+    }
+    true
+}
+
+priv fn automation_config(raw: str) -> Automation fails { Malformed } {
+    let bad = Malformed { at: 0 }
+    let cfg = std.json.decode<Automation>(raw) ?? fail bad
+    if cfg.clients.len() > 32 || cfg.destinations.len() > 32 || cfg.clients.is_empty() { fail bad }
+    for name in cfg.destinations.keys_view() {
+        if !automation_name(name) || !snowflake(cfg.destinations.get(name) ?? "") { fail bad }
+    }
+    for i in 0..cfg.clients.len() {
+        let c = cfg.clients[i]
+        if !automation_name(c.id) || !policy_ok(c.auth) || (c.destinations.is_empty() && !c.read_links) { fail bad }
+        for name in c.destinations { if !cfg.destinations.contains(name) { fail bad } }
+        for j in 0..i {
+            if cfg.clients[j].id == c.id || overlap(cfg.clients[j].auth,c.auth) { fail bad }
+        }
+    }
+    cfg
+}
+
+priv fn matches_workflow(p: Policy, claims: std.json.Value) -> bool {
+    let git = string(claims,"ref")
+    if p.type != "github_actions" || !allowed_ref(p,git) || string(claims,"event_name") != "push"
+        || string(claims,"repository") != p.repository || string(claims,"repository_id") != p.repository_id
+        || string(claims,"repository_owner_id") != p.owner_id || string(claims,"workflow_ref") != "${p.repository}/${p.workflow}@$git"
+        || field(claims,"environment").as_str() != p.environment { return false }
+    let subject = string(claims,"sub")
+    if !p.subjects.is_empty() { return p.subjects.contains(subject) }
+    let context = if p.environment is .Some(env) { "environment:${env.replace(":","%3A")}" } else { "ref:$git" }
+    let repo = p.repository.split_once("/") ?? return false
+    subject == "repo:${p.repository}:$context" || subject == "repo:${repo.before}@${p.owner_id}/${repo.after}@${p.repository_id}:$context"
+}
+
+priv struct PublicKey { n: Vec<u8>, e: Vec<u8> }
+priv struct GitHubKeys { keys: Map<str,PublicKey> = Map.new(), expires: u64 = 0, retry: u64 = 0 }
+
+priv fn refresh_keys(mut cache: GitHubKeys, now: u64) -> bool needs { http.Client } {
+    if now < cache.retry { return false }
+    cache.retry = now+60000
+    let req = http.ClientRequest.get("$ACTIONS/.well-known/jwks").with_max_response_bytes(262144)
+    req.timeout = http.ClientTimeout { total_ms: 10000 }
+    let res = http.Client.execute(req) ?? return false
+    if res.status != 200 { return false }
+    let doc = std.json.Value.parse_bytes(res.body) ?? return false
+    let keys: Map<str,PublicKey> = Map.new()
+    for jwk in array(field(doc,"keys")) {
+        let id = string(jwk,"kid")
+        if id.is_empty() || string(jwk,"kty") != "RSA" || !(string(jwk,"use") is "" | "sig")
+            || !(string(jwk,"alg") is "" | "RS256") { continue }
+        let n = std.enc.base64_decode_vec(string(jwk,"n"),.UrlNoPad) ?? return false
+        let e = std.enc.base64_decode_vec(string(jwk,"e"),.UrlNoPad) ?? return false
+        if n.len() < 256 || !tls.rsa_key_ok(n,e) || keys.contains(id) { return false }
+        keys.insert(id,PublicKey { n, e })
+    }
+    if keys.is_empty() { return false }
+    cache.keys = move keys
+    cache.expires = now+1800000
+    true
+}
+
+priv fn signed_claims(mut cache: GitHubKeys, token: str, origin: str, now: u64) -> Option<std.json.Value>
+    needs { http.Client, std.sys.Clock } {
+    let segments = token.split(".")
+    if segments.len() != 3 { return .None }
+    let header = std.json.Value.parse_bytes(std.enc.base64_decode_vec(segments[0],.UrlNoPad) ?? return .None) ?? return .None
+    let kid = string(header,"kid")
+    if string(header,"alg") != "RS256" || kid.is_empty() || !field(header,"crit").is_null() { return .None }
+    let at = tick()
+    if (at >= cache.expires || !cache.keys.contains(kid)) && !refresh_keys(mut cache,at) { return .None }
+    let .Some(key) = cache.keys.get_view(kid) else { return .None }
+    let sig = std.enc.base64_decode_vec(segments[2],.UrlNoPad) ?? return .None
+    let digest = std.crypto.sha256("${segments[0]}.${segments[1]}")
+    if (try tls.rsa_pkcs1_verify(key.n,key.e,.Sha256,digest,sig)).is_err() { return .None }
+    let claims = std.json.Value.parse_bytes(std.enc.base64_decode_vec(segments[1],.UrlNoPad) ?? return .None) ?? return .None
+    let exp = field(claims,"exp").as_u64() ?? return .None
+    let iat = field(claims,"iat").as_u64() ?? return .None
+    let nbf = field(claims,"nbf").as_u64() ?? return .None
+    if string(claims,"iss") != ACTIONS || string(claims,"aud") != "$origin/api/v1/automations"
+        || iat > now+15 || nbf > now+15 || exp < now.saturating_sub(15) || exp <= iat || exp-iat > 600 { return .None }
+    .Some(claims)
+}
+
+priv fn authenticate(mut keys: GitHubKeys, cfg: Automation, token: str, origin: str) -> Option<Caller>
+    needs { http.Client, std.sys.Clock } {
+    if token.len() < 43 || token.len() > 8192 || !safe_text(token,8192) || token.contains(" ") { return .None }
+    let now = std.sys.Clock.wall().ns
+    let digest = hash(token)
+    let github = false
+    for c in cfg.clients {
+        if c.auth.type == "github_actions" { github = true }
+        else if std.crypto.ct_eq(c.auth.sha256,digest) && (std.time.parse_rfc3339(c.auth.expires_at) ?? return .None).ns > now {
+            return .Some(c.clone())
+        }
+    }
+    if !github { return .None }
+    let .Some(claims) = signed_claims(mut keys,token,origin,(now/1000000000).to_u64()) else { return .None }
+    let found: Option<Caller> = .None
+    for c in cfg.clients {
+        if matches_workflow(c.auth,claims) {
+            if found.is_some() { return .None }
+            found = .Some(c.clone())
+        }
+    }
+    found
+}

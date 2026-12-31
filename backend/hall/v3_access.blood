@@ -1,0 +1,267 @@
+namespace hall;
+
+priv fn access_frame(a: RoomAccess, relay: Option<Relay>, guild: Option<str> = .None) -> AccessFrame needs { std.sys.Clock } {
+    let frame = AccessFrame { state: a.state.clone(), relay: relay.clone() }
+    if !a.person.is_empty() {
+        frame.person = .Some(a.person.clone())
+        frame.accounts = .Some(a.accounts.clone())
+    }
+    if in_room(a) {
+        frame.guild_chat = .Some(a.guild_chat)
+        frame.guild = guild.clone()
+    }
+    if !a.until.is_empty() { frame.until = .Some(a.until.clone()) }
+    if !a.link.is_empty() { frame.link = .Some(a.link.clone()) }
+    frame
+}
+
+priv fn refresh_names(mut h: Hall) {
+    let names: Map<str,Vec<str>> = Map.new()
+    for player in h.roster.players.values_view() {
+        names.push_entry(player.guild.uuid.clone(),player.username.clone())
+    }
+    names.for_each_mut { _, mut list => list.sort() }
+    for p in mut h.peers {
+        if p.v3 && p.active && h.names.get_view(p.guild) != names.get_view(p.guild) { p.active = false }
+    }
+    h.names = move names
+}
+
+priv fn guest_visit(mut db: pg.Conn, mut p: Peer, ns: str) needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+    p.floor = 0
+    p.guild_floor = 0
+    p.entered = ""
+    if p.access.state != "guest" { return }
+    if p.access.by_role {
+        p.visitor = ""
+        let first = rows(mut db,"""
+            SELECT coalesce(max(seq),0),to_char(now() AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"') FROM $ns.room_messages
+            """)?
+        p.floor = std.num.parse_u64(first[0][0]) ?? fail .Codec("floor")
+        p.entered = first[0][1].clone()
+        return
+    }
+    p.visitor = p.access.person.clone()
+    let row = rows(mut db,"""
+        INSERT INTO $ns.room_visits AS v(person,expires,floor,entered,guild_floor)
+        VALUES($1,$2::timestamptz,coalesce((SELECT max(seq) FROM $ns.room_messages),0),now(),0)
+        ON CONFLICT(person) DO UPDATE SET expires=excluded.expires,
+            guild_floor=CASE WHEN v.expires=excluded.expires THEN coalesce(v.guild_floor,excluded.floor) ELSE excluded.floor END,
+            floor=CASE WHEN v.expires=excluded.expires THEN v.floor ELSE excluded.floor END,
+            entered=CASE WHEN v.expires=excluded.expires THEN v.entered ELSE excluded.entered END
+        RETURNING floor,guild_floor,to_char(entered AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"')
+        """,[p.access.person.clone(),p.access.until.clone()])?
+    p.floor = std.num.parse_u64(row[0][0]) ?? fail .Codec("floor")
+    p.guild_floor = std.num.parse_u64(row[0][1]) ?? fail .Codec("guild floor")
+    p.entered = row[0][2].clone()
+}
+
+priv fn public_person(h: Hall, id: str, accounts: Vec<OwnAccount>, guest: bool) -> PersonFrame {
+    let user = PersonFrame { id: id.clone(), name: if accounts.is_empty() { "" } else { accounts[0].name.clone() }, guest }
+    if discord_author(h,id,"","") is .Some(who) {
+        user.name = who.display_name.clone()
+        if !guest && who.role is .Some(role) {
+            let colors: Vec<u32> = [role.colors.primary]
+            if role.colors.secondary is .Some(color) { colors.push(color) }
+            if role.colors.tertiary is .Some(color) { colors.push(color) }
+            user.role = .Some(PublicRole { label: role.label.clone(), colors })
+        }
+    }
+    user.accounts = accounts.map { a => PublicAccount { uuid: a.uuid.clone(), name: a.name.clone() } }
+    user
+}
+
+priv fn people(mut db: pg.Conn, h: Hall) -> Vec<PersonFrame>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { pg.Error } {
+    let seen: Set<str> = Set.new()
+    let users: Vec<PersonFrame> = []
+    for p in h.peers {
+        if p.v3 && p.close == 0 && in_room(p.access) && seen.insert(p.access.person.clone()) {
+            users.push(public_person(h,p.access.person,p.access.accounts,p.access.state == "guest"))
+        }
+    }
+    for row in rows(mut db,"""
+        SELECT discord_user_id,jsonb_agg(jsonb_build_object('uuid',minecraft_uuid,'name',minecraft_username,'main',is_main)
+            ORDER BY is_main DESC,minecraft_uuid) FROM linked_accounts GROUP BY discord_user_id ORDER BY discord_user_id
+        """)? {
+        if seen.contains(row[0]) { continue }
+        let accounts = std.json.decode<Vec<OwnAccount>>(row[1]) ?? fail .Codec("accounts")
+        if !accounts.any({ a => h.roster.players.contains(a.uuid) }) { continue }
+        let _ = seen.insert(row[0].clone())
+        users.push(public_person(h,row[0],accounts,false))
+    }
+    for id in h.directory.members.keys_view() {
+        if seen.contains(id) { continue }
+        let .Some(m) = member(h.directory,id) else { continue }
+        if m.roles.any({ role => h.directory.roles.contains(role) }) {
+            users.push(public_person(h,id,[],false))
+        }
+    }
+    if h.book.progression {
+        let ns = h.book.space
+        let levels: Map<str,u64> = Map.new()
+        let looks: Map<str,Map<str,str>> = Map.new()
+        for row in rows(mut db,"SELECT person,level,coalesce(look,'{}') FROM $ns.profile LEFT JOIN $ns.outfit USING(guild,person) WHERE guild=$1",[h.book.guild.clone()])? {
+            levels.insert(row[0].clone(),std.num.parse_u64(row[1]) ?? 1)
+            looks.insert(row[0].clone(),std.json.decode<Map<str,str>>(row[2]) ?? Map.new())
+        }
+        let show_level = one(h.book.doc.root,"levels") == "on"
+        for user in mut users {
+            if show_level { user.level = .Some(levels.get(user.id) ?? 1) }
+            user.look = looks.remove(user.id) ?? Map.new()
+        }
+    }
+    users
+}
+
+@derive(Copy,Eq)
+priv enum Presence { World, Online, Hidden }
+
+priv fn presence(a: RoomAccess) -> Presence needs { std.sys.Clock } {
+    if room_member(a) { return .World }
+    if event_access(a) { return .Online }
+    .Hidden
+}
+
+priv fn set_presence(mut list: Vec<PersonFrame>, roster: Roster, view: Presence) {
+    for user in mut list {
+        for a in mut user.accounts {
+            a.world = .None
+            a.online = .None
+            if view == .Hidden { continue }
+            let .Some(player) = roster.players.get_view(a.uuid) else { continue }
+            if view == .World { a.world = player.server.clone() }
+            if view == .Online { a.online = player.online }
+        }
+    }
+}
+
+priv fn send_people(mut p: Peer, list: Vec<PersonFrame>, revision: str) {
+    if p.people_hash == revision { return }
+    p.people_hash = revision.clone()
+    let batch = PeopleFrame { full: .Some(true) }
+    let size: u64 = 128
+    for user in list {
+        let n = std.json.encode(user).len()+1
+        if size+n>65536 {
+            send(mut p,std.json.encode(batch))
+            batch = PeopleFrame {}
+            size = 128
+        }
+        batch.set.push(user.clone())
+        size += n
+    }
+    send(mut p,std.json.encode(batch))
+}
+
+priv fn refresh_peer(mut db: pg.Conn, mut svc: Service, i: u64, after: Option<u64> = .None)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { pg.Error } {
+    let p = svc.hall.peers[i]
+    if !p.v3 || !p.hello || p.close != 0 { return }
+    let uuid = p.account.uuid.clone()
+    let a = room_access(mut db,svc,uuid)?
+    apply_access_frame(mut db,mut svc,i,a,after)?
+}
+
+priv fn visit_ended(mut p: Peer, a: RoomAccess, d: Directory) -> bool {
+    if p.visitor.is_empty() || a.state == "guest" { return false }
+    if a.state == "none" && (!d.connected || a.person.is_empty()) { return false }
+    let visitor = std.mem.take(mut p.visitor)
+    a.state == "none" && a.person == visitor && d.members.contains(visitor)
+}
+
+priv fn apply_access_frame(mut db: pg.Conn, mut svc: Service, i: u64, a: RoomAccess, after: Option<u64>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { pg.Error } {
+    let p = svc.hall.peers[i]
+    let admitted = in_room(a)
+    let current = admitted && tick() < svc.hall.roster.until
+    let guild = if current && a.state == "member"
+        && svc.hall.roster.players.get_view(p.account.uuid) is .Some(player) {
+        player.guild.uuid.clone()
+    } else { "" }
+    let map_guild: Option<str> = if !current { .None }
+        else if !guild.is_empty() { .Some(guild.clone()) }
+        else { svc.hall.roster.outside_guilds.lookup(p.account.uuid) }
+    let reset = after.is_some() || p.access != a
+    let renew = p.guild != guild || (!guild.is_empty() && (!p.active || p.access.person != a.person))
+    let announce = reset || renew || p.map_guild != map_guild
+    let previous = p.epoch
+    let ended = visit_ended(mut svc.hall.peers[i],a,svc.hall.directory) && after.is_none()
+    if !announce && !ended { return }
+    let ns = svc.hall.book.space.clone()
+    let id = a.person.clone()
+    let epoch = if guild.is_empty() { 0u64 } else if renew {
+        std.num.parse_u64(scalar(mut db,"SELECT nextval('$ns.relay_grant')")?) ?? fail .Codec("grant")
+    } else { previous }
+    if reset { svc.hall.peers[i].steps.clear(); svc.hall.peers[i].tx.clear(); svc.hall.people_due = 0 }
+    if reset || renew || ended {
+        svc.hall.peers[i].admitted = if admitted { std.sys.Clock.wall().ns } else { 0 }
+    }
+    svc.hall.peers[i].map_guild = map_guild.clone()
+    svc.hall.peers[i].account.person = id.clone()
+    svc.hall.peers[i].guild = guild.clone()
+    svc.hall.peers[i].active = epoch != 0
+    svc.hall.peers[i].epoch = epoch
+    svc.hall.peers[i].access = a.clone()
+    if announce {
+        let grant: Option<Relay> = if epoch == 0 { .None } else {
+            let roster = svc.hall.names.get(guild) ?? fail .Codec("relay roster")
+            .Some(Relay { grant: epoch, guild, roster })
+        }
+        send(mut svc.hall.peers[i],std.json.encode(access_frame(a,grant,map_guild)))
+    }
+    if ended {
+        send(mut svc.hall.peers[i],r#"{"type":"notice","code":"guest_ended","text":"Your guest pass ended. Ask for a new one in Discord."}"#)
+    }
+    if !admitted || !reset { return }
+    guest_visit(mut db,mut svc.hall.peers[i],ns)?
+    let list = people(mut db,svc.hall)?
+    set_presence(mut list,svc.hall.roster,presence(a))
+    svc.hall.peers[i].people_hash = ""
+    send_people(mut svc.hall.peers[i],list,hash(std.json.encode(list)))
+    send(mut svc.hall.peers[i],me(mut db,svc.hall.book,id,a)?)
+    if after is .Some(seq) { resume_room(mut db,mut svc.hall.peers[i],ns,svc.hall.directory,seq)? }
+}
+
+priv fn refresh_room(mut db: pg.Conn, mut svc: Service)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { pg.Error } {
+    svc.hall.revisit = false
+    if svc.hall.peers.find_index({ p => p.v3 && p.hello && p.close == 0 }).is_none() {
+        return recheck(mut db,mut svc.hall)?
+    }
+    let links = room_rows(mut db,svc)?
+    let revoked: Vec<str> = []
+    for row in links { if row[1]=="t" { revoked.push(row[0].clone()) } }
+    enforce(mut svc.hall,std.text.join(revoked,","),tick())?
+    let at: u64 = 0
+    for i in 0..svc.hall.peers.len() {
+        let start = at
+        let n = "${i+1}"
+        while at < links.len() && links[at][0]==n { at += 1 }
+        if start==at { fail .Codec("peer") }
+        let p = svc.hall.peers[i]
+        if !p.v3 || !p.hello || p.close != 0 { continue }
+        let a = access_for(svc,links.view_of()[start..at])
+        apply_access_frame(mut db,mut svc,i,a,.None)?
+    }
+}
+
+priv fn update_people(mut db: pg.Conn, mut h: Hall, now: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { pg.Error } {
+    h.directory.people_changed = false
+    h.people_due = std.u64.MAX
+    if h.peers.find_index({ p => p.v3 && in_room(p.access) }).is_none() { return }
+    h.people_due = now+10000
+    let list = people(mut db,h)?
+    for view in [Presence.World,Presence.Online,Presence.Hidden] {
+        let revision = ""
+        for p in mut h.peers {
+            if !p.v3 || p.close != 0 || !in_room(p.access) || presence(p.access) != view { continue }
+            if revision.is_empty() {
+                set_presence(mut list,h.roster,view)
+                revision = hash(std.json.encode(list))
+            }
+            send_people(mut p,list,revision)
+        }
+    }
+}

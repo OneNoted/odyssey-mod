@@ -1,0 +1,98 @@
+namespace hall
+
+@derive(std.Json)
+priv struct Owned { uuid: str, username: str }
+
+priv struct Selection { attempt: str, claim: str, person: str, profile: Owned }
+
+priv fn issue_link(mut db: pg.Conn, person: str) -> str
+    needs { std.sys.Random, std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+    let token = random_token()?
+    let issued = scalar(mut db, """
+        INSERT INTO link_attempts(id,discord_user_id,link_token_hash,expires_at)
+        SELECT gen_random_uuid(),$1,decode($2,'hex'),now()+interval '10 minutes'
+        WHERE (SELECT count(*) FROM link_attempts WHERE discord_user_id=$1 AND created_at>now()-interval '10 minutes') < 5
+        RETURNING id
+        """,[person.clone(),hash(token)])?
+    if issued.is_empty() { "" } else { token }
+}
+
+priv fn open_link(mut db: pg.Conn, token: str, cookie: str, state: str) -> bool
+    needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+    scalar(mut db, """
+        UPDATE link_attempts SET link_token_consumed_at=now(),browser_session_hash=decode($2,'hex'),oauth_state_hash=decode($3,'hex')
+        WHERE link_token_hash=decode($1,'hex') AND link_token_consumed_at IS NULL AND expires_at>now() AND completed_at IS NULL
+        RETURNING id
+        """,[hash(token),hash(cookie),hash(state)])? != ""
+}
+
+priv fn consume_code(mut db: pg.Conn, cookie: str, state: str, code: str) -> str
+    needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+    scalar(mut db, """
+        UPDATE link_attempts SET oauth_state_consumed_at=now(),oauth_code_hash=decode($3,'hex')
+        WHERE browser_session_hash=decode($1,'hex') AND oauth_state_hash=decode($2,'hex')
+          AND oauth_state_consumed_at IS NULL AND expires_at>now() AND completed_at IS NULL
+        RETURNING id
+        """,[hash(cookie),hash(state),hash(code)]) catch {
+            pg.Error.Server(e) if e.code == "23505" => return "",
+            e => fail e,
+        }
+}
+
+priv fn save_profiles(mut db: pg.Conn, attempt: str, profiles: Vec<Owned>) -> bool
+    needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+    scalar(mut db, """
+        UPDATE link_attempts SET oauth_completed_at=now(),oauth_profiles=$2::jsonb
+        WHERE id=$1::uuid AND oauth_state_consumed_at IS NOT NULL AND oauth_completed_at IS NULL
+          AND completed_at IS NULL AND expires_at>now() RETURNING id
+        """,[attempt.clone(),std.json.encode(profiles)])? != ""
+}
+
+priv struct Options { person: str, profiles: Vec<Owned>, csrf: std.Redacted<str> }
+
+priv fn choices(mut db: pg.Conn, cookie: str, csrf: str) -> Option<Options>
+    needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+    let data = rows(mut db, """
+        UPDATE link_attempts SET csrf_token_hash=decode($2,'hex')
+        WHERE browser_session_hash=decode($1,'hex') AND oauth_completed_at IS NOT NULL
+          AND completed_at IS NULL AND expires_at>now() AND oauth_profiles IS NOT NULL RETURNING discord_user_id,oauth_profiles
+        """,[hash(cookie),hash(csrf)])?
+    if data.is_empty() { return .None }
+    let profiles = std.json.decode<Vec<Owned>>(data[0][1]) ?? return .None
+    if profiles.is_empty() { return .None }
+    .Some(Options { person: data[0][0].clone(), profiles, csrf: std.Redacted.new(csrf.clone()) })
+}
+
+priv fn claim_profile(mut db: pg.Conn, cookie: str, csrf: str, uuid: str) -> Option<Selection>
+    needs { std.sys.Random, std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+    let result = rows(mut db, """
+        SELECT id,discord_user_id,oauth_profiles,encode(csrf_token_hash,'hex') FROM link_attempts
+        WHERE browser_session_hash=decode($1,'hex') AND expires_at>now() AND completed_at IS NULL
+          AND oauth_completed_at IS NOT NULL AND csrf_token_hash IS NOT NULL
+        """,[hash(cookie)])?
+    if result.is_empty() || !std.crypto.ct_eq(result[0][3],hash(csrf)) { return .None }
+    let profiles = std.json.decode<Vec<Owned>>(result[0][2]) ?? return .None
+    let .Some(i) = profiles.find_index({ p => p.uuid == uuid }) else { return .None }
+    let claim = hash(random_token()?)
+    let id = scalar(mut db, """
+        UPDATE link_attempts SET csrf_token_hash=decode($3,'hex')
+        WHERE id=$1::uuid AND completed_at IS NULL AND expires_at>now() AND csrf_token_hash=decode($2,'hex')
+        RETURNING id
+        """,[result[0][0].clone(),hash(csrf),claim.clone()])?
+    if id.is_empty() { return .None }
+    .Some(Selection { attempt: id, claim, person: result[0][1].clone(), profile: profiles[i].clone() })
+}
+
+priv fn unlink(mut db: pg.Conn, person: str, ns: str = "pg_temp") -> bool needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+    scalar(mut db, """
+        WITH removed AS (
+            DELETE FROM $ns.accounts WHERE discord_user_id=$1 RETURNING minecraft_uuid
+        ), ended AS (
+            DELETE FROM $ns.room_sessions WHERE minecraft_uuid IN (SELECT minecraft_uuid FROM removed)
+        ), cancelled AS (
+            UPDATE link_attempts SET browser_session_hash=NULL,oauth_profiles=NULL,csrf_token_hash=NULL,completed_at=now()
+            WHERE discord_user_id=$1 AND completed_at IS NULL
+        )
+        DELETE FROM identity_links WHERE discord_user_id=$1 RETURNING minecraft_uuid
+        """,[person.clone()])? != ""
+}

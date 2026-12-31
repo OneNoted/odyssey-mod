@@ -1,0 +1,82 @@
+namespace hall
+
+priv fn application_panel(mut db: pg.Conn, cfg: Config, settings: std.json.Value, world: ApplicationWorld) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { pg.Error } {
+    let logo = world.emoji.get("logo") ?? "🧭"
+    let level = field(settings,"combat_level_hint").as_u64() ?? 80
+    let parts: Vec<discord.Component> = [discord.Component.text("# $logo ${cfg.brand} applications\nChoose where you’d like to apply. You’ll need **combat level $level** or above to join a guild."),discord.Component.separator(true)]
+    let keys: Vec<str> = []
+    for home in cfg.homes {
+        for key in cfg.tracks.keys_view() {
+            if cfg.tracks.get_view(key) is .Some(t) && t.prefix == home.prefix { keys.push(key.clone()) }
+        }
+    }
+    for key in cfg.tracks.keys_view() { if !keys.contains(key) { keys.push(key.clone()) } }
+    for key in keys {
+        let t = cfg.tracks.get(key) ?? continue
+        let open = accepting(settings,key)
+        let game = !t.prefix.is_empty()
+        let suffix = if game { " [${t.prefix}]" } else { "" }
+        let icon = if game { t.icon.clone() } else { world.emoji.get("wave") ?? t.icon.clone() }
+        let text = "## $icon ${t.name}$suffix\n${t.description}"
+        if open && queue_open(mut db,settings,key,t.prefix,world.roster)? { text.push("\n-# Applications are going into the queue.") }
+        let button = discord.Component.button("odyssey_apply:start:$key",if open { "Apply" } else { "Closed" },
+            if open && game { 1 } else { 2 },!open,.Some(discord.Emoji { name: t.icon.clone() }))
+        parts.push(discord.Component.section([discord.Component.text(text)],button))
+    }
+    application_card(parts,cfg.accent ?? 0xf0ac2f)
+}
+
+priv fn shared_decline(a: GuildApplication) -> str {
+    let lines = ""
+    if a.decline_shared {
+        if a.decline_reason is .Some(reason) { lines.push("\n${literal_answer(reason)}") }
+        if a.decline_note is .Some(note) { lines.push("\n${literal_answer(note)}") }
+    }
+    lines
+}
+
+priv fn status_card(a: GuildApplication, emoji: Map<str,str>) -> ApplicationCard {
+    let wave = emoji.get("wave") ?? "👋"
+    let yay = emoji.get("celebrate") ?? "🎉"
+    let reviewing = emoji.get("thinking") ?? "🤔"
+    let name = literal_answer(bounded(a.minecraft_username ?? a.member_display_name ?? "friend",32,1))
+    let heading = "## Thanks for applying, $name! $wave"
+    let progress = "✓  Sent <t:${a.submitted}:R>\n"
+    let game = !a.route.prefix.is_empty()
+    let buttons: Vec<discord.Component> = []
+    match a.state {
+        "submitted" => {
+            heading.push("\nWe’ll ping you here when anything changes.")
+            progress.push("$reviewing  **Reviewers are reading your answers**")
+            if game { progress.push("\n○  Invite in game\n○  Join ${a.route.name}") }
+            buttons.push(discord.Component.button("odyssey_apply:edit:${a.id}","Edit answers",2,false,.Some(discord.Emoji { name: "✏️" })))
+        },
+        "queued" => {
+            let at = if a.queue_position is .Some(n) { " at #$n" } else { "" }
+            heading.push("\nWe’ll let you know when a spot opens.")
+            progress.push("✓  Reviewed\n$reviewing  **In queue$at**\n○  Invite in game\n○  Join ${a.route.name}")
+        },
+        "accepted" | "invited" | "joined" => {
+            heading = "## You’re in, $name! $yay"
+            progress.push("✓  Accepted <t:${a.decided}:R>")
+            if !game || a.state == "joined" { progress.push("\n$wave  **${a.route.welcome}**") }
+            else if a.state == "accepted" { progress.push("\n○  Next time you’re online, an inviter will send a guild invite.") }
+            else { progress.push("\n✓  Invite sent\nLeave your current guild if needed, then type `/guild join ${a.route.prefix}` in game.") }
+        },
+        "declined" => progress.push("Declined <t:${a.decided}:R>${shared_decline(a)}"),
+        "expired" => progress.push("Invite expired"),
+        _ => progress.push("Withdrawn"),
+    }
+    if a.state == "submitted" || a.state == "queued" { buttons.push(applicant_button(a,"withdraw","Withdraw",4)) }
+    let parts: Vec<discord.Component> = [discord.Component.text(heading),discord.Component.text(progress)]
+    let pages = answer_pages(a,3940u64.saturating_sub(std.utf16.utf8_to_utf16("$heading$progress").len()))
+    let first = pages.remove(0) ?? ""
+    if !first.is_empty() {
+        parts.push(discord.Component.separator(true))
+        parts.push(discord.Component.text(first))
+    }
+    if !pages.is_empty() { parts.push(discord.Component.text("-# Answers continue below.")) }
+    if !buttons.is_empty() { parts.push(discord.Component.row(buttons)) }
+    ApplicationCard { body: application_card(parts,application_color(a)), overflow: pages }
+}

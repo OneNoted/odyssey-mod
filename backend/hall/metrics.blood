@@ -1,0 +1,115 @@
+namespace hall
+
+priv fn metric_prefix(slug: str) -> str fails { Malformed } {
+    if slug.len() < 2 || slug.len() > 32 { fail Malformed { at: 0 } }
+    for i in 0..slug.len() {
+        let c = slug.byte(i)
+        if !(c >= 97 && c <= 122) && (i == 0 || !((c >= 48 && c <= 57) || c == 45 || c == 95)) { fail Malformed { at: i } }
+    }
+    slug.replace("-","_")
+}
+
+priv struct Scrape { leading: bool, fresh: bool, connected: bool, players: u64, restarts: u64, sign_ins: Map<str,u64> }
+
+priv fn count_sign_in(mut svc: Service, reason: str) {
+    let n = svc.sign_ins.get(reason) ?? 0
+    svc.sign_ins.insert(reason.clone(),n+1)
+}
+
+priv fn sign_in_result(mut svc: Service, res: Response, verified: bool) {
+    let reason = match res.status {
+        200 => "ok",
+        400 => if verified { "proof_invalid" } else { "invalid_request" },
+        401 => "challenge_invalid",
+        403 => if res.body.contains("identity_not_linked") { "unlinked" } else { "outside" },
+        426 => "proof_required",
+        429 => "rate_limited",
+        502 => "identity_unavailable",
+        503 => if svc.leading { "roster_unavailable" } else { "standby" },
+        _ => "other",
+    }
+    count_sign_in(mut svc,reason)
+}
+
+priv fn internal_scrape(req: http.WireRequest, raw: [u8], ip: str) -> bool {
+    if !(req.head.method is .Get) { return false }
+    for key in ["forwarded","x-forwarded-for","x-forwarded-host","x-real-ip"] {
+        if (try http.header(raw,req.head,key)).is_ok() { return false }
+    }
+    let peer = std.sys.IpAddr.parse(ip) ?? return false
+    for cidr in ["127.0.0.0/8","10.0.0.0/8","172.16.0.0/12","192.168.0.0/16","::1/128","fc00::/7"] {
+        if (try trie.IpNet.parse(cidr)) is .Ok(net) && net.contains(peer) { return true }
+    }
+    false
+}
+
+priv fn scrape(mut svc: Service, number: u64) -> Response needs { std.sys.Clock } {
+    let ids: Set<str> = Set.new()
+    for p in svc.hall.peers { if p.close == 0 { let _ = ids.insert(p.account.uuid.clone()) } }
+    let now = tick()
+    let metrics = Scrape { leading: svc.leading, fresh: now < svc.hall.roster.until, connected: svc.hall.directory.connected,
+        players: ids.len(), restarts: svc.live.restarts, sign_ins: svc.sign_ins.clone() }
+    svc.api_job = .Some(AutomationRequest { number, deadline: now+5000, token: std.Redacted.new(""), metrics: .Some(metrics) })
+    Response { status: 0, body: "" }
+}
+
+priv fn delivery_metrics(mut db: pg.Conn, prefix: str) -> str needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+    let _ = db.simple_query("SET statement_timeout='3s'")?
+    let totals = rows(mut db,"""
+        SELECT count(*) FILTER (WHERE pending),
+            greatest(0,floor(extract(epoch FROM now()-min(at) FILTER (WHERE pending))))::bigint,
+            count(*) FILTER (WHERE NOT pending)
+        FROM (
+            SELECT accepted_at AS at,delivery_state<>'failed' AS pending FROM bridge_events
+                WHERE delivery_state IN ('pending','retry','failed')
+            UNION ALL SELECT occurred_at,delivery_state='pending' FROM audit_log_events WHERE delivery_state IN ('pending','rejected')
+            UNION ALL SELECT observed_at,delivery_state='pending' FROM territory_transitions WHERE delivery_state IN ('pending','rejected')
+        ) entries
+        """)?
+    let row = totals[0]
+    "${prefix}_pending_deliveries ${row[0]}\n${prefix}_oldest_pending_delivery_seconds ${row[1]}\n${prefix}_failed_deliveries ${row[2]}\n"
+}
+
+priv fn gauge(value: bool) -> str { if value { "1" } else { "0" } }
+
+priv fn metrics_response(prefix: str, m: Scrape, last: i64, delivery: Option<str>) -> Response {
+    let ready = m.leading && m.fresh && delivery.is_some()
+    let body = """
+        ${prefix}_up 1
+        ${prefix}_leader ${gauge(m.leading)}
+        ${prefix}_ready ${gauge(ready)}
+        ${prefix}_discord_ready ${gauge(m.connected)}
+        ${prefix}_database_ready ${gauge(delivery.is_some())}
+        ${prefix}_wynncraft_roster_fresh ${gauge(m.fresh)}
+        ${prefix}_connected_players ${m.players}
+        ${prefix}_last_discord_event_timestamp_seconds $last
+        # TYPE ${prefix}_gateway_restarts_total counter
+        ${prefix}_gateway_restarts_total ${m.restarts}
+        """
+    if !body.ends_with("\n") { body.push("\n") }
+    let metric = "${prefix}_sign_ins_total"
+    body.push("# TYPE $metric counter\n")
+    for reason in ["ok","framing","invalid_request","challenge_invalid","proof_required","proof_invalid","unlinked","outside",
+        "rate_limited","identity_unavailable","roster_unavailable","standby","busy","timeout","database","other"] {
+        let result = if reason == "ok" { "completed" } else { "refused" }
+        let count = m.sign_ins.get(reason) ?? 0
+        body.push("$metric{result=\"$result\",reason=\"$reason\"} $count\n")
+    }
+    if delivery is .Some(samples) { body.push(samples) }
+    Response { status: 200, body, headers: "Content-Type: text/plain; version=0.0.4; charset=utf-8\r\n" }
+}
+
+priv fn metrics_worker(bus: Bus, prefix: str, connection: pg.Config)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, tls.Tls, crypto.Crypto } {
+    while !bus.stop.load(.Acquire) {
+        let (number,deadline,m) = bus.metrics.recv() ?? return
+        if deadline <= tick() { continue }
+        let delivery: Option<str> = .None
+        if (try pg.connect(connection)) is .Ok(db) {
+            defer { db.close() }
+            delivery = if m.leading { (try delivery_metrics(mut db,prefix)).ok() } else { .Some("") }
+        }
+        let result = metrics_response(prefix,m,bus.last_event.load(.Acquire),delivery)
+        report_back(bus,.Automation { number, result })
+    }
+}

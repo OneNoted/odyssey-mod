@@ -1,0 +1,105 @@
+namespace hall
+
+priv fn rule_input() -> str {
+    """
+    [{"component":{"custom_id":"wait","value":"8"}},{"component":{"custom_id":"votes","value":"7"}},
+    {"component":{"custom_id":"approval","value":"three"}},{"component":{"custom_id":"up","value":"6"}},
+    {"component":{"custom_id":"down","value":"1"}}]
+    """
+}
+
+@tag("postgres")
+test "preview a decision against open applications and save only the confirmed track and decision" {
+    provide { crypto.Unaudited, std.sys.Host, tls.Disabled } {
+        let (db, svc) = test_database(application_admin)?
+        defer { db.close() }
+        let _ = db.simple_query("""
+            INSERT INTO applications(track,form_version,discord_user_id,state,minecraft_username,submitted_at)
+            VALUES ('northbound',2,'11','submitted','FrostBirch',now()),('community',1,'12','submitted','IvyMoth',now())
+            """)?
+        let page = press(mut db,mut svc,"odyssey_settings:0:decisions:northbound")?
+        assert page.contains("Snowdrift") && page.contains("Priority queue") && page.contains("Vote emoji")
+        assert press(mut db,mut svc,"odyssey_settings:0:rule:northbound:priority_queue")?.contains("Fast-track")
+        let preview = app_submit(mut db,mut svc,"rule:northbound:priority_queue",rule_input())?
+        assert preview.contains("**1** open application") && preview.contains("Save rule")
+        let key = (svc.drafts.get("1") ?? fail NotFound {}).key
+        let submit = signed(svc,"app",key)
+        assert scalar(mut db,"SELECT revision FROM application_settings")? == "0"
+        assert press(mut db,mut svc,submit,[],"","1","0")?.contains("Manage Server")
+        assert press(mut db,mut svc,submit)?.contains("Undo")
+        let s = std.json.Value.parse(scalar(mut db,"SELECT document FROM application_settings")?)?
+        let r = track_rule(s,"northbound",false,"priority") ?? fail NotFound {}
+        assert r.min_votes==7 && r.wait==.Some([28800,0]) && r.min_approval==.Some([3,4])
+        assert r.fast_track is .Some(f) && f.min_up==6 && f.max_down==1
+        assert (track_rule(s,"northbound",false,"invite") ?? fail NotFound {}).min_votes==3
+        assert scalar(mut db,"SELECT count(*) FROM applications WHERE state='submitted'")? == "2"
+        assert press(mut db,mut svc,submit)?.contains("Settings changed")
+    }
+}
+
+@tag("postgres")
+test "reminder timing and targets and the server’s animated votes survive an earlier restart" {
+    provide { crypto.Unaudited, std.sys.Host, tls.Disabled } {
+        let (db, svc) = test_database(application_admin)?
+        defer { db.close() }
+        let page = press(mut db,mut svc,"odyssey_settings:0:reminders")?
+        assert page.contains("Ready for a decision") && page.contains("Approved player online")
+        let data = """
+            [{"component":{"custom_id":"on","value":true}},{"component":{"custom_id":"ping","value":"roles"}},
+            {"component":{"custom_id":"roles","values":["42"]}},{"component":{"custom_id":"first","value":"6"}},
+            {"component":{"custom_id":"repeat","value":"12"}}]
+            """
+        assert app_submit(mut db,mut svc,"reminder:no_votes",data)?.contains("Undo")
+        let rule = std.json.Value.parse(scalar(mut db,"SELECT document#>'{reminders,no_votes}' FROM application_settings")?)?
+        assert field(rule,"enabled").as_bool()==.Some(true) && duration_seconds(field(rule,"first_after"),0)==21600
+        assert duration_seconds(field(rule,"repeat_every"),0)==43200 && field(field(rule,"ping"),"roles").at(0)?.as_str()==.Some("42")
+        emoji_list(mut svc.hall.directory,std.json.Value.parse(r#"{"emojis":[{"name":"Sprout","id":"77","animated":true}]}"#)?)
+        svc.config.vote_symbols = std.sys.Fs.read_text(if std.sys.Fs.exists("hall/data/emoji.txt")? { "hall/data/emoji.txt" } else { "data/emoji.txt" })?
+        let emoji = r#"[{"component":{"custom_id":"up","value":"<a:Sprout:77>"}},{"component":{"custom_id":"down","value":"⬇️"}}]"#
+        assert app_submit(mut db,mut svc,"emoji:northbound",emoji.replace("77","71"))?.contains("Try again")
+        assert app_submit(mut db,mut svc,"emoji:northbound",emoji.replace("⬇️","A"))?.contains("Try again")
+        assert app_submit(mut db,mut svc,"emoji:northbound",emoji)?.contains("Undo")
+        let s = std.json.Value.parse(scalar(mut db,"SELECT document FROM application_settings")?)?
+        assert vote_glyph(s,"up")=="<a:Sprout:77>" && vote_glyph(s,"down")=="⬇️"
+    }
+}
+
+@tag("postgres")
+test "editing votes preserves a non-preset approval threshold" {
+    provide { crypto.Unaudited, std.sys.Host, tls.Disabled } {
+        let (db, svc) = test_database(application_admin)?
+        defer { db.close() }
+        let _ = db.simple_query("""
+            UPDATE application_settings SET document=jsonb_set(document,'{tracks,northbound,rules}','{"invite":{"min_votes":2,"min_approval":[4,5]}}')
+            """)?
+        let book = install_book(mut db,svc.config)?
+        apply_book(mut svc,move book)
+        let modal = press(mut db,mut svc,"odyssey_settings:0:rule:northbound:invite")?
+        assert modal.contains("4 of 5")
+        let preview = app_submit(mut db,mut svc,"rule:northbound:invite",rule_input().replace("three","current"))?
+        assert preview.contains("Votes needed") && !preview.contains("Approval")
+        let key = (svc.drafts.get("1") ?? fail NotFound {}).key
+        let submit = signed(svc,"app",key)
+        assert press(mut db,mut svc,submit)?.contains("Undo")
+        let doc = std.json.Value.parse(scalar(mut db,"SELECT document FROM application_settings")?)?
+        let rule = track_rule(doc,"northbound",false,"invite") ?? fail NotFound {}
+        assert rule.min_votes==7 && rule.min_approval==.Some([4,5])
+    }
+}
+
+@tag("postgres")
+test "the online reminder editor only offers one ping per login" {
+    provide { crypto.Unaudited, std.sys.Host, tls.Disabled } {
+        let (db, svc) = test_database(application_admin)?
+        defer { db.close() }
+        let modal = press(mut db,mut svc,"odyssey_settings:0:reminder:accepted_online")?
+        assert modal.contains("First reminder") && !modal.contains("Every 12 hours")
+        let data = """
+            [{"component":{"custom_id":"on","value":true}},{"component":{"custom_id":"ping","value":"inviters"}},
+            {"component":{"custom_id":"roles","values":[]}},{"component":{"custom_id":"first","value":"1"}}]
+            """
+        assert app_submit(mut db,mut svc,"reminder:accepted_online",data)?.contains("Undo")
+        let rule = std.json.Value.parse(scalar(mut db,"SELECT document#>'{reminders,accepted_online}' FROM application_settings")?)?
+        assert duration_seconds(field(rule,"first_after"),0)==3600 && field(rule,"repeat_every").is_null()
+    }
+}

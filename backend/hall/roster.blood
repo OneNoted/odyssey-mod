@@ -1,0 +1,157 @@
+namespace hall;
+
+@derive(std.Json)
+priv struct Home { name: str, prefix: str }
+
+@derive(std.Json)
+priv struct Branding { slug: str = "", download: str = "", progression: Rates = Rates {}, name: str, home_guild: Vec<Home>, server: str, theme: Theme, link: LinkText, tracks: Map<str,Track> = Map.new(), application_emoji: Map<str,str> = Map.new() }
+
+@derive(std.Json)
+priv struct Transport {
+    subprotocol: str,
+    version_header: str,
+    capabilities_header: str,
+    outside: str,
+    proof_domain: str,
+    item_prefix: str,
+    application_settings: str,
+}
+
+priv fn settings<T: std.Json>(path: str) -> T needs { std.sys.Fs } fails { Malformed } {
+    let source = std.sys.Fs.read_text(path) ?? fail Malformed { at: 0 }
+    let doc = toml.parse(source) ?? fail Malformed { at: 0 }
+    let json = toml.encode_json(doc,false)
+    if !json_input(json) { fail Malformed { at: 0 } }
+    std.json.decode<T>(json) ?? fail Malformed { at: 0 }
+}
+
+priv fn home_list(brand: Branding) -> Vec<Home> fails { Malformed } {
+    let used: Set<str> = Set.new()
+    if brand.home_guild.is_empty() { fail Malformed { at: 0 } }
+    for g in brand.home_guild {
+        if !name(g.name, true) || !valid_ign(g.prefix) || !used.insert(std.text.ascii_lower_str(g.prefix)) {
+            fail Malformed { at: 0 }
+        }
+    }
+    brand.home_guild.clone()
+}
+
+priv struct Player {
+    uuid: str,
+    username: str,
+    guild: Guild,
+    rank: str,
+    joined: i64 = 0,
+    online: Option<bool> = .None,
+    server: Option<str> = .None,
+}
+
+priv const ROSTER_TTL_MS: u64 = 600000
+
+priv struct Roster {
+    visitors: Vec<Reading> = [],
+    outside_guilds: Map<str,str> = Map.new(),
+    readings: Vec<Reading> = [],
+    raids: Map<str,u64> = Map.new(),
+    levels: Map<str,u64> = Map.new(),
+    players: Map<str,Player> = Map.new(),
+    guilds: Map<str,Guild> = Map.new(),
+    until: u64 = 0,
+    refreshed_at: str = "",
+}
+
+priv fn named(r: Roster, guild: str, username: str) -> Option<Player> {
+    let lower = std.text.ascii_lower_str(username)
+    for player in r.players.values_view() {
+        if player.guild.uuid == guild && std.text.ascii_lower_str(player.username) == lower {
+            return .Some(player.clone())
+        }
+    }
+    .None
+}
+
+priv fn tick() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / 1000000 }
+
+priv fn request(url: str) -> http.ClientResponse needs { http.Client } fails { Malformed } {
+    let req = http.ClientRequest.get(url)
+    req.timeout = http.ClientTimeout { connect_ms: 2000, headers_ms: 3000, total_ms: 4000, idle_ms: 2000 }
+    req.max_response_bytes = 2097152
+    http.Client.execute(req) ?? fail Malformed { at: 0 }
+}
+
+@derive(std.Json)
+priv struct GuildData { name: str, prefix: str, uuid: str, members: std.json.Value, level: Option<u64> = .None, raids: Option<u64> = .None }
+
+@derive(std.Json)
+priv struct Profile {
+    username: str, joined: Option<str>, online: Option<bool>, server: Option<str>,
+    restrictions: Option<std.json.Value>, contributed: Option<std.json.Value>, globalData: Option<std.json.Value>,
+}
+
+priv fn add_guild(mut roster: Roster, home: Home, data: GuildData) fails { Malformed } {
+    if home.name != data.name || home.prefix != data.prefix || !valid_id(data.uuid)
+        || roster.guilds.contains(data.uuid) { fail Malformed { at: 0 } }
+    let guild = Guild { uuid: data.uuid.clone(), prefix: data.prefix.clone() }
+    let total = (data.members.get("total") ?? fail Malformed { at: 0 }).as_u64() ?? fail Malformed { at: 0 }
+    let count: u64 = 0
+    for rank in ranks() {
+        let .Some(bucket) = data.members.get_view(rank) else { continue }
+        let profiles = std.json.decode<Map<str,Profile>>(bucket.encode()) ?? fail Malformed { at: 0 }
+        for key in profiles.keys_view() {
+            let uuid = (pg.decode_uuid(key) ?? fail Malformed { at: 0 }).text()
+            let profile = profiles.get(key) ?? fail Malformed { at: 0 }
+            if !valid_ign(profile.username) || roster.players.contains(uuid)
+                || named(roster, data.uuid, profile.username).is_some() { fail Malformed { at: 0 } }
+            let joined = if profile.joined is .Some(date) { std.time.parse_rfc3339(date)?.ns } else { 0 }
+            let hidden = false
+            if profile.restrictions is .Some(fields) {
+                for key in ["onlineStatus","online_status"] {
+                    if fields.get_view(key) is .Some(flag) && (flag.as_bool() ?? true) { hidden = true }
+                }
+            }
+            roster.readings.push(reading(profile,uuid,guild.uuid,joined))
+            roster.players.insert(uuid.clone(), Player { uuid, username: profile.username.clone(),
+                guild: guild.clone(), rank: std.text.ascii_upper_str(rank), joined,
+                online: if hidden { .None } else { profile.online },
+                server: if hidden { .None } else { profile.server.clone() } })
+            count += 1
+        }
+    }
+    if count != total { fail Malformed { at: 0 } }
+    if data.raids is .Some(raids) { roster.raids.insert(data.uuid.clone(),raids) }
+    if data.level is .Some(level) { roster.levels.insert(data.prefix.clone(),level) }
+    roster.guilds.insert(data.uuid.clone(), guild)
+}
+
+priv fn fetch_roster(homes: Vec<Home>, lab: Option<u16> = .None) -> Roster needs { http.Client, std.sys.Clock } fails { Malformed } {
+    let roster = Roster { until: tick() + ROSTER_TTL_MS, refreshed_at: std.time.format_rfc3339(std.sys.Clock.wall()) }
+    for home in homes {
+        let origin = if lab is .Some(port) { "http://127.0.0.1:$port" } else { "https://api.wynncraft.com" }
+        let url = "$origin/v3/guild/"
+        std.url.encode_component(mut url, home.name)
+        let result = request("$url?identifier=uuid")?
+        if result.status != 200 { fail Malformed { at: 0 } }
+        let json = result.text() ?? fail Malformed { at: 0 }
+        if !json_input(json) { fail Malformed { at: 0 } }
+        add_guild(mut roster, home, std.json.decode<GuildData>(json) ?? fail Malformed { at: 0 })?
+    }
+    roster
+}
+
+priv fn restore_departures(mut db: pg.Conn, mut roster: Roster)
+    needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+    let departures = rows(mut db, """
+        SELECT guild_uuid, CASE WHEN kind='member_left' THEN actor_minecraft_uuid END,
+            event->>'player', (extract(epoch from accepted_at)*1000000000)::bigint
+        FROM guild_activity WHERE kind IN ('member_left','member_kicked')
+          AND accepted_at >= now()-interval '10 minutes' ORDER BY accepted_at DESC
+        """)?
+    for row in departures {
+        let p = if row[1].is_empty() { named(roster,row[0],row[2]) } else { roster.players.lookup(row[1]) }
+        if p is .Some(player) {
+            if player.guild.uuid == row[0] && player.joined <= (std.num.parse_i64(row[3]) ?? std.i64.MAX) {
+                let _ = roster.players.remove(player.uuid)
+            }
+        }
+    }
+}

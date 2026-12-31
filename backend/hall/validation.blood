@@ -1,0 +1,131 @@
+namespace hall
+
+priv fn server_manager(raw: std.json.Value) -> bool {
+    bits(field(raw,"member"),"permissions") & 40 != 0
+}
+
+priv fn can_edit(s: Setting, i: discord.Interaction, manager: bool, doc: Document) -> bool {
+    if manager { return true }
+    if s.who is .Server { return false }
+    let editors = values(doc.root,"editors")
+    for role in i.roles { if editors.contains(role.text()) { return true } }
+    false
+}
+
+priv fn choices_for(d: Directory, doc: Document) -> Vec<discord.Choice> {
+    let list = [discord.Choice { value: "everyone", label: "Everyone in the home guilds" }]
+    for rank in ranks() { list.push(discord.Choice { value: rank.clone(), label: "Guild rank · $rank or higher" }) }
+    for id in values(doc.root,"ranks") {
+        if list.len() == 25 { break }
+        let .Some(name) = d.labels.lookup(id) else { continue }
+        list.push(discord.Choice { value: id.clone(), label: bounded("Discord · $name",48,1) })
+    }
+    list
+}
+
+priv fn role_problem(d: Directory, guild: str, id: str) -> str {
+    let .Some(role) = d.info.get_view(id) else { return "A role is unavailable. Choose a replacement." }
+    if !snowflake(id) || id == guild || role.managed { return "Choose a regular role." }
+    ""
+}
+
+priv fn validate_field(s: Setting, v: Values, doc: Document, d: Directory, guild: str) -> str {
+    let list = values(v,s.key)
+    if s.kind is .Pings { return if doc.pings.len() > s.max { "Remove a ping before adding another." } else { "" } }
+    let item = one(v,s.key)
+    if s.kind is .Number {
+        let n = std.num.parse_u64(item) ?? return "${s.label} needs a whole number."
+        if s.key == "stay" && !(n is 1 | 7 | 30) { return "Choose 1, 7 or 30 days." }
+        if n < s.min || n > s.max { return "${s.label} must be ${s.min}–${s.max}." }
+        return ""
+    }
+    if s.kind is .Name {
+        if !safe_text(item,s.max) || item.trim().is_empty() { return "Enter a name of up to ${s.max} characters." }
+        for c in item.chars() {
+            if !std.text.is_alphanumeric(c) && !" -_".contains(std.text.from_scalar(c)) { return "Use letters, numbers, spaces, - or _ in the name." }
+        }
+        return ""
+    }
+    if list.is_empty() && s.min > 0 && !s.placeholder.is_empty() { return "${s.placeholder}." }
+    if list.len() < s.min || list.len() > s.max {
+        if s.kind is .Aliases { return "Enter ${s.min}–${s.max} comma-separated shortcuts." }
+        if s.max == 1 { return "Choose one option." }
+        return "Choose ${s.min}–${s.max} options."
+    }
+    let seen: Set<str> = Set.new()
+    for value in list {
+        if !seen.insert(value.clone()) { return "Remove duplicate entries." }
+        match s.kind {
+            .Categories => { if category_name(value).is_empty() { return "Choose a listed category." } },
+            .Ignored => { if !snowflake(value) { return "Choose a Discord channel." } },
+            .Switch => { if value != "on" && value != "off" { return "Choose on or off." } },
+            .Role | .Roles => {
+                let error = role_problem(d,guild,value)
+                if !error.is_empty() { return error }
+            },
+            .Channel => {
+                if one(doc.root,"bridge") == one(doc.root,"eco") { return "Choose different channels for guild chat and the guild log." }
+                return channel_problem(d,guild,value)
+            },
+            .Choice => {
+                if choices_for(d,doc).find_index({ c => c.value == value }).is_none() { return "Pick a guild rank, a Discord rank role or everyone." }
+            },
+            .Aliases => {
+                if !valid_ign(value) || value.len() > 12 || std.text.ascii_lower_str(value) != value
+                    || value == "here" || value == "everyone" { return "Use 1–12 characters from a–z, A–Z, 0–9 or _. Everyone and here are reserved." }
+            },
+            _ => (),
+        }
+    }
+    ""
+}
+
+priv fn player_shortcut(roster: Roster, ping: Values, existing: Vec<str> = []) -> Option<str> {
+    for alias in values(ping,"aliases") {
+        if existing.contains(alias) { continue }
+        for player in roster.players.values_view() {
+            if roster.guilds.contains(player.guild.uuid) && std.text.eq_ignore_ascii_case(player.username,alias) {
+                return .Some(alias.clone())
+            }
+        }
+    }
+    .None
+}
+
+priv fn validate_ping(h: Hall, doc: Document, index: u64) -> str {
+    let ping = doc.pings[index]
+    for s in catalog() {
+        if s.topic != "ping" { continue }
+        let error = validate_field(s,ping,doc,h.directory,h.book.guild)
+        if !error.is_empty() { return error }
+    }
+    let role = one(ping,"role")
+    let aliases = values(ping,"aliases")
+    for i in 0..doc.pings.len() {
+        if i == index { continue }
+        let other = doc.pings[i]
+        if one(other,"role") == role { return "This role already has a ping. Edit its shortcuts." }
+        for alias in values(other,"aliases") {
+            if aliases.contains(alias) { return "@$alias already belongs to ${one(other,"name")}." }
+        }
+    }
+    if one(ping,"on") == "on" { return ping_problem(h.directory,h.book.guild,one(doc.root,"bridge"),role) }
+    ""
+}
+
+priv fn json_input(raw: [u8]) -> bool {
+    if std.bytes.find(raw,0,raw.len(),"\0") < raw.len() { return false }
+    let at: u64 = 0
+    loop {
+        at = std.bytes.find(raw,at,raw.len(),r#"\u0000"#)
+        if at == raw.len() { return true }
+        let start = at
+        while start>0 && raw[start-1]==92 { start -= 1 }
+        if (at-start)%2 == 0 { return false }
+        at += 6
+    }
+}
+
+priv fn request_error(code: str) -> bool {
+    code.starts_with("22") || code.starts_with("23")
+}

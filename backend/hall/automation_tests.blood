@@ -1,0 +1,320 @@
+namespace hall
+
+priv const TRUST: str = r#"{"type":"github_actions","repository":"quartz/miner","owner_id":"42","repository_id":"73","workflow":".github/workflows/release.yml","refs":["refs/tags/v*"]}"#
+priv const EXAMPLE_TOKEN: str = "pretend-local-token-for-a-link-reader-not-real"
+
+priv fn policy_example(auth: str) -> str {
+    "{\"destinations\":{\"builds\":\"80\"},\"clients\":[{\"id\":\"publisher\",\"destinations\":[\"builds\"],\"allow_files\":true,\"auth\":$auth}]}"
+}
+
+test "release policies reject malformed and ambiguous grants" {
+    let c = automation_config(policy_example(TRUST))?
+    assert !c.clients[0].read_links && c.clients[0].allow_files
+    for bad in ["refs/heads/","refs/heads/a*b","v*","refs/tags/a..b","refs/tags/**"] {
+        assert (try automation_config(policy_example(TRUST.replace("refs/tags/v*",bad)))).is_err()
+    }
+    let overlap_grant = "{\"clients\":[{\"id\":\"a\",\"read_links\":true,\"auth\":$TRUST},{\"id\":\"b\",\"read_links\":true,\"auth\":$TRUST}]}"
+    assert (try automation_config(overlap_grant)).is_err()
+    assert (try automation_config(policy_example(TRUST).replace("allow_files","alow_files"))).is_err()
+}
+
+test "static grants require a matching digest and a future expiry" {
+    provide { std.sys.Host, tls.Disabled, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let auth = "{\"type\":\"token\",\"sha256\":\"${hash(EXAMPLE_TOKEN)}\",\"expires_at\":\"2080-01-01T00:00:00Z\"}"
+        let keys = GitHubKeys {}
+        let cfg = automation_config(policy_example(auth))?
+        assert authenticate(mut keys,cfg,EXAMPLE_TOKEN,"").is_some()
+        assert authenticate(mut keys,cfg,"x$EXAMPLE_TOKEN","").is_none()
+        let old = automation_config(policy_example(auth.replace("2080","2000")))?
+        assert authenticate(mut keys,old,EXAMPLE_TOKEN,"").is_none()
+        assert http.ClientStubCtrl.request_count() == 0
+    }
+}
+
+test "only GitHub keys and the pinned push workflow can sign a release" {
+    provide { std.sys.Host, tls.Disabled, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let cfg = automation_config(policy_example(TRUST))?
+        let keys = GitHubKeys {}
+        let token = "eyJhbGciOiJSUzI1NiIsImtpZCI6ImxvY2FsIn0.eyJpc3MiOiJodHRwczovL3Rva2VuLmFjdGlvbnMuZ2l0aHVidXNlcmNvbnRlbnQuY29tIiwiYXVkIjoiaHR0cHM6Ly9yaWRnZS5leGFtcGxlL2FwaS92MS9hdXRvbWF0aW9ucyIsImV4cCI6MTcwMDAwMDMwMCwiaWF0IjoxNzAwMDAwMDAwLCJuYmYiOjE3MDAwMDAwMDAsInN1YiI6InJlcG86cXVhcnR6L21pbmVyOnJlZjpyZWZzL3RhZ3MvdjEiLCJyZXBvc2l0b3J5IjoicXVhcnR6L21pbmVyIiwicmVwb3NpdG9yeV9pZCI6IjczIiwicmVwb3NpdG9yeV9vd25lcl9pZCI6IjQyIiwid29ya2Zsb3dfcmVmIjoicXVhcnR6L21pbmVyLy5naXRodWIvd29ya2Zsb3dzL3JlbGVhc2UueW1sQHJlZnMvdGFncy92MSIsInJlZiI6InJlZnMvdGFncy92MSIsImV2ZW50X25hbWUiOiJwdXNoIn0.qHo3fgdc_MQiseEpA2Zoh6dwX7S8bfDMVC2QwVnuCWFobK13FWWVyEHHRwiF-9mWEEqFwY1985PIhzxYFVB5MnSmamcFKDJeRAB9_CEFx3LXXz97aCpCUf0pPVxou-i8Cw1USUBVsEiFDqP1EYWWjvPTjffsYif83eB4Dsvx3on0Pyb9w1MUOgooAWMhD1Ocv_c4if7DJ-LKmv2c2daC400zk_xdHKbOwNY2CYuOnszgd3WG5OidL-Ed1eW-59TivRGT1vKxsgnAj1KXKnMqTH6eqrsfYDgwRQfI3GbvulWDp0Li9WtTXMmQW800ciIiX21V6IpFKvHfwbS67rweHA"
+        http.ClientStubCtrl.on_get("/.well-known/jwks",200,r#"{"keys":[{"kid":"local","kty":"RSA","alg":"RS256","e":"AQAB","n":"rWD9ZALWFgWLAYWI1I8xNu15eDuO2hZ_xoMmp8Dr1QwXjWrsVVHukYWskSMZpZ1pBS92N_c297LhB_XI94WGU_1zRt_H63hI5zMgU_lmGSLSU_QD5v9dlasGA_8jkqZM8WBweQH4KnlRRWYVWDx_9TEVsbE3dYHmRYqYL3fb7lw1EGHG2IqFZ7l7DCvlA3RE8stUtPoPmhqCQXLoSzJh_kMsxE6ueKuS0ifOEK8oy3TcK9C-3fq12or2VSWRwZDFr-z97ryAXC5hC4GRnZKootUJwH6WvjagPHY8afYWcw3kQ3x7hZJSPHnskPjNYobC9aJDuejlKDGaMyEx3Lk5lw"}]}"#)
+        let origin = "https://ridge.example"
+        let .Some(claims) = signed_claims(mut keys,token,origin,1700000000) else { fail NotFound {} }
+        assert matches_workflow(cfg.clients[0].auth,claims)
+        assert signed_claims(mut keys,token,origin,1700000316).is_none()
+        assert signed_claims(mut keys,token,origin,1699999984).is_none()
+        assert signed_claims(mut keys,token,"https://other.example",1700000000).is_none()
+        assert signed_claims(mut keys,"${token[0..token.len()-2]}zz",origin,1700000000).is_none()
+        for bad in ["quartz/miner","42","73","release.yml","refs/tags/v","push","repo:"] {
+            let mismatch = std.json.Value.parse(claims.encode().replace(bad,"other"))?
+            assert !matches_workflow(cfg.clients[0].auth,mismatch)
+        }
+        assert http.ClientStubCtrl.request_count() == 1
+    }
+}
+priv const RELEASE_CARD: str = r#"{"flags":32768,"components":[{"type":17,"accent_color":123,"components":[{"type":10,"content":"Ridge 1"},{"type":14,"spacing":1,"divider":true},{"type":10,"content":"Get the build"},{"type":13,"file":{"url":"attachment://ridge.jar"}}]}],"attachments":[{"id":0,"filename":"ridge.jar"}]}"#
+priv const RELEASE_MIME: str = "multipart/form-data; boundary=example"
+
+priv fn build_upload(card: str = RELEASE_CARD, content: str = "artifact") -> str {
+    "--example\r\nContent-Disposition: form-data; name=\"payload_json\"\r\nContent-Type: application/json\r\n\r\n$card\r\n--example\r\nContent-Disposition: form-data; name=\"files[0]\"; filename=\"ridge.jar\"\r\nContent-Type: application/java-archive\r\n\r\n$content\r\n--example--\r\n"
+}
+
+priv fn delivered_build() -> str {
+    let source = RELEASE_CARD.replace("attachment://ridge.jar","https://cdn.discordapp.com/attachments/80/77/ridge.jar")
+    source = source.replace("\"file\":","\"name\":\"ridge.jar\",\"file\":")
+    source = source.replace("[{\"id\":0,\"filename\":\"ridge.jar\"}]","[]")
+    let meta = r#"{"id":"77","author":{"id":"90","bot":true},"channel_id":"80","embeds":[],"mentions":[],"mention_roles":[],"mention_everyone":false,"#
+    "$meta${source[1..]}"
+}
+
+priv fn grant_release(bits: str = "101376") needs { discord.Fake } {
+    discord.Fake.reply(200,r#"{"id":"80","guild_id":"60","type":0,"name":"builds","permission_overwrites":[]}"#)
+    discord.Fake.reply(200,"[{\"id\":\"60\",\"name\":\"@everyone\",\"permissions\":\"$bits\"}]")
+    discord.Fake.reply(200,r#"{"user":{"id":"90","username":"Guide"},"roles":[]}"#)
+}
+
+test "release cards have the original digest and never pass through controls or mentions" {
+    let post = release(upload(RELEASE_MIME,build_upload())?)?
+    assert post.digest == "f2b9f38a92f102627265d457512f15bc34b0cbafa3d682211653622ced7318ed"
+    let text = release(upload("application/json",r#"{"content":"  hello @everyone ","allowed_mentions":{"parse":["everyone"]}}"#)?)?
+    assert text.body == r#"{"content":"hello @everyone","flags":4,"attachments":[],"allowed_mentions":{"parse":[],"roles":[],"users":[]}}"#
+    for input in [RELEASE_CARD.replace("17,","2,"),RELEASE_CARD.replace("attachment://","https://"),RELEASE_CARD.replace("ridge.jar","other.jar"),
+        RELEASE_CARD.replace("\"type\":10","\"custom_id\":\"go\",\"type\":10"),RELEASE_CARD.replace("\"id\":0","\"id\":1")] {
+        assert (try release(upload(RELEASE_MIME,build_upload(input))?)).is_err()
+    }
+    let body = build_upload()
+    for bad in [body.replace("files[0]","files[1]"),body.replace("ridge.jar","../ridge.jar"),body.replace("artifact",""),body.replace("--example--","--bad--")] {
+        assert (try upload(RELEASE_MIME,bad)).is_err()
+    }
+}
+
+@tag("postgres")
+test "dry run, upload, readback and repeat share one release receipt" {
+    provide { crypto.Unaudited, std.sys.Host, tls.Disabled, discord.Offline, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let (db, _) = test_database(fixture)?
+        defer { db.close() }
+        let rest = test_bot()?
+        defer rest.close()
+        let cfg = sandbox_service()?.config
+        let post = release(upload(RELEASE_MIME,build_upload())?)?
+        let key: Vec<str> = ["build","releases","miner:v1"]
+        grant_release("68608")
+        assert receipt(mut db,rest,cfg,key,"80",.Some(post.clone()),false)?.status == 403
+        grant_release()
+        assert receipt(mut db,rest,cfg,key,"80",.Some(post.clone()),true)?.status == 200
+        assert scalar(mut db,"SELECT count(*) FROM automation_messages")? == "0"
+        http.ClientStubCtrl.on_get("/attachments/80/77/ridge.jar",200,"artifact")
+        for code in [201u16,200u16] {
+            grant_release()
+            if code == 201 { discord.Fake.reply(200,r#"{"id":"77"}"#) }
+            discord.Fake.reply(200,delivered_build())
+            let reply = receipt(mut db,rest,cfg,key,"80",.Some(post.clone()),false)?
+            assert reply.status == code && reply.body.contains(post.digest)
+        }
+        assert scalar(mut db,"SELECT message_id FROM automation_messages WHERE verified_at IS NOT NULL")? == "77"
+        assert http.ClientStubCtrl.request_count() == 2
+        discord.Fake.reply(200,delivered_build())
+        assert receipt(mut db,rest,cfg,key,"80",.None,false)?.body.contains("verified_at")
+        grant_release()
+        let other = release(upload(RELEASE_MIME,build_upload(RELEASE_CARD,"changed"))?)?
+        assert receipt(mut db,rest,cfg,key,"80",.Some(other),false)?.status == 409
+        let sends: u64 = 0
+        for req in discord.Fake.requests() { if req.method is .Post { sends += 1 } }
+        assert sends == 1
+    }
+}
+
+@tag("postgres")
+test "only structured rejections release the key and an uncertain send survives restart" {
+    provide { crypto.Unaudited, std.sys.Host, tls.Disabled, discord.Offline, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let (db, _) = test_database(fixture)?
+        defer { db.close() }
+        let cfg = sandbox_service()?.config
+        let key: Vec<str> = ["build","builds","v1"]
+        let post = release(upload("application/json",r#"{"content":"one build"}"#)?)?
+        for n in 0..3 {
+            let rest = test_bot()?
+            defer rest.close()
+            grant_release()
+            if n == 0 { discord.Fake.reply(403,r#"{"code":50013}"#) }
+            if n == 1 { discord.Fake.push(.LostResponse) }
+            let response = receipt(mut db,rest,cfg,key,"80",.Some(post.clone()),false)?
+            assert response.status == (if n < 2 { 502u16 } else { 409u16 })
+            assert scalar(mut db,"SELECT count(*) FROM automation_messages")? == (if n == 0 { "0" } else { "1" })
+        }
+        assert discord.Fake.accepted() == 1
+    }
+}
+@tag("postgres")
+test "link exports require a distinct grant and never include credentials" {
+    provide { crypto.Unaudited, std.sys.Host, tls.Disabled, discord.Offline, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let (db, _) = test_database(fixture)?
+        defer { db.close() }
+        let rest = test_bot()?
+        defer rest.close()
+        let svc = sandbox_service()?
+        assert routed(mut db,mut svc,"/api/v1/links")?.status == 404
+        svc.config.features = [.Automation]
+        svc.config.tree = .Some("example")
+        assert routed(mut db,mut svc,"/api/v1/version")?.body == r#"{"tree":"example"}"#
+        assert routed(mut db,mut svc,"/api/v1/links")?.status == 401
+        let config = automation_config(policy_example(TRUST))?
+        svc.config.automation = .Some(config.clone())
+        let caller = config.clients[0].clone()
+        let _ = rows(mut db,"INSERT INTO identity_links VALUES ('11',$1,'Quartz')",[FIRST])?
+        let auth = "Authorization: Bearer $EXAMPLE_TOKEN\r\n"
+        for duplicate in [true,false] {
+            let raw = "GET /api/v1/links HTTP/1.1\r\nHost: ridge.example\r\n$auth${if duplicate { "Authorization: Bearer $EXAMPLE_TOKEN\r\n" } else { "" }}\r\n"
+            let scan: u64 = 0
+            let .Whole { req } = http.next_request(raw,mut scan,8192) else { fail NotFound {} }
+            let response = route(mut db,mut svc,req,raw,"127.0.0.1",7)?
+            if duplicate { assert response.status == 401 && svc.api_job.is_none() }
+            else { assert response.status == 0 && svc.api_job.is_some() }
+        }
+        let .Some(job) = svc.api_job else { fail NotFound {} }
+        assert automation_call(mut db,rest,svc.config,caller,job)?.status == 403
+        caller.read_links = true
+        let links = automation_call(mut db,rest,svc.config,caller,job)?
+        assert links.status == 200 && response(links).contains("Cache-Control: no-store")
+        assert !links.body.contains(EXAMPLE_TOKEN) && !links.body.contains("linked_at")
+        let data = std.json.Value.parse(links.body)?
+        assert string(data,"guild_id") == "60"
+        let row = field(data,"links").at(0)?
+        assert string(row,"discord_user_id") == "11" && string(row,"minecraft_username") == "Quartz"
+    }
+}
+
+@tag("postgres")
+test "a dry run resolves only a granted destination and cannot post" {
+    provide { crypto.Unaudited, std.sys.Host, tls.Disabled, discord.Offline, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let (db, _) = test_database(fixture)?
+        defer { db.close() }
+        let rest = test_bot()?
+        defer rest.close()
+        let svc = sandbox_service()?
+        svc.config.features = [.Automation]
+        let config = automation_config(policy_example(TRUST))?
+        svc.config.automation = .Some(config.clone())
+        let caller = config.clients[0].clone()
+        caller.allow_send = .Some(false)
+        let data = build_upload()
+        let raw = "POST /api/v1/automations/builds/messages/ridge%3Av1?dry_run=true HTTP/1.1\r\nHost: ridge.example\r\nAuthorization: Bearer $EXAMPLE_TOKEN\r\nContent-Type: $RELEASE_MIME\r\nContent-Length: ${data.len()}\r\n\r\n$data"
+        let scan: u64 = 0
+        let .Whole { req } = http.next_request(raw,mut scan,8192) else { fail NotFound {} }
+        assert route(mut db,mut svc,req,raw,"127.0.0.1",7)?.status == 0
+        let .Some(job) = svc.api_job else { fail NotFound {} }
+        assert job.dry && job.key == "ridge:v1"
+        grant_release()
+        assert automation_call(mut db,rest,svc.config,caller,job)?.status == 200
+        caller.allow_files = false
+        assert automation_call(mut db,rest,svc.config,caller,job)?.status == 403
+        caller.allow_files = true
+        job.dry = false
+        assert automation_call(mut db,rest,svc.config,caller,job)?.status == 403
+        caller.allow_send = .Some(true)
+        job.destination = "other"
+        assert automation_call(mut db,rest,svc.config,caller,job)?.status == 403
+        assert discord.Fake.requests().len() == 3 && scalar(mut db,"SELECT count(*) FROM automation_messages")? == "0"
+    }
+}
+
+test "release readback rejects rewritten cards, unsafe URLs and changed bytes" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let post = release(upload(RELEASE_MIME,build_upload())?)?
+        for pair in [("Ridge 1","Changed"),("cdn.discordapp.com","files.example"),("mention_everyone\":false","mention_everyone\":true"),("32768","4")] {
+            assert !verified(post,std.json.Value.parse(delivered_build().replace(pair.0,pair.1))?)
+        }
+        assert http.ClientStubCtrl.request_count() == 0
+        http.ClientStubCtrl.on_get("/attachments/80/77/ridge.jar",200,"other")
+        assert !verified(post,std.json.Value.parse(delivered_build())?)
+        assert http.ClientStubCtrl.request_count() == 1
+    }
+}
+@tag("postgres")
+test "only automation sockets admit a large body and the eighth one fills the queue" {
+    provide { crypto.Unaudited, std.sys.Host, tls.Disabled } {
+        let db = local_database()?
+        defer { db.close() }
+        let svc = sandbox_service()?
+        svc.config.features = [.Automation]
+        let server = std.sys.Net.listen(svc.config.bind,std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move server)
+        let content = std.text.repeat("abc",5000)
+        let body = build_upload(RELEASE_CARD,content)
+        let headers = "POST /api/v1/automations/builds/messages/v2 HTTP/1.1\r\nHost: ridge.example\r\nContent-Length: ${body.len()}\r\nAuthorization: Bearer $EXAMPLE_TOKEN\r\nContent-Type: $RELEASE_MIME\r\n\r\n"
+        for n in 0..9 {
+            let client = std.sys.Net.connect(std.sys.SocketAddr.localhost(std.sys.Net.local_port(server)?),.None)?
+            defer std.sys.Net.close_quiet(move client)
+            let fd = std.sys.Net.accept_nonblocking(server)?
+            defer std.sys.Net.close_quiet(move fd)
+            let socket = Socket { number: n, ip: "127.0.0.1", active_at: tick(), ping_at: tick()+20000 }
+            std.sys.Net.send(client,headers)?
+            assert step(mut db,mut svc,mut socket,fd)?
+            if n == 8 {
+                assert socket.closing && std.bytes.to_str(socket.tx.view_of())?.contains("429")
+                break
+            }
+            assert socket.upload && !socket.waiting
+            std.sys.Net.send(client,body)?
+            assert step(mut db,mut svc,mut socket,fd)?
+            let .Some(job) = std.mem.take(mut svc.api_job) else { fail NotFound {} }
+            assert socket.waiting && job.body.len() == body.len()
+        }
+    }
+}
+@tag("postgres")
+test "the automation worker checks tokens and limits each caller before accessing a destination" {
+    provide { crypto.Unaudited, std.sys.Host, tls.Disabled, std.tasks.PoolTasks } {
+        let cfg = sandbox_service()?.config
+        let auth = "{\"type\":\"token\",\"sha256\":\"${hash(EXAMPLE_TOKEN)}\",\"expires_at\":\"2080-01-01T00:00:00Z\"}"
+        cfg.automation = .Some(automation_config(policy_example(auth))?)
+        let rest = test_bot()?
+        defer rest.close()
+        let port = std.num.parse_u16(std.sys.Env.var("HALL_TEST_PORT") ?? "55481")?
+        let connection = pg.Config { host: "127.0.0.1", port, user: "hall", database: "postgres", sslmode: .Disable }
+        let (poll, bus) = test_bus()?
+        defer close_test_bus(mut poll,move bus)?
+        scope {
+            let received: u64 = 0
+            let worker = fork { automation_worker(bus,rest,cfg,connection) }
+            for n in 0..32 {
+                let token = if n == 0 { "bad" } else { EXAMPLE_TOKEN }
+                let job = AutomationRequest { number: n, deadline: tick()+90000, token: std.Redacted.new(token) }
+                assert bus.automation.try_send(move job).is_ok()
+                let .Ok(.Automation { number, result }) = try bus.updates.recv() else { break }
+                received += 1
+                assert number == n && result.status == (if n == 0 { 401u16 } else if n == 31 { 429u16 } else { 403u16 })
+            }
+            bus.stop.store(true,.Release)
+            std.tasks.scope_token().cancel()
+            std.tasks.Task.cancel(move worker)
+            assert received == 32
+        }
+    }
+}
+@tag("postgres")
+test "a completed automation request flushes after a minute inside its worker deadline" {
+    provide { crypto.Unaudited, std.sys.Host, tls.Disabled } {
+        let db = local_database()?
+        defer { db.close() }
+        let svc = sandbox_service()?
+        svc.config.features = [.Automation]
+        let server = std.sys.Net.listen(svc.config.bind,std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move server)
+        let client = std.sys.Net.connect(std.sys.SocketAddr.localhost(std.sys.Net.local_port(server)?),.None)?
+        defer std.sys.Net.close_quiet(move client)
+        let fd = std.sys.Net.accept_nonblocking(server)?
+        defer std.sys.Net.close_quiet(move fd)
+        std.sys.Net.send(client,"GET /api/v1/links HTTP/1.1\r\nHost: ridge.example\r\nAuthorization: Bearer $EXAMPLE_TOKEN\r\n\r\n")?
+        provide { std.sim.SimClockStore, std.sim.SimClock } {
+            let socket = Socket { number: 7, ip: "127.0.0.1", active_at: tick(), ping_at: tick() }
+            assert step(mut db,mut svc,mut socket,fd)? && socket.waiting
+            std.sys.Clock.sleep(std.time.millis(65000))
+            assert step(mut db,mut svc,mut socket,fd)? && tick() < socket.wait_until
+            finish_request(mut socket,api_error(403))
+            assert !step(mut db,mut svc,mut socket,fd)? && socket.tx.is_empty()
+            let received = std.bytes.Bytes.new()
+            let _ = std.sys.Net.recv(client,mut received)?
+            assert received.to_str()?.starts_with("HTTP/1.1 403")
+        }
+    }
+}

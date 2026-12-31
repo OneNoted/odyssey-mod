@@ -1,0 +1,78 @@
+namespace hall
+
+@derive(Copy)
+priv struct RoleInfo { bits: u64, managed: bool, mentionable: bool }
+priv struct ChannelInfo { kind: u64, rules: Vec<std.json.Value> }
+
+priv fn emoji_list(mut d: Directory, data: std.json.Value) {
+    put_emoji(mut d,array(field(data,"emojis")))
+}
+
+priv fn put_emoji(mut d: Directory, emojis: Vec<std.json.Value>) {
+    d.emoji.clear()
+    for e in emojis {
+        let name = string(e,"name")
+        let id = string(e,"id")
+        if snowflake(id) && (field(e,"available").as_bool() ?? true) && field(e,"roles").len() == 0 {
+            let prefix = if field(e,"animated").as_bool() ?? false { "a" } else { "" }
+            d.emoji.insert(std.text.ascii_lower_str(name),"<$prefix:$name:$id>")
+        }
+    }
+}
+
+priv fn bits(data: std.json.Value, key: str) -> u64 { std.num.parse_u64(string(data,key)) ?? 0 }
+
+priv fn guild_permissions(d: Directory, guild: str) -> u64 {
+    let .Some(bot) = d.members.get_view(d.bot) else { return 0 }
+    let mask: u64 = 0
+    for id in d.info.keys_view() {
+        if guild == id || bot.roles.contains(id) {
+            if d.info.get_view(id) is .Some(role) { mask |= role.bits }
+        }
+    }
+    if mask & 8 != 0 { std.u64.MAX } else { mask }
+}
+
+priv fn channel_permissions(d: Directory, guild: str, channel: str) -> u64 {
+    let .Some(bot) = d.members.get_view(d.bot) else { return 0 }
+    let .Some(info) = d.access.get_view(channel) else { return 0 }
+    let mask = guild_permissions(d,guild)
+    if mask == std.u64.MAX { return mask }
+    for pass in 0..3 {
+        let allow: u64 = 0
+        let deny: u64 = 0
+        for rule in info.rules {
+            let id = string(rule,"id")
+            let applies = if number(rule,"type") == 1 { pass == 2 && id == d.bot }
+                else if id == guild { pass == 0 } else { pass == 1 && bot.roles.contains(id) }
+            if applies {
+                allow |= bits(rule,"allow")
+                deny |= bits(rule,"deny")
+            }
+        }
+        mask = (mask & ~deny) | allow
+    }
+    mask
+}
+
+priv fn channel_problem(d: Directory, guild: str, id: str) -> str {
+    let .Some(info) = d.access.get_view(id) else { return "Choose an available text or announcement channel." }
+    if info.kind != 0 && info.kind != 5 { return "Choose a text or announcement channel." }
+    if !d.members.contains(d.bot) { return "Bot permissions are unavailable. Try again shortly." }
+    let mask = channel_permissions(d,guild,id)
+    for pair in [(1024u64,"View Channel"),(2048u64,"Send Messages"),(65536u64,"Read Message History"),(536870912u64,"Manage Webhooks")] {
+        if mask & pair.0 == 0 { return "Give the bot **${pair.1}** in <#$id>." }
+    }
+    ""
+}
+
+priv fn ping_problem(d: Directory, guild: str, channel: str, id: str) -> str {
+    let .Some(role) = d.info.get_view(id) else { return "A role is unavailable. Choose a replacement." }
+    if id == guild || role.managed { return "Choose a regular role." }
+    let problem = channel_problem(d,guild,channel)
+    if !problem.is_empty() { return problem }
+    if !role.mentionable && channel_permissions(d,guild,channel) & 131072 == 0 {
+        return "Allow mentions of <@&$id> or let the bot mention all roles in <#$channel>."
+    }
+    ""
+}

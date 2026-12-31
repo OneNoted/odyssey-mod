@@ -1,0 +1,52 @@
+namespace hall
+
+priv fn application_control(cfg: Config, i: discord.Interaction) -> bool {
+    let guild = i.guild ?? return false
+    owns(cfg,.Applications) && i.app.text() == cfg.application && guild.text() == cfg.room.guild &&
+        (i.kind == 3 || i.kind == 5) && (i.custom_id.starts_with("odyssey_apply:") || i.custom_id.starts_with("odyssey_review:") || i.custom_id.starts_with("odyssey_outcome:"))
+}
+
+priv fn application_worker(bus: Bus, rest: discord.Rest, cfg: Config, connection: pg.Config)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Stdio, tls.Tls, crypto.Crypto } {
+    if !owns(cfg,.Applications) { return }
+    provide { http.DnsLookup, http.ClientFetch(worker_http(bus.lab)), discord.Online } {
+        while !bus.stop.load(.Acquire) {
+            let db = pg.connect(connection) ?? {
+                log("application_database_unavailable",0)
+                std.sys.Clock.sleep(std.time.seconds(1))
+                continue
+            }
+            defer { db.close() }
+            while !bus.stop.load(.Acquire) && !db.is_closed() {
+                let job = bus.applications.recv() ?? return
+                job.space = settings_space(cfg)
+                let i = job.interaction.clone()
+                if std.sys.Clock.now().saturating_sub(i.taken) >= 3000000000 { continue }
+                if job.permissions!=0 {
+                    let roles = get(rest,"/guilds/${cfg.room.guild}/roles") ?? []
+                    let lower = lower_roles(i,roles)
+                    report_back(bus,.RoleCheck { interaction: i.clone(), permissions: job.permissions, lower })
+                    continue
+                }
+                let applicant = i.custom_id.starts_with("odyssey_apply:")
+                let op = i.custom_id.split(":")
+                let direct: Vec<str> = ["up","down","invite","accept","priority","guild","sent","thread","bell"]
+                let defer_reply = !applicant && (i.kind == 5 || i.custom_id.starts_with("odyssey_outcome:") || (op.len() > 1 && direct.contains(op[1])))
+                if defer_reply && (try i.answer(rest,.Defer { ephemeral: true })).is_err() { continue }
+                let result = if applicant { try application_reply(mut db,i,cfg.room.guild,cfg.tracks) } else {
+                    let person = lookup_recipient(rest,cfg.room,i.user.text())
+                    let roles: Vec<str> = if person is .Some(m) { m.roles.clone() } else { [] }
+                    try review_reply(mut db,job,roles,cfg.tracks)
+                }
+                if result.is_ok() && (i.kind == 5 || defer_reply || i.custom_id.starts_with("odyssey_apply:confirm:")) { report_back(bus,.Applications(0)) }
+                let reply = result.ok() ?? {
+                    log("application_unavailable",0)
+                    applicant_note("We couldn’t finish that. Please try again.")
+                }
+                if defer_reply {
+                    if reply is .Message { body, .. } && (try i.edit_original(rest,body)).is_err() { log("review_reply_failed",0) }
+                } else if (try i.answer(rest,reply)).is_err() { log("application_reply_failed",0) }
+            }
+        }
+    }
+}

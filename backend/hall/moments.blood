@@ -1,0 +1,131 @@
+namespace hall
+
+priv struct Step {
+    id: str, icon: str, text: str, by: u64, done: u64, goal: u64, guild: bool = false, reward: str = "",
+}
+
+priv fn step_moment(s: Step) -> str {
+    """
+    {"type":"moment","kind":"progress","id":"${s.id}","icon":${std.json.encode(s.icon)},"text":${std.json.encode(s.text)},
+     "by":${s.by},"done":${s.done},"goal":${s.goal},"guild":${s.guild}}
+    """
+}
+
+priv fn card_moment(id: str, label: str, coins: u64) -> str {
+    let payment = if coins>0 { ",\"coins\":$coins" } else { "" }
+    "{\"type\":\"moment\",\"kind\":\"card\",\"id\":\"$id\",\"text\":${std.json.encode(label)}$payment}"
+}
+
+priv fn merge_step(mut p: Peer, step: Step) {
+    if p.steps.find_index({ s => s.id==step.id }) is .Some(i) {
+        if !step.reward.is_empty() { p.steps[i].reward = step.reward.clone(); return }
+        let merged = step.clone()
+        merged.by += p.steps[i].by
+        merged.reward = p.steps[i].reward.clone()
+        p.steps[i] = move merged
+    } else { p.steps.push(step.clone()) }
+}
+
+priv fn queue_step(mut h: Hall, person: str, step: Step) needs { std.sys.Clock } {
+    let queued = false
+    for p in mut h.peers {
+        if !p.v3 || p.close!=0 || p.account.person!=person || p.access.person!=person || !in_room(p.access) { continue }
+        if step.id.starts_with("g") && !room_member(p.access) { continue }
+        if (step.guild || step.id.starts_with("e")) && !event_access(p.access) { continue }
+        merge_step(mut p,step)
+        queued = true
+    }
+    if queued && h.steps_at == std.u64.MAX { h.steps_at = tick()+200 }
+}
+
+priv fn queue_awards(mut h: Hall, awards: Vec<Vec<str>>) needs { std.sys.Clock } {
+    for row in awards {
+        let reward = card_moment(row[1],row[2],std.num.parse_u64(row[3]) ?? 0)
+        queue_step(mut h,row[0],Step { id: row[1].clone(), icon: "", text: "", by: 0, done: 0, goal: 0,
+            guild: row[1].starts_with("g"), reward })
+    }
+}
+
+priv fn flush_steps(mut h: Hall) needs { std.sys.Clock } {
+    h.steps_at = std.u64.MAX
+    for p in mut h.peers {
+        if p.steps.is_empty() { continue }
+        if p.close==0 && p.account.person==p.access.person && in_room(p.access) && tick()<h.roster.until {
+            for s in p.steps.clone() {
+                if s.guild && !event_access(p.access) { continue }
+                if s.by>0 { send(mut p,step_moment(s)) }
+                if !s.reward.is_empty() { send(mut p,s.reward) }
+            }
+        }
+        p.steps.clear()
+    }
+}
+
+priv fn event_steps(mut db: pg.Conn, mut h: Hall, seen: str)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { pg.Error } {
+    let ns = h.book.space
+    let contributions = rows(mut db,"""
+        WITH counts AS (
+          SELECT event,person,seen,units,icon,label,individual,CASE WHEN individual OR NOT personal THEN goal END AS target,
+            sum(units) FILTER(WHERE NOT personal) OVER(PARTITION BY event) AS total,
+            sum(units) OVER(PARTITION BY event,person) AS own,
+            sum(units) FILTER(WHERE NOT personal) OVER(PARTITION BY event,seen) AS batch
+          FROM $ns.event_intervals JOIN $ns.event ON event=id WHERE guild=$1
+        )
+        SELECT person,'e'||event,icon,label,least(units,coalesce(target,1)),
+          CASE WHEN target IS NULL THEN 1 WHEN individual THEN least(own,target) ELSE least(total,target) END,
+          coalesce(target,1),target IS NOT NULL AND NOT individual
+        FROM counts WHERE seen=$2::timestamptz
+          AND (CASE WHEN target IS NULL THEN own=units WHEN individual THEN own-units<target ELSE total-batch<target END)
+        """,[h.book.guild.clone(),seen.clone()])?
+    for row in contributions {
+        queue_step(mut h,row[0],Step { id: row[1].clone(), icon: row[2].clone(), text: row[3].clone(),
+            by: std.num.parse_u64(row[4]) ?? continue, done: std.num.parse_u64(row[5]) ?? continue,
+            goal: std.num.parse_u64(row[6]) ?? continue, guild: row[7]=="t" })
+    }
+}
+
+priv fn preview_menu(p: Panel, rates: Rates) -> discord.Component {
+    let choices: Vec<discord.Choice> = []
+    let coins = rates.currency.get("plural") ?? "Payment"
+    for (value,label) in [("level","Level up"),("coins",coins),("card","Quest finished"),
+        ("progress","Event progress"),("event","Event starting"),("gift","Gift")] {
+        choices.push(discord.Choice { value: value.clone(), label: label.clone() })
+    }
+    discord.Component.row([discord.Component.select(panel_id(p,"demo"),.Strings(choices),"Preview…")])
+}
+
+priv fn preview_moment(rates: Rates, actor: str, kind: str, level: u64, gift: str) -> Option<str> needs { std.sys.Clock } {
+    let frame = match kind {
+        "level" => level_moment(level),
+        "coins" => "{\"type\":\"moment\",\"kind\":\"coins\",\"coins\":${rates.daily}}",
+        "card" => card_moment("d0",(rates.cards.get("raid") ?? return .None).one.replace("{goal}","1"),rates.daily),
+        "progress" => {
+            let plan = rates.events.get_view("goal") ?? return .None
+            let goal = plan.goal ?? return .None
+            step_moment(Step { id: "e0", text: plan.name.clone(), icon: plan.icon.clone(), by: 1, done: goal/2+1, goal, guild: true })
+        },
+        "event" => event_reminder("e0",(rates.events.get_view("raid") ?? return .None).name,std.time.format_rfc3339(std.sys.Clock.wall())),
+        "gift" => {
+            if gift.is_empty() { return .None }
+            "{\"type\":\"moment\",\"kind\":\"gift\",\"from\":\"$actor\",\"item\":${std.json.encode(gift)}}"
+        },
+        _ => return .None,
+    }
+    .Some("{\"preview\":true,${frame.trim()[1..]}")
+}
+
+priv fn preview_game(mut svc: Service, actor: str, kind: str,gift: str, rates: Rates) -> str needs { std.sys.Clock } {
+    if kind=="level" { svc.hall.previewed = svc.hall.previewed%50+10 }
+    let frame = preview_moment(rates,actor,kind,svc.hall.previewed,gift) ?? return "That preview is unavailable."
+    let sent = false
+    if tick()<svc.hall.roster.until {
+        for p in mut svc.hall.peers {
+            if p.v3 && p.hello && p.close==0 && p.account.person==actor && p.access.person==actor && in_room(p.access) {
+                send(mut p,frame)
+                sent = true
+            }
+        }
+    }
+    if sent { "Preview sent to your game." } else { "Connect your game and try again." }
+}

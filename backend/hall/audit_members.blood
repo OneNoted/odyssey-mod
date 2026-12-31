@@ -1,0 +1,138 @@
+namespace hall
+
+priv fn audit_state(mut db: pg.Conn, log: AuditLog, kind: str, id: str) -> std.json.Value
+    needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+    let ns = log.ns
+    std.json.Value.parse(scalar(mut db,"SELECT body FROM $ns.audit_context WHERE kind=$1 AND id=$2",[kind.clone(),id.clone()])?) ?? .Null
+}
+
+priv fn audit_remember(mut db: pg.Conn, log: AuditLog, kind: str, id: str, data: std.json.Value)
+    needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+    let ns = log.ns
+    if !snowflake(id) { return }
+    if data.is_null() {
+        let _ = rows(mut db,"DELETE FROM $ns.audit_context WHERE kind=$1 AND id=$2",[kind.clone(),id.clone()])?
+        return
+    }
+    let _ = rows(mut db,"""
+        INSERT INTO $ns.audit_context(kind,id,body) VALUES($1,$2,$3::jsonb)
+        ON CONFLICT(kind,id) DO UPDATE SET body=CASE WHEN excluded.kind='member'
+          THEN audit_context.body || excluded.body ELSE excluded.body END,seen=now()
+        """,[kind.clone(),id.clone(),data.encode()])?
+}
+
+priv fn audit_seed(mut db: pg.Conn, log: AuditLog, data: std.json.Value, full: bool = false)
+    needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+    let ns = log.ns
+    if full { let _ = rows(mut db,"DELETE FROM $ns.audit_context WHERE kind='voice'")? }
+    for (key,kind,path) in [("members","member","{user,id}"),("voice_states","voice","{user_id}"),("guild_scheduled_events","event","{id}")] {
+        if !full && kind != "member" { continue }
+        if data.get_view(key) is .Some(items) && items.is_array() {
+            let _ = rows(mut db,"""
+                INSERT INTO $ns.audit_context(kind,id,body)
+                SELECT $1,it #>> $2::text[],it-'session_id' FROM jsonb_array_elements($3::jsonb) it
+                WHERE it #>> $2::text[] IS NOT NULL
+                ON CONFLICT(kind,id) DO UPDATE SET body=excluded.body,seen=now()
+                """,[kind.clone(),path.clone(),items.encode()])?
+        }
+    }
+}
+
+priv fn audit_roles(data: std.json.Value) -> Vec<str> {
+    let ids = std.json.decode<Vec<str>>(field(data,"roles").encode()) ?? []
+    ids.retain { id => snowflake(id) }
+    ids
+}
+
+priv fn audit_member(mut db: pg.Conn, log: AuditLog, kind: str, data: std.json.Value, at: i64)
+    needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+    let user = field(data,"user")
+    let id = audit_id(user,"id")
+    if id.is_empty() { return }
+    let old = audit_state(mut db,log,"member",id)?
+    let departure = kind == "GUILD_MEMBER_REMOVE"
+    let ban = kind == "GUILD_BAN_ADD"
+    let member = if departure || ban { old.clone() } else { data.clone() }
+    let base = AuditFact { at, source: kind.clone(), target: id.clone(), name: display(user,string(member,"nick")), avatar: audit_avatar(user) }
+    if !ban { audit_remember(mut db,log,"member",id,if departure { .Null } else { data.clone() })? }
+    if kind == "GUILD_MEMBER_UPDATE" {
+        if old.is_null() { return }
+        let was = audit_roles(old)
+        let current = if data.get_view("roles").is_some() { audit_roles(data) } else { was.clone() }
+        for group in [("Roles added",current.clone(),was.clone()),("Roles removed",was,current)] {
+            for role in group.1 {
+                if group.2.contains(role) { continue }
+                let e = base.clone()
+                e.source = "25"
+                e.claim = "25"
+                fact_field(mut e,group.0,"<@&$role>")
+                audit_queue(mut db,log,e)?
+            }
+        }
+        for key in ["nick","avatar","premium_since","pending","communication_disabled_until"] {
+            if data.get_view(key).is_none() { continue }
+            let e = base.clone()
+            let current = field(data,key)
+            audit_change(mut e,key,field(old,key),current)
+            if e.changes.is_empty() { continue }
+            e.claim = "24"
+            if key == "communication_disabled_until" { e.source = if current.is_null() { "TIMEOUT_REMOVED" } else { "TIMEOUT" } }
+            audit_queue(mut db,log,e)?
+        }
+        return
+    }
+    if departure { base.claim = "departure" }
+    if ban {
+        base.claim = "22"
+        base.source = "22"
+    }
+    let account = (std.num.parse_u64(id) ?? 0) >> 22
+    fact_field(mut base,"Account created","<t:${(account+1420070400000)/1000}:R>",true)
+    let joined = string(member,"joined_at")
+    if !joined.is_empty() { fact_field(mut base,"Joined",audit_quote(joined),true) }
+    let roles: Vec<str> = []
+    for role in audit_roles(member) { roles.push("<@&$role>") }
+    fact_field(mut base,if departure || ban { "Former roles" } else { "Roles" },std.text.join(roles," "))
+    let name = scalar(mut db,"SELECT minecraft_username FROM identity_links WHERE discord_user_id=$1",[id.clone()])?
+    if !name.is_empty() { fact_field(mut base,"Wynncraft",audit_quote(name),true) }
+    audit_queue(mut db,log,base)?
+}
+
+priv fn audit_voice(mut db: pg.Conn, log: AuditLog, data: std.json.Value, at: i64)
+    needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+    let id = audit_id(data,"user_id")
+    if id.is_empty() { return }
+    let prior = audit_state(mut db,log,"voice",id)?
+    let from = audit_id(prior,"channel_id")
+    let to = audit_id(data,"channel_id")
+    let member = field(data,"member")
+    let user = field(member,"user")
+    let base = AuditFact { source: "VOICE_STATE_UPDATE", at, target: id.clone(), name: display(user,string(member,"nick")),
+        avatar: audit_avatar(user), channel: if to.is_empty() { from.clone() } else { to.clone() } }
+    let state = Map.new<str,std.json.Value>()
+    state.insert("channel_id",field(data,"channel_id"))
+    for key in ["mute","deaf","self_mute","self_deaf","self_video","self_stream","suppress","request_to_speak_timestamp"] {
+        let value = field(data,key)
+        if !value.is_null() { state.insert(key.clone(),value.clone()) }
+        if from.is_empty() || to.is_empty() { continue }
+        let e = base.clone()
+        if key == "mute" || key == "deaf" { e.claim = "24" }
+        else { e.actor = id.clone() }
+        audit_change(mut e,key,field(prior,key),value)
+        e.hidden = !audit_visible(log,e) || audit_blocked(log,from,false)
+        if !e.changes.is_empty() && (!e.hidden || e.claim == "24") { audit_queue(mut db,log,e)? }
+    }
+    audit_remember(mut db,log,"voice",id,if to.is_empty() { .Null } else { std.json.Value.parse(std.json.encode(state)) ?? fail .Codec("voice") })?
+    if from == to { return }
+    if from.is_empty() { base.source = "JOIN" }
+    else if to.is_empty() {
+        base.source = "LEAVE"
+        base.claim = "27"
+    } else {
+        base.source = "MOVE"
+        base.from_channel = from
+        base.claim = "26"
+    }
+    base.hidden = !audit_visible(log,base)
+    audit_queue(mut db,log,base)?
+}

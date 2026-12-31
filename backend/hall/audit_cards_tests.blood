@@ -1,0 +1,167 @@
+namespace hall
+
+test "the audit catalog covers Discord plus future codes and every settings category" {
+    let count: u64 = 0
+    let used: Set<str> = Set.new()
+    for code in 1u64..256 {
+        let row = audit_spec("$code")
+        if row.kind == "audit_log_entry" { continue }
+        count += 1
+        let _ = used.insert(row.category.clone())
+        assert !row.title.is_empty() && row.color <= 0xffffff
+    }
+    for source in ["MESSAGE_REACTION_ADD","MESSAGE_POLL_VOTE_ADD"] { let _ = used.insert(audit_spec(source).category.clone()) }
+    assert count == 75
+    assert used.len() == AUDIT_CATEGORIES.len()
+    for category in AUDIT_CATEGORIES { assert used.contains(category.0) }
+    let unknown = std.json.Value.parse(r#"{"action_type":255,"target_id":"3","id":"7","user_id":"5","changes":[{"key":"future","old_value":true,"new_value":false}]}"#)?
+    let payload = audit_payload(native_fact(unknown,1000,"99"),"60")
+    assert payload.card.title == "Discord Audit Entry" && std.json.encode(payload).contains("true` → `false")
+}
+
+test "audit edits preserve evidence without giving untrusted names, keys, reasons or changes formatting" {
+    let input = std.json.Value.parse(r#"{"action_type":14,"id":"15","user_id":"88","target_id":"7","reason":"@everyone ```\n# Surprise\n```","changes":[{"key":"allow","old_value":"8","new_value":"2048"},{"key":"name","old_value":"hi","new_value":"@here \u202e**[test](https://bad.invalid)**"},{"key":"<@&1>","new_value":"<@1>"}]}"#)?
+    let e = native_fact(input,1000,"99")
+    let body = std.json.encode(audit_payload(e,"60"))
+    assert body.contains("− Administrator") && body.contains("+ Send Messages")
+    assert !body.contains("@everyone") && !body.contains("@here") && !body.contains("<@1>") && !body.contains("<@&1>")
+    assert body.contains("<@88>") && body.contains("＠everyone ˋˋˋ")
+    assert audit_summary(e).len() <= 512
+    for _ in 0..30 { fact_field(mut e,"Before",audit_quote("🌲".repeat(900))) }
+    let result = audit_payload(e,"60")
+    assert result.card.fields.len() <= 25
+    let .Some(file) = result.text_file else { fail NotFound {} }
+    assert file.content.contains("🌲".repeat(900)) && file.content.len() < 8388608
+}
+
+priv fn movement(id: str, dest: str = "80") -> AuditFact {
+    AuditFact { at: 10000, source: "MOVE", claim: "26", target: id.clone(), channel: dest.clone(), from_channel: "70" }
+}
+
+test "only unambiguous voice batches earn a likely actor including hidden moves" {
+    let move1 = movement("11")
+    let move2 = movement("12")
+    let mod = AuditFact { source: "26", claim: "26", at: 12000, channel: "80", actor: "91", entry: "33" }
+    let solo = match_audit([move1.clone()],[mod.clone()])
+    assert solo.len() == 1 && solo[0].inferred && solo[0].actor == "91"
+    assert match_audit([move1.clone(),move2.clone()],[mod.clone()]).len() == 3
+    assert match_audit([movement("91")],[mod.clone()]).len() == 2
+    assert match_audit([movement("11","81")],[mod.clone()]).len() == 2
+    let other = mod.clone()
+    other.actor = "92"
+    assert match_audit([move1.clone()],[mod.clone(),other.clone()]).len() == 3
+    mod.target = "11"
+    let certain = match_audit([move1.clone(),move2.clone()],[mod.clone(),other.clone()])
+    assert certain.len() == 2 && !certain[0].inferred && certain[0].actor == "91" && certain[1].inferred
+    move2.hidden = true
+    other.count = 2
+    let visible = match_audit([move1.clone(),move2.clone()],[other.clone()])
+    assert visible.len() == 1 && visible[0].actor == "92"
+    mod.at = 19000
+    assert match_audit([move1.clone()],[mod.clone()]).len() == 2
+}
+
+test "moderators get credit only for their own changes" {
+    let facts: Vec<AuditFact> = []
+    let entries: Vec<AuditFact> = []
+    for key in ["deaf","mute","nick"] {
+        let v = std.json.Value.parse("{\"action_type\":24,\"id\":\"4\",\"user_id\":\"1\",\"target_id\":\"5\",\"changes\":[{\"key\":\"$key\",\"new_value\":true}]}")?
+        let a = native_fact(v,1000,"99")
+        a.actor = "${entries.len()+11}"
+        a.entry = "${entries.len()+71}"
+        a.reason = key.clone()
+        facts.push(AuditFact { at: 1100, source: a.source.clone(), target: "5", claim: "24", changes: a.changes.clone() })
+        entries.push(a)
+    }
+    entries.reverse()
+    let found = match_audit(facts,entries)
+    assert found.len() == 3
+    assert found[0].actor == "11" && found[0].reason == "deaf"
+    assert found[1].actor == "12" && found[1].reason == "mute"
+    assert found[2].actor == "13" && found[2].reason == "nick"
+}
+
+test "deletion attribution requires author, channel and count, prune reasons only count from our bot" {
+    let v = std.json.Value.parse(r#"{"id":"19","action_type":72,"user_id":"90","target_id":"52","options":{"channel_id":"8","count":"1"},"reason":"Ridge prune requested by 777"}"#)?
+    let a = native_fact(v,3000,"90","Ridge")
+    assert a.actor == "777" && native_fact(v,3000,"91","Ridge").actor == "90"
+    assert native_fact(v,3000,"90","Grove").actor == "90"
+    let deletion = AuditFact { at: 3500, source: "72", claim: "72", target: "52", channel: "8" }
+    let paired = match_audit([deletion.clone()],[a.clone()])
+    assert paired.len() == 1 && paired[0].inferred
+    assert match_audit([deletion.clone(),deletion.clone()],[a.clone()]).len() == 3
+    deletion.target = "53"
+    assert !audit_compatible(deletion,a)
+    deletion.target = "52"
+    deletion.channel = "7"
+    assert !audit_compatible(deletion,a)
+}
+
+test "sample audit cards use the journal payload" {
+    provide { std.sys.Host, tls.Disabled } {
+        let at: i64 = 1767088800000
+        let edit = AuditFact { at, source: "MESSAGE_UPDATE", target: "51", actor: "51", name: "Frost Finch", channel: "83", message: "4091" }
+        fact_field(mut edit,"Before",audit_quote("Meet at the east gate at six."))
+        fact_field(mut edit,"After",audit_quote("Meet at the west gate at seven."))
+        let gone = AuditFact { at, source: "72", name: "Fern", target: "52", channel: "83", message: "4092" }
+        fact_field(mut gone,"Message",audit_quote("Can anyone mark the camp on the map?"))
+        fact_field(mut gone,"Attachment",audit_quote("camp.png"))
+        let voice = AuditFact { at, source: "26", name: "Juniper", target: "53", actor: "54", inferred: true,
+            from_channel: "84", channel: "85", entry: "8802", reason: "Moved the raid group to a quieter room" }
+        let ban = AuditFact { at, source: "22", target: "52", actor: "54", entry: "8803", name: "Fern", reason: "Repeated invite spam" }
+        fact_field(mut ban,"Former roles","<@&72> <@&73>")
+        fact_field(mut ban,"Wynncraft",audit_quote("WildFern"))
+        let perms = native_fact(std.json.Value.parse(r#"{"action_type":14,"id":"8804","user_id":"54","target_id":"83","options":{"role_name":"Scouts"},"changes":[{"key":"allow","old_value":"2048","new_value":"65536"}]}"#)?,at,"90")
+        let gap = AuditFact { at, source: "GAP" }
+        fact_field(mut gap,"Coverage","Discord started a new session. Some messages or voice changes may be missing.")
+        fact_field(mut gap,"Last recorded activity","<t:1767088700:F>")
+        let cards: Vec<AuditPayload> = []
+        for e in [edit,gone,voice,ban,perms,gap] { cards.push(audit_payload(e,"60")) }
+        let path = if std.sys.Fs.exists("hall/fixtures/audit")? { "hall/fixtures/audit/cards.json" } else { "fixtures/audit/cards.json" }
+        assert std.sys.Fs.read_text(path)?.trim() == std.json.encode(cards)
+    }
+}
+
+test "permission names follow Discord's unassigned bit 47" {
+    assert audit_permissions("0","${1u64<<47}") == "+ Permission bit 47"
+    assert audit_permissions("0","${1u64<<48}") == "+ Voice Status"
+    assert audit_permissions("0","${1u64<<49}") == "+ Polls"
+    assert audit_permissions("${1u64<<52}","0") == "− Bypass Slowmode"
+}
+
+test "a hidden voice field neither hides the nickname nor leaks into it" {
+    let a = native_fact(std.json.Value.parse(r#"{"action_type":24,"id":"4","user_id":"1","target_id":"5","changes":[{"key":"mute","new_value":true},{"key":"nick","new_value":"Birch"}]}"#)?,1000,"99")
+    let mute = AuditFact { at: 1100, source: "24", target: "5", claim: "24", changes: [a.changes[0].clone()], hidden: true }
+    let nick = AuditFact { at: 1100, source: "24", target: "5", claim: "24", changes: [a.changes[1].clone()] }
+    for pair in [[mute.clone(),nick.clone()],[nick.clone(),mute.clone()]] {
+        let found = match_audit([pair[0].clone(),pair[1].clone()],[a.clone()])
+        assert found.len() == 1 && found[0].actor == "1"
+        assert found[0].changes.len() == 1 && found[0].changes[0].name == "Nickname"
+    }
+}
+
+test "pin and unpin matches require the same message even with one author and channel" {
+    for code in ["74","75"] {
+        let fact = AuditFact { at: 1100, source: code.clone(), target: "5", claim: code.clone(), channel: "80", message: "11" }
+        let entry = fact.clone()
+        entry.actor = "99"
+        entry.entry = "8"
+        assert audit_compatible(fact,entry)
+        entry.message = "12"
+        assert !audit_compatible(fact,entry)
+        entry.message = ""
+        fact.message = ""
+        assert !audit_compatible(fact,entry)
+    }
+}
+
+test "contested member changes drop private fields and suppress a wholly hidden fallback" {
+    let both = native_fact(std.json.Value.parse(r#"{"action_type":24,"id":"4","user_id":"1","target_id":"5","changes":[{"key":"mute","new_value":true},{"key":"nick","new_value":"Birch"}]}"#)?,1000,"99")
+    let mute = AuditFact { at: 1100, source: "24", target: "5", claim: "24", changes: [both.changes[0].clone()], hidden: true }
+    let only = both.clone()
+    only.entry = "6"
+    only.changes = mute.changes.clone()
+    let found = match_audit([mute],[both,only])
+    assert found.len() == 1 && found[0].entry == "4"
+    assert found[0].changes.len() == 1 && found[0].changes[0].name == "Nickname"
+}

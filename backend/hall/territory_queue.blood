@@ -1,0 +1,68 @@
+namespace hall
+
+priv layer TerritoryQueue(channel: str, role: str, maps: bool, dir: str): BotQueue needs { std.sys.Net, std.sys.Poll, std.sys.Fs, tls.Tls } {
+    fn claim(mut db: pg.Conn, lease_seconds: u64) -> Option<BotJob> fails { pg.Error } {
+        let found = rows(mut db,"""
+            WITH head AS (
+                SELECT transition_id,unconfirmed_since FROM territory_transitions WHERE delivery_state='pending'
+                ORDER BY transition_id LIMIT 1 FOR UPDATE
+            )
+            UPDATE territory_transitions t SET delivery_attempts=delivery_attempts+1,
+              unconfirmed_since=coalesce(t.unconfirmed_since,now()),lease_until=now()+make_interval(secs=>$1::int)
+            FROM head h WHERE t.transition_id=h.transition_id AND t.delivery_state='pending'
+              AND t.next_attempt_at<=now() AND (t.lease_until IS NULL OR t.lease_until<=now())
+            RETURNING t.transition_id,t.delivery_attempts,(extract(epoch FROM h.unconfirmed_since)*1000)::bigint,
+              to_jsonb(t)||jsonb_build_object('stamp',floor(extract(epoch FROM acquired_at))::bigint,
+              'duration',CASE WHEN previous_acquired_at<acquired_at THEN floor(extract(epoch FROM acquired_at-previous_acquired_at))::bigint END)
+            """,["$lease_seconds"])?
+        if found.is_empty() { return .None }
+        let row = found[0]
+        let payload = std.json.Value.parse(row[3]) ?? fail .Codec("territory")
+        let attempt = std.num.parse_u64(row[1]) ?? fail .Codec("attempt")
+        .Some(BotJob { key: row[0].clone(), channel: channel.clone(), nonce: "t${row[0]}", attempt,
+            since_ms: std.num.parse_i64(row[2]) ?? 0, data: row[3].clone(), embed: .Some(capture_proof(payload)) })
+    }
+
+    fn render(mut db: pg.Conn, job: BotJob) -> BotMessage fails { pg.Error } {
+        let decision = db.tx<Vec<str>>({ mut tx: pg.Conn =>
+            let _ = tx.simple_query("LOCK TABLE territory_alert_mentions IN SHARE ROW EXCLUSIVE MODE")?
+            let choice = rows(mut tx,"""
+                WITH policy AS (
+                  SELECT transition_id,EXISTS(SELECT FROM territory_ffa f WHERE f.territory=t.territory) AS ffa,
+                    NOT EXISTS(SELECT FROM territory_alert_mentions WHERE transition_id<>t.transition_id
+                      AND attempted_at>now()-interval '3630 seconds') AS clear
+                  FROM territory_transitions t WHERE transition_id=$1 AND delivery_attempts=$2 AND delivery_state='pending'
+                ), armed AS (
+                  UPDATE territory_transitions t SET alert_allowed=CASE WHEN alert_role_id=$3
+                    THEN NOT p.ffa AND coalesce(t.alert_allowed,p.clear) ELSE alert_allowed END
+                  FROM policy p WHERE t.transition_id=p.transition_id AND t.delivery_attempts=$2 AND t.delivery_state='pending'
+                  RETURNING t.transition_id,p.ffa,CASE WHEN t.alert_role_id=$3 AND t.change='loss' AND t.alert_allowed
+                    AND NOT p.ffa AND p.clear AND acquired_at>=now()-interval '1 hour' THEN t.alert_role_id END AS mention
+                ), saved AS (
+                  INSERT INTO territory_alert_mentions(transition_id,attempted_at)
+                    SELECT transition_id,now() FROM armed WHERE mention IS NOT NULL
+                  ON CONFLICT(singleton) DO UPDATE SET transition_id=excluded.transition_id,attempted_at=excluded.attempted_at
+                )
+                SELECT ffa,mention FROM armed
+                """,[job.key.clone(),"${job.attempt}",role.clone()])?
+            if choice.is_empty() { fail pg.Error.Codec("expired claim") }
+            choice[0].clone()
+        })?
+        capture_card(job,decision[0] == "t",decision[1],maps,dir)?
+    }
+
+    fn record(mut db: pg.Conn, job: BotJob, result: BotResult) fails { pg.Error } {
+        let (state,id,delay) = match result {
+            .Delivered(id) => ("delivered",id.clone(),0u64),
+            .Rejected => ("rejected","",0u64),
+            .Unknown(wait) | .Retry(wait) => ("pending","",wait),
+        }
+        let _ = rows(mut db,"""
+            UPDATE territory_transitions SET delivery_state=$3,discord_message_id=nullif($4,''),
+              lease_until=NULL,terminal_at=CASE WHEN $3='pending' THEN NULL ELSE now() END,
+              next_attempt_at=now()+make_interval(secs=>$5::int),
+              unconfirmed_since=CASE WHEN $6::boolean THEN unconfirmed_since END
+            WHERE transition_id=$1 AND delivery_attempts=$2 AND delivery_state='pending' AND lease_until IS NOT NULL
+            """,[job.key.clone(),"${job.attempt}",state,id,"$delay","${result is .Unknown(_)}"])?
+    }
+}

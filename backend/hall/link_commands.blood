@@ -1,0 +1,86 @@
+namespace hall
+
+priv struct Confirmation { digest: str, expires: u64 }
+
+priv fn private_controls(cfg: Config, person: str) -> Option<discord.Cid> {
+    let .Some(links) = cfg.links else { return .None }
+    let key: view str = links.oauth.secret.expose()
+    .Some(discord.Cid.derive(std.crypto.hmac_sha256(key,"discord/buttons"),"${cfg.room.guild}/$person"))
+}
+
+priv const WITHDRAW_FIRST: str = "Withdraw your open application before deleting your data. If you already have an offer, ask staff to close it."
+priv const FORGOTTEN: str = "Your accounts are unlinked and your data is deleted. Nothing on Discord was deleted. You can link again after 24 hours."
+
+priv fn buttons(text: str, actions: Vec<discord.Component>) -> str {
+    let row = discord.components([discord.Component.row(actions)]) ?? return content("Try again later.")
+    "{\"content\":${std.json.encode(text)},\"components\":$row}"
+}
+
+priv fn link_button(mut db: pg.Conn, svc: Service, cfg: Linking, person: str, eligible: bool) -> str
+    needs { std.sys.Random, std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+    let ns = svc.hall.book.space
+    db.tx<str>({ mut tx: pg.Conn =>
+        let _ = tx.simple_query("LOCK TABLE $ns.accounts IN SHARE MODE")?
+        let until = scalar(mut tx,"SELECT ceil(extract(epoch FROM expires)) FROM $ns.link_pause WHERE digest=decode($1,'hex') AND expires>now()",
+            [pause_key(cfg.oauth.secret,person)])?
+        if !until.is_empty() { return content("You can link again <t:$until:R>, at <t:$until:F>.") }
+        if !eligible { return content(cfg.pages.text.role) }
+        if svc.live.gateway.commands > 0 {
+            let _ = rows(mut tx,"UPDATE $ns.gateway_session SET commands=$2 WHERE application=$1",
+                [svc.config.application.clone(),"${svc.live.gateway.commands}"])?
+        }
+        let token = issue_link(mut tx,person)?
+        if token.is_empty() { return content("Too many links. Try again in ten minutes.") }
+        buttons(cfg.pages.text.private,[discord.Component.link("${svc.config.origin}/link/$token","Link Wynncraft")])
+    })?
+}
+
+priv fn ask_unlink(mut svc: Service, person: str, deleting: bool = false) -> str
+    needs { std.sys.Random, std.sys.Clock } fails { pg.Error } {
+    let cid = private_controls(svc.config,person) ?? return content("Linking is unavailable.")
+    let token = random_token()?
+    svc.confirmations.insert(person.clone(),Confirmation { digest: hash(token), expires: tick()+120000 })
+    if deleting {
+        let id = cid.seal(1,"forget",token) ?? return content("Try again later.")
+        let coins = std.text.ascii_lower_str(svc.config.progression.currency.get("plural") ?? "balance")
+        return buttons("Your level, $coins, looks and history are gone for good. Nothing on Discord will be deleted. You can link again after 24 hours.",
+            [discord.Component.button(id,"Delete my data for good",4,false)])
+    }
+    let id = cid.seal(1,"unlink",token) ?? return content("Try again later.")
+    let erase = cid.seal(1,"erase",token) ?? return content("Try again later.")
+    buttons("Unlink all your accounts and sign out on every device?",[
+        discord.Component.button(id,"Confirm unlink",4,false),
+        discord.Component.button(erase,"Unlink and delete my data",4,false)])
+}
+
+priv fn confirm_unlink(mut db: pg.Conn, mut svc: Service, person: str, kind: str, token: str) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } fails { pg.Error } {
+    let expired = content("That confirmation expired. Run /unlink again.")
+    let .Some(expected) = svc.confirmations.get_view(person) else { return expired }
+    if expected.expires <= tick() || !std.crypto.ct_eq(expected.digest,hash(token)) { return expired }
+    if kind=="erase" { return ask_unlink(mut svc,person,true)? }
+    if kind=="forget" {
+        let .Some(cfg) = svc.config.links else { return expired }
+        let owned = rows(mut db,"SELECT minecraft_uuid FROM linked_accounts WHERE discord_user_id=$1",[person.clone()])?
+        let deleted = forget(mut db,svc.hall.book.space,person,cfg.oauth.secret,svc.hall.roster) catch {
+            pg.Error.Server(e) if e.code=="40P01" => return content("Please try again in a moment."),
+            e => fail e,
+        }
+        let _ = svc.confirmations.remove(person)
+        if !deleted { return content(WITHDRAW_FIRST) }
+        let _ = svc.hall.presence.remove(person)
+        svc.hall.replay.lines.retain { c => c.author.discord_id != .Some(person.clone()) }
+        for line in mut svc.hall.replay.lines {
+            if line.reply.clone() is .Some(q) && q.author is .Some(a) && a.discord_id==.Some(person.clone()) { line.reply = .None }
+        }
+        svc.hall.recent.retain { r => !witnessed_by_person(r,person) && owned.find_index({ a => a[0]==r.author }).is_none() }
+        for p in mut svc.hall.peers { forget_queued(mut p,person) }
+        svc.hall.people_due = 0
+    } else {
+        let _ = svc.confirmations.remove(person)
+        if !unlink(mut db,person,svc.hall.book.space)? { return content("No account is linked.") }
+    }
+    recheck(mut db,mut svc.hall)?
+    presentations(mut db,mut svc.hall)?
+    content(if kind=="forget" { FORGOTTEN } else { "All accounts unlinked. All sessions ended." })
+}

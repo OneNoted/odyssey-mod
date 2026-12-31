@@ -1,0 +1,45 @@
+namespace hall;
+
+priv fn check_frame<T: std.Json>(json: str) fails { std.json.Bad } {
+    let frame = std.json.decode<T>(json)?
+    let encoded = std.json.encode(frame)
+    assert same_json(std.json.Value.parse(encoded)?, std.json.Value.parse(json)?)
+}
+
+test "all shared v2 frames round trip without adding fields" {
+    provide { std.sys.Host, tls.Disabled } {
+        let path = if std.sys.Fs.exists("../../protocol/v2")? { "../../protocol/v2" } else { "../protocol/v2" }
+        let count: u64 = 0
+        for file in std.sys.Fs.list(path)? {
+            if !file.name.ends_with(".json") { continue }
+            let json = std.sys.Fs.read_text("$path/${file.name}")?
+            if file.name.starts_with("client_") {
+                assert valid_client(std.json.decode<Client>(json)?)
+                check_frame<Client>(json)?
+            } else {
+                check_frame<Server>(json)?
+            }
+            count += 1
+        }
+        assert count >= 39
+    }
+}
+
+priv fn same_json(a: std.json.Value, b: std.json.Value) -> bool {
+    if a.len() != b.len() || a.kind() != b.kind() { return false }
+    if a is .Object { keys, values } {
+        for i in 0..a.len() {
+            let .Some(v) = b.get_view(keys.get(i)) else { return false }
+            if !same_json(values.get(i), v) { return false }
+        }
+        return true
+    }
+    if a is .List { items } {
+        for i in 0..a.len() {
+            let .Some(v) = b.at_view(i) else { return false }
+            if !same_json(items.get(i), v) { return false }
+        }
+        return true
+    }
+    a == b
+}

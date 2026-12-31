@@ -1,0 +1,144 @@
+namespace hall
+
+@tag("postgres")
+test "the roster can complete an approved invite but never approves or selects an applicant" {
+    provide { crypto.Unaudited, std.sys.Host, tls.Disabled } {
+        let (db, a) = test_database(review_fixture)?
+        defer { db.close() }
+        let settings = std.json.Value.parse(scalar(mut db,"SELECT document FROM application_settings")?)?
+        let r = Roster { until: std.u64.MAX }
+        let guild = Guild { uuid: HOME.clone(), prefix: "Snow" }
+        r.players.insert(FOURTH.clone(),Player { uuid: FOURTH.clone(), username: "FrostBirch", guild, rank: "RECRUIT" })
+        application_clock(mut db,settings,test_tracks(),r)?
+        assert scalar(mut db,"SELECT state FROM applications")? == "submitted"
+        let _ = review_reply(mut db,review_click(a,"override",101,override_fields("invite","Recruited in game"))?,["32"],test_tracks())?
+        let _ = rows(mut db,"UPDATE applications SET minecraft_uuid=$1::uuid,decided_at=now()-interval '16 days'",[AWAY.clone()])?
+        application_clock(mut db,settings,test_tracks(),r)?
+        assert scalar(mut db,"SELECT state FROM applications")? == "expired"
+        let _ = rows(mut db,"UPDATE applications SET minecraft_uuid=$1::uuid",[FOURTH.clone()])?
+        application_clock(mut db,settings,test_tracks(),r)?
+        application_clock(mut db,settings,test_tracks(),r)?
+        assert scalar(mut db,"SELECT state FROM applications WHERE joined_at IS NOT NULL")? == "joined"
+        assert scalar(mut db,"SELECT count(*) FROM application_events WHERE kind='roster_joined'")? == "1"
+        let _ = db.simple_query("INSERT INTO applications(discord_user_id,track,form_version,updated_at) VALUES ('12','community',1,now()-interval '8 days')")?
+        application_clock(mut db,settings,test_tracks(),r)?
+        assert scalar(mut db,"SELECT state FROM applications WHERE discord_user_id='12'")? == "expired"
+    }
+}
+
+@tag("postgres")
+test "a lost role receipt is reconciled before the old role is removed" {
+    provide { crypto.Unaudited, std.sys.Host, tls.Disabled, discord.Offline } {
+        let db = local_database()?
+        defer { db.close() }
+        let rest = test_bot()?
+        defer rest.close()
+        let submitted = review_fixture(mut db)?
+        let _ = db.simple_query("""
+            UPDATE applications SET state='joined',decided_at=now(),joined_at=now();
+            UPDATE application_settings SET document=document || '{"role_sets":[{"id":"northbound","name":"Member","add":["71"],"remove":["72"]}]}'
+            """)?
+        let settings = std.json.Value.parse(scalar(mut db,"SELECT document FROM application_settings")?)?
+        let a = application(mut db,submitted.id,test_tracks())? ?? fail NotFound {}
+        assert roles_due(a,settings) && !roles_due(submitted,settings)
+        let _ = db.simple_query("""
+            INSERT INTO application_outcomes(application_id,review_cycle,role_retry_at,role_settings_revision)
+            SELECT id,review_cycle,now()+interval '1 minute',0 FROM applications
+            """)?
+        assert !apply_roles(mut db,rest,room(),a,settings,"0")? && discord.Fake.requests().is_empty()
+        let _ = db.simple_query("UPDATE application_outcomes SET role_retry_at=now()")?
+        discord.Fake.reply(200,r#"{"user":{"id":"11","username":"River"},"roles":["72"]}"#)
+        discord.Fake.push(.LostResponse)
+        assert !apply_roles(mut db,rest,room(),a,settings,"0")?
+        let b = application(mut db,a.id,test_tracks())? ?? fail NotFound {}
+        assert b.role_grant_error.is_some() && roles_due(b,settings)
+        for _ in 0..2 { discord.Fake.reply(200,r#"{"user":{"id":"11","username":"River"},"roles":["71","72"]}"#) }
+        discord.Fake.reply(204,"")
+        assert apply_roles(mut db,rest,room(),b,settings,"0")?
+        let c = application(mut db,a.id,test_tracks())? ?? fail NotFound {}
+        let calls = discord.Fake.requests()
+        assert calls.len() == 5 && calls[1].url.ends_with("/roles/71") && calls[4].url.ends_with("/roles/72")
+        assert !roles_due(c,settings) && c.role_grant_error.is_none()
+    }
+}
+
+@tag("postgres")
+test "a lost private notice is recovered and closed once without disclosing the staff note" {
+    provide { crypto.Unaudited, std.sys.Host, tls.Disabled, discord.Offline } {
+        let db = local_database()?
+        defer { db.close() }
+        let rest = test_bot()?
+        defer rest.close()
+        let submitted = review_fixture(mut db)?
+        let _ = db.simple_query("UPDATE applications SET state='declined',decline_note='Private reason',applicant_thread_id='50',decided_at=now()")?
+        let a = application(mut db,submitted.id,test_tracks())? ?? fail NotFound {}
+        let notice = private_notice(a) ?? fail NotFound {}
+        assert !notice.body.contains("Private reason")
+        let world = ApplicationWorld { guild: "60", bot: "90" }
+        provide { ApplicationQueue(a,"0",notice) } {
+            let job = BotQueue.claim(mut db,120)? ?? fail NotFound {}
+            discord.Fake.push(.Accept)
+            assert send_bot(rest,"90",job,BotQueue.render(mut db,job)?) is .Delivered("1")
+            let _ = db.simple_query("UPDATE application_reminders SET sent_at=now()-interval '3 minutes'")?
+            discord.Fake.reply(200,"[{\"id\":\"1\",\"author\":{\"id\":\"90\"},\"channel_id\":\"50\",\"nonce\":\"${job.nonce}\"}]")
+            discord.Fake.reply(200,"{}")
+            discord.Fake.reply(200,"{}")
+            assert outcome_posts(mut db,rest,world,a,"0")?
+            BotQueue.record(mut db,job,.Rejected)?
+        }
+        let b = application(mut db,a.id,test_tracks())? ?? fail NotFound {}
+        assert outcome_posts(mut db,rest,world,b,"0")?
+        assert b.threads_closed && discord.Fake.accepted() == 1 && discord.Fake.requests().len() == 4
+        assert scalar(mut db,"SELECT posted_message_id FROM application_reminders WHERE delivered")? == "1"
+    }
+}
+
+@tag("postgres")
+test "a partial reopen keeps the last closure until both threads unlock" {
+    provide { crypto.Unaudited, std.sys.Host, tls.Disabled, discord.Offline } {
+        let db = local_database()?
+        defer { db.close() }
+        let rest = test_bot()?
+        defer rest.close()
+        let submitted = review_fixture(mut db)?
+        let _ = db.simple_query("""
+            UPDATE applications SET applicant_thread_id='50',review_cycle=1,closed_cycle=0,closed_state='declined',threads_closed=true
+            """)?
+        let a = application(mut db,submitted.id,test_tracks())? ?? fail NotFound {}
+        discord.Fake.reply(200,"{}")
+        discord.Fake.reply(403,r#"{"code":50013}"#)
+        let first: Option<()> = try set_threads(mut db,rest,a,false)
+        let b = application(mut db,a.id,test_tracks())? ?? fail NotFound {}
+        assert first.is_none() && b.closed_state==.Some("declined") && b.closed_cycle==.Some(0)
+        discord.Fake.reply(200,"{}")
+        discord.Fake.reply(200,"{}")
+        set_threads(mut db,rest,b,false)?
+        let c = application(mut db,a.id,test_tracks())? ?? fail NotFound {}
+        assert !c.threads_closed && c.closed_state.is_none() && c.closed_cycle.is_none()
+    }
+}
+
+@tag("postgres")
+test "a deleted handoff cannot block the welcome and thread closure" {
+    provide { crypto.Unaudited, std.sys.Host, tls.Disabled, discord.Offline } {
+        let db = local_database()?
+        defer { db.close() }
+        let rest = test_bot()?
+        defer rest.close()
+        let submitted = review_fixture(mut db)?
+        let _ = db.simple_query("""
+            UPDATE applications SET state='joined',decided_at=now(),joined_at=now(),applicant_thread_id='50',invite_sent_by='32',invite_sent_at=now();
+            INSERT INTO application_outcomes(application_id,review_cycle,invite_message_id) SELECT id,review_cycle,'61' FROM applications
+            """)?
+        let a = application(mut db,submitted.id,test_tracks())? ?? fail NotFound {}
+        let world = ApplicationWorld { guild: "60", bot: "90" }
+        discord.Fake.reply(404,r#"{"code":10008}"#)
+        discord.Fake.push(.Accept)
+        discord.Fake.reply(200,"{}")
+        discord.Fake.reply(200,"{}")
+        assert outcome_posts(mut db,rest,world,a,"0")?
+        let b = application(mut db,a.id,test_tracks())? ?? fail NotFound {}
+        assert b.threads_closed && b.delivered_revision==b.revision && b.invite_confirmed
+        assert discord.Fake.requests()[1].body is .Json { data } && data.contains("Welcome aboard!")
+    }
+}

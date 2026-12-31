@@ -1,0 +1,166 @@
+namespace hall
+
+@derive(std.Json)
+priv struct Track {
+    name: str, prefix: str = "", color: str, icon: str, description: str, welcome: str,
+}
+
+@derive(std.Json)
+priv struct GuildApplication {
+    route: Track,
+    id: str, discord_user_id: str, track: str, form_version: u64, form: Form, state: str,
+    revision: u64, review_cycle: u64, applicant_thread_id: Option<str>, status_message_id: Option<str>, staff_channel_id: Option<str>,
+    lane: Option<str>, submitted: u64, decided: u64, now: u64, up: u64, down: u64,
+    minecraft_uuid: Option<str>, updated: u64, invited: u64, roles_applied_at: Option<str>, invite_sent_by: Option<str>,
+    invite_message_id: Option<str>, invite_confirmed: bool, delivered_revision: u64, closed_state: Option<str>, closed_cycle: Option<u64>,
+    minecraft_username: Option<str>, member_display_name: Option<str>, member_avatar: Option<str>, member_left: bool,
+    member_joined_at: Option<i64>, background_message_id: Option<str>,
+    staff_message_id: Option<str>, staff_thread_id: Option<str>, decided_by: Option<str>,
+    decline_note: Option<str>, decline_reason: Option<str>, decline_shared: bool, role_grant_error: Option<str>,
+    player_card_filename: Option<str>, player_card_attachment: Option<str>, profile: Option<std.json.Value>,
+    private_nonce: Option<str>, private_parent: Option<str>, staff_nonce: Option<str>, created_ms: i64, pending_ms: i64,
+    status_content: Option<std.json.Value>, queue_position: Option<u64>, staff_rendered_revision: u64, applicant_rendered_revision: u64,
+    answer_posts: Vec<AnswerPost>, applicant_answer_posts: Vec<AnswerPost>, threads_closed: bool, refresh_due: bool,
+    answers: Map<str,FormAnswer>, input_answers: Option<Map<str,FormAnswer>>, input_revision: u64,
+    input_picks: Map<str,str>,
+}
+
+priv fn accepting(settings: std.json.Value, track: str) -> bool {
+    let channels = field(settings,"channels")
+    let apply = string(channels,"apply_channel")
+    let review = string(channels,"review_channel")
+    snowflake(apply) && snowflake(review) && apply != review &&
+        (field(field(field(settings,"tracks"),track),"open").as_bool() ?? false)
+}
+
+priv fn start_application(mut db: pg.Conn, track: str, person: str, settings: std.json.Value) -> str
+    needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+    let version = field(field(field(settings,"tracks"),track),"form_version")
+    let _ = rows(mut db,"""
+        WITH created AS (
+            INSERT INTO applications(track,form_version,discord_user_id)
+            SELECT track,version,$1 FROM application_forms
+            WHERE track=$2 AND ($3='null' OR version::text=$3)
+            ORDER BY version DESC LIMIT 1 ON CONFLICT DO NOTHING RETURNING *
+        )
+        INSERT INTO application_events(application_id,kind,actor_id,data)
+        SELECT id,'draft_created',$1,jsonb_build_object('track',track,'version',form_version,
+            'revision',revision,'state',state,'lane',lane) FROM created
+        RETURNING pg_notify('application_changed',application_id::text)
+        """,[person.clone(),track.clone(),version.encode()])?
+    scalar(mut db,"""
+        SELECT id FROM applications WHERE discord_user_id=$1 AND track=$2
+        AND state IN ('draft','submitted','queued','accepted','invited')
+        """,[person.clone(),track.clone()])?
+}
+
+priv fn application(mut db: pg.Conn, id: str, tracks: Map<str,Track>) -> Option<GuildApplication>
+    needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+    let _ = std.Uuid.parse(id) ?? return .None
+    let row = scalar(mut db,"""
+        SELECT to_jsonb(a) || jsonb_build_object('form',f.definition,'route',$2::jsonb->a.track,
+            'updated',floor(extract(epoch FROM a.updated_at))::bigint,'invited',coalesce(floor(extract(epoch FROM invite_sent_at))::bigint,0),
+            'invite_message_id',o.invite_message_id,'invite_confirmed',coalesce(o.invite_confirmed,false),
+            'created_ms',floor(extract(epoch FROM a.created_at)*1000)::bigint,
+            'pending_ms',floor(extract(epoch FROM coalesce(staff_pending_since,a.created_at))*1000)::bigint,
+            'refresh_due',coalesce(staff_refresh_at<=now(),false),
+            'submitted',COALESCE(floor(extract(epoch FROM submitted_at))::bigint,0),
+            'decided',COALESCE(floor(extract(epoch FROM decided_at))::bigint,0),
+            'now',floor(extract(epoch FROM now()))::bigint,
+            'up',(SELECT count(*) FROM application_votes WHERE application_id=a.id AND vote='up'),
+            'down',(SELECT count(*) FROM application_votes WHERE application_id=a.id AND vote='down'),
+            'answers',COALESCE((SELECT jsonb_object_agg(question_key,value) FROM application_answers WHERE application_id=a.id),'{}'))
+        FROM applications a JOIN application_forms f ON (f.track,f.version)=(a.track,a.form_version)
+        LEFT JOIN application_outcomes o ON (o.application_id,o.review_cycle)=(a.id,a.review_cycle)
+        WHERE a.id=$1::uuid FOR UPDATE OF a
+        """,[id.clone(),std.json.encode(tracks)])?
+    let a = std.json.decode<GuildApplication>(row) ?? return .None
+    if anonymous_id(a.discord_user_id) || !valid_form(a.form) { return .None }
+    .Some(a)
+}
+
+priv fn application_event(mut db: pg.Conn, a: GuildApplication, kind: str, data: str, actor: str, interaction: str)
+    needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+    let _ = rows(mut db,"""
+        INSERT INTO application_events(application_id,kind,actor_id,data)
+        SELECT id,$2,NULLIF($3,''),$4::jsonb || jsonb_build_object('revision',revision,'review_cycle',review_cycle,
+            'state',state,'lane',lane,'interaction',$5::text) FROM applications WHERE id=$1::uuid
+        RETURNING pg_notify('application_changed',application_id::text)
+        """,[a.id.clone(),kind.clone(),actor.clone(),data.clone(),interaction.clone()])?
+}
+
+priv fn save_choices(mut db: pg.Conn, a: GuildApplication, values: Map<str,FormAnswer>, picks: Map<str,str>)
+    needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+    let _ = rows(mut db,"""
+        UPDATE applications SET input_answers=$2::jsonb,input_picks=$3::jsonb,input_revision=input_revision+1,
+            updated_at=CASE WHEN state='draft' THEN now() ELSE updated_at END WHERE id=$1::uuid
+        """,[a.id.clone(),std.json.encode(values),std.json.encode(picks)])?
+}
+
+priv fn save_application(mut db: pg.Conn, a: GuildApplication, values: Map<str,FormAnswer>, keys: Vec<str>,
+    send: bool, interaction: str) needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+    let data = "{\"keys\":${std.json.encode(keys)}"
+    if send { data.push(",\"answers\":${std.json.encode(values)}") }
+    if a.state == "submitted" {
+        let changes: Vec<str> = []
+        for p in a.form.pages {
+            for q in p.questions {
+                let old = a.answers.lookup(q.key)
+                let next = values.lookup(q.key)
+                if old != next {
+                    changes.push("${std.json.encode(q.key)}:{\"old\":${std.json.encode(old)},\"new\":${std.json.encode(next)}}")
+                }
+            }
+        }
+        data.push(",\"changes\":{${std.text.join(changes,",")}}")
+    }
+    data.push("}")
+    let _ = rows(mut db,"""
+        WITH input AS (SELECT * FROM jsonb_each($2::jsonb)),
+        removed AS (DELETE FROM application_answers WHERE application_id=$1::uuid AND question_key NOT IN (SELECT key FROM input)),
+        written AS (
+            INSERT INTO application_answers(application_id,question_key,value)
+            SELECT $1::uuid,key,value FROM input ON CONFLICT(application_id,question_key)
+            DO UPDATE SET value=excluded.value,updated_at=now() WHERE application_answers.value<>excluded.value
+        ), player AS (SELECT $2::jsonb #>> '{ign,text}' AS name)
+        UPDATE applications SET revision=revision+1,updated_at=now(),
+            input_answers=NULL,input_revision=input_revision+1,
+            state=CASE WHEN $3::bool THEN 'submitted' ELSE state END,
+            submitted_at=CASE WHEN $3::bool THEN now() ELSE submitted_at END,
+            minecraft_username=name,minecraft_uuid=CASE WHEN minecraft_username=name THEN minecraft_uuid END,
+            profile=CASE WHEN minecraft_username=name AND (NOT $3 OR profile_fetched_at>now()-interval '10 minutes') THEN profile END,
+            profile_fetched_at=CASE WHEN minecraft_username=name AND (NOT $3 OR profile_fetched_at>now()-interval '10 minutes') THEN profile_fetched_at END
+        FROM player WHERE id=$1::uuid
+        """,[a.id.clone(),std.json.encode(values),"$send"])?
+    application_event(mut db,a,if send { "submitted" } else { "page_saved" },data,a.discord_user_id,interaction)?
+}
+
+priv fn upgrade_draft(mut db: pg.Conn, mut a: GuildApplication, settings: std.json.Value) -> bool
+    needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+    let version = field(field(field(settings,"tracks"),a.track),"form_version")
+    let forms = rows(mut db,"""
+        SELECT version,definition FROM application_forms WHERE track=$1 AND ($2='null' OR version::text=$2)
+        ORDER BY version DESC LIMIT 1
+        """,[a.track.clone(),version.encode()])?
+    if forms.is_empty() { return false }
+    let form = std.json.decode<Form>(forms[0][1]) ?? return false
+    if !valid_form(form) || !single_popup(form) { return false }
+    let saved = a.input_answers.clone() ?? a.answers.clone()
+    let kept: Map<str,FormAnswer> = Map.new()
+    for page in form.pages {
+        for q in page.questions {
+            let v = saved.get(q.key) ?? continue
+            if accepts(q,v) { kept.insert(q.key.clone(),v) }
+        }
+    }
+    let _ = check_answers(form,mut kept)
+    let _ = rows(mut db,"""
+        WITH removed AS (DELETE FROM application_answers WHERE application_id=$1::uuid AND NOT ($3::jsonb ? question_key))
+        UPDATE applications SET form_version=$2::int,input_answers=$3::jsonb,input_picks='{}',input_revision=input_revision+1,
+            revision=revision+1,updated_at=now() WHERE id=$1::uuid AND state='draft'
+        """,[a.id.clone(),forms[0][0].clone(),std.json.encode(kept)])?
+    a.form = form
+    a.input_answers = .Some(kept)
+    a.input_revision += 1
+    true
+}

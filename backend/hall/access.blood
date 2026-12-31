@@ -1,0 +1,181 @@
+namespace hall;
+
+priv struct Peer {
+    number: u64,
+    digest: str,
+    account: Account,
+    guild: str,
+    map_guild: Option<str> = .None,
+    version: str,
+    v3: bool = false,
+    floor: u64 = 0,
+    guild_floor: u64 = 0,
+    admitted: i64 = 0,
+    entered: str = "",
+    visitor: str = "",
+    steps: Vec<Step> = [],
+    people_hash: str = "",
+    hello: bool = false,
+    access: RoomAccess = RoomAccess {},
+    caps: Vec<str> = [],
+    active: bool = false,
+    epoch: u64 = 0,
+    close: u16 = 0,
+    tx: std.bytes.Bytes = std.bytes.Bytes.new(),
+}
+
+priv enum Action {
+    ReadDiscord,
+    ReadGame(str),
+    Report { guild: str, support: u8 },
+}
+
+priv fn supports(caps: Vec<str>, level: u8) -> bool {
+    level == 0 || (caps.contains("guild_events") && (level == 1 || caps.contains("guild_management_events")))
+}
+
+priv fn allows(roster: Roster, peer: Peer, action: Action, now: u64) -> bool {
+    if peer.close != 0 || now >= roster.until || peer.account.person.is_empty() { return false }
+    if peer.v3 {
+        if !(action is .Report { .. }) || peer.access.state != "member" { return false }
+    }
+    let .Some(player) = roster.players.get_view(peer.account.uuid) else { return false }
+    if player.guild.uuid != peer.guild { return false }
+    match action {
+        .ReadDiscord => true,
+        .ReadGame(origin) => roster.guilds.contains(origin) && origin != peer.guild,
+        .Report { guild, support } => peer.active && player.guild.uuid == guild && (peer.v3 || supports(peer.caps,support)),
+    }
+}
+
+priv fn ranked(room: Room, roles: Vec<str>) -> bool {
+    for id in roles { if room.roles.contains(id) { return true } }
+    false
+}
+
+priv fn guest_role(room: Room, roles: Vec<str>) -> bool {
+    for id in roles { if id != room.guild && room.guest_roles.contains(id) { return true } }
+    false
+}
+
+priv fn link_roles(room: Room) -> Vec<str> {
+    let list = room.roles.clone()
+    list.append_cloned(room.guest_roles)
+    list
+}
+
+priv fn may_publish(room: Room, msg: Incoming, member: Member) -> bool {
+    if msg.bot || msg.webhook || msg.location.channel_id != room.channel || msg.location.guild_id != room.guild
+        || !snowflake(msg.location.message_id) || !snowflake(msg.person) { return false }
+    let speakers = room.speakers ?? room.roles.clone()
+    for id in member.roles { if speakers.contains(id) { return true } }
+    false
+}
+
+priv const SESSION_CHECKS: str = """
+    SELECT n,split_part(credentials,':',2)::uuid AS account,split_part(credentials,':',3)='*' AS v3,
+      CASE WHEN r.token_hash IS NOT NULL THEN r.expires_at<=now() OR r.minecraft_uuid::text<>split_part(credentials,':',2)
+        ELSE s.revoked_at IS NOT NULL OR s.expires_at<=now()
+          OR s.minecraft_uuid::text IS DISTINCT FROM split_part(credentials,':',2)
+          OR (split_part(credentials,':',3)<>'*' AND l.discord_user_id IS DISTINCT FROM split_part(credentials,':',3))
+        END AS revoked
+    FROM string_to_table($1,',') WITH ORDINALITY AS peer(credentials,n)
+    LEFT JOIN minecraft_sessions s ON s.token_hash=decode(split_part(credentials,':',1),'hex')
+    LEFT JOIN identity_links l ON l.minecraft_uuid=s.minecraft_uuid
+    LEFT JOIN room_tokens r ON split_part(credentials,':',3)='*' AND r.token_hash=decode(split_part(credentials,':',1),'hex')
+    """
+
+priv const REVOKED: str = "SELECT string_agg(n::text,',') FROM ($SESSION_CHECKS) AS checks WHERE revoked"
+
+priv fn credentials(h: Hall) -> str {
+    let list = h.peers.map { p =>
+        let id = if p.v3 { "*" } else { p.account.person.clone() }
+        "${p.digest}:${p.account.uuid}:$id"
+    }
+    std.text.join(list,",")
+}
+
+priv fn enforce(mut hall: Hall, revoked: str, now: u64) fails { pg.Error } {
+    if !revoked.is_empty() {
+        for index in revoked.split(",") {
+            let n = std.num.parse_u64(index) ?? fail .Codec("peer")
+            if n == 0 || n > hall.peers.len() { fail .Codec("peer") }
+            if hall.peers[n-1].close == 0 { hall.peers[n-1].close = 4401 }
+        }
+    }
+    for p in mut hall.peers {
+        if p.close == 0 && !p.v3 && !allows(hall.roster,p,.ReadDiscord,now) { p.close = 1013 }
+        if p.close != 0 { p.tx.clear() }
+    }
+}
+
+priv fn recheck(mut db: pg.Conn, mut hall: Hall)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { pg.Error } {
+    if hall.peers.is_empty() { return }
+    let revoked = scalar(mut db,REVOKED,[credentials(hall)])?
+    enforce(mut hall,revoked,tick())?
+}
+
+priv const TX_LIMIT: u64 = 1048576
+
+priv fn frame_size(text: str) -> u64 {
+    text.len() + (if text.len()<126 { 2u64 } else if text.len()<=65535 { 4u64 } else { 10u64 })
+}
+
+priv fn send(mut peer: Peer, text: str) {
+    if peer.close != 0 { return }
+    if text.len() > (if peer.v3 { 65536u64 } else { 8192u64 }) || peer.tx.len() + frame_size(text) > TX_LIMIT {
+        peer.close = 1013
+        return
+    }
+    http.ws_encode_frame_into(mut peer.tx,true,1,text,.None)
+}
+
+priv struct Chat {
+    id: str,
+    origin: Option<Guild> = .None,
+    author: Author,
+    text: str,
+    sent: str,
+    location: Option<Location> = .None,
+    reply: Option<Reply> = .None,
+}
+
+priv fn render(chat: Chat, caps: Vec<str>) -> str {
+    let links = caps.contains("discord_links")
+    let target: Option<Reply> = .None
+    if caps.contains("chat_replies") && chat.reply is .Some(r) {
+        let reply = r.clone()
+        if !links { reply.discord_message = .None }
+        target = .Some(reply)
+    }
+    let link: Option<Location> = if links { chat.location.clone() } else { .None }
+    let text = chat.text.clone()
+    loop {
+        let frame = Server.Chat { v: 2, event_id: chat.id.clone(), source: if chat.origin.is_some() { "wynn" } else { "discord" },
+            author: chat.author.clone(), content: text.clone(), sent_at: chat.sent.clone(),
+            origin_guild: chat.origin.clone(), discord_message: link.clone(), reply: target.clone() }
+        let json = std.json.encode(frame)
+        if json.len() <= 8192 || text.is_empty() { return json }
+        if target is .Some(r) {
+            if r.content is .Some(full) && full.char_count() > 80 {
+                let brief = r.clone()
+                brief.content = .Some(bounded(full,80,1))
+                target = .Some(brief)
+            } else { target = if r.source.is_some() { .Some(Reply {}) } else { .None } }
+        } else if link.is_some() { link = .None }
+        else { text = text[0..text.floor_char_boundary(std.num.min(text.len()-1, text.len()*9/10))].clone() }
+    }
+}
+
+priv fn publish(mut hall: Hall, chat: Chat, now: u64) {
+    let action: Action = if chat.origin is .Some(g) { .ReadGame(g.uuid.clone()) } else { .ReadDiscord }
+    let frames: Vec<str> = ["","","",""]
+    for peer in mut hall.peers {
+        if !allows(hall.roster,peer,action,now) { continue }
+        let variant: u64 = if peer.caps.contains("discord_links") { 1 } else { 0 }
+        if chat.reply.is_some() && peer.caps.contains("chat_replies") { variant += 2 }
+        if frames[variant].is_empty() { frames[variant] = render(chat,peer.caps) }
+        send(mut peer,frames[variant])
+    }
+}

@@ -1,0 +1,126 @@
+namespace hall
+
+@derive(std.Json)
+priv struct Reading {
+    account: str, home: str, joined: i64, hidden: bool, admitted: i64 = 0, invited: bool = false, stats: Map<str,i64> = Map.new(),
+}
+
+priv fn measure(mut r: Reading, key: str, value: std.json.Value) {
+    let n = value.as_i64() ?? return
+    if n >= 0 { r.stats.insert(key.clone(),n) }
+}
+
+priv fn reading(p: Profile, uuid: str, home: str, joined: i64) -> Reading {
+    let r = Reading { account: uuid.clone(), home: home.clone(), joined, hidden: p.globalData.is_none() }
+    if p.contributed is .Some(xp) { measure(mut r,"guild_xp",xp) }
+    if p.restrictions is .Some(flags) {
+        for key in ["mainAccess","main_access"] {
+            if flags.get_view(key) is .Some(flag) && (flag.as_bool() ?? true) { r.hidden = true }
+        }
+    }
+    if !r.hidden && p.globalData is .Some(data) {
+        measure(mut r,"raid",field(field(data,"currentGuildRaids"),"total"))
+        measure(mut r,"dungeon",field(field(data,"dungeons"),"total"))
+        for (key,name) in [("war","wars"),("world","worldEvents"),("lootrun","lootruns"),("cave","caves"),("quest","completedQuests")] {
+            measure(mut r,key,field(data,name))
+        }
+    }
+    r
+}
+
+priv fn install_progression(mut db: pg.Conn, ns: str) needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+    let _ = db.simple_query("""
+        CREATE TABLE IF NOT EXISTS $ns.raid_counter(
+            guild text, home uuid, high bigint NOT NULL, seen timestamptz NOT NULL, PRIMARY KEY(guild,home));
+        CREATE TABLE IF NOT EXISTS $ns.raid_gain(
+            guild text, home uuid, seen timestamptz, since timestamptz NOT NULL, amount bigint NOT NULL CHECK(amount>0),
+            for_guild boolean NOT NULL, guild_day date, PRIMARY KEY(guild,seen,home));
+        CREATE TABLE IF NOT EXISTS $ns.counter(
+            guild text, account uuid, home uuid, joined bigint, kind text,
+            high bigint NOT NULL, seen timestamptz NOT NULL,
+            PRIMARY KEY(guild,account,home,joined,kind));
+        CREATE TABLE IF NOT EXISTS $ns.gain(
+            id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+            guild text NOT NULL, account uuid NOT NULL, home uuid NOT NULL, joined bigint NOT NULL,
+            person text, kind text NOT NULL, amount bigint NOT NULL CHECK(amount>0),
+            since timestamptz NOT NULL, seen timestamptz NOT NULL CHECK(seen>since),
+            UNIQUE(guild,account,home,joined,kind,seen));
+        ALTER TABLE $ns.gain ADD COLUMN IF NOT EXISTS covered bigint NOT NULL DEFAULT 0;
+        CREATE INDEX IF NOT EXISTS gain_time ON $ns.gain(guild,seen);
+        """)?
+}
+
+priv fn record_roster(mut db: pg.Conn, b: Book, roster: Roster) -> Set<str>
+    needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+    let ns = b.space
+    let enabled = one(b.doc.root,"record") == "on"
+    let batch: Vec<Reading> = []
+    for r in roster.readings {
+        if enabled && (roster.players.contains(r.account) || r.home==OUTSIDE) && r.joined > 0 { batch.push(r.clone()) }
+        else if r.hidden {
+            let redacted = r.clone()
+            redacted.stats.clear()
+            batch.push(move redacted)
+        }
+    }
+    if batch.is_empty() && (!enabled || roster.raids.is_empty()) { return Set.new() }
+    let levels = one(b.doc.root,"levels") == "on"
+    let gains = rows(mut db,"""
+        WITH homes AS (
+            INSERT INTO $ns.raid_counter AS r(guild,home,high,seen)
+            SELECT $2,key::uuid,value::bigint,$3::timestamptz FROM jsonb_each_text($9::jsonb) ORDER BY key
+            ON CONFLICT(guild,home) DO UPDATE SET high=greatest(r.high,excluded.high),seen=excluded.seen
+            WHERE r.seen<excluded.seen RETURNING new.*,old.high AS previous,old.seen AS since
+        ), raids AS (
+            INSERT INTO $ns.raid_gain(guild,home,seen,since,amount,for_guild)
+            SELECT guild,home,seen,since,high-previous,
+              $8::bool AND NOT EXISTS(SELECT FROM $ns.history WHERE guild=$2 AND key LIKE 'guild_quest/%' AND changed>since)
+            FROM homes WHERE high>previous AND NOT EXISTS(
+              SELECT FROM $ns.history WHERE guild=$2 AND key LIKE 'record/%' AND changed>since)
+        ), sample AS (
+            SELECT * FROM jsonb_to_recordset($1::jsonb)
+              AS s(account uuid, home uuid, joined bigint, hidden boolean, admitted bigint, invited boolean, stats jsonb)
+        ), forget_counters AS (
+            DELETE FROM $ns.counter c USING sample s WHERE s.hidden AND c.guild=$2
+              AND c.account=s.account AND c.kind!='guild_xp' AND c.seen<$3::timestamptz
+        ), forget_gains AS (
+            DELETE FROM $ns.gain g USING sample s WHERE s.hidden AND g.guild=$2
+              AND g.account=s.account AND g.kind!='guild_xp' AND g.seen<$3::timestamptz
+        ), changed AS (
+            INSERT INTO $ns.counter AS c(guild,account,home,joined,kind,high,seen)
+            SELECT $2,account,home,joined,key,value::bigint,$3::timestamptz
+              FROM sample, jsonb_each_text(stats) ORDER BY account,key
+            ON CONFLICT(guild,account,home,joined,kind) DO UPDATE
+              SET high=greatest(c.high,excluded.high), seen=excluded.seen
+              WHERE c.seen<excluded.seen
+            RETURNING new.*, old.high AS previous, old.seen AS since
+        )
+        INSERT INTO $ns.gain(guild,account,home,joined,person,kind,amount,since,seen,version,pending,for_cards,for_events,for_weekly,for_guild,covered)
+        SELECT guild,account,home,joined,discord_user_id,kind,high-previous,since,seen,
+          CASE WHEN earn THEN (SELECT version FROM $ns.rules WHERE guild=$2
+            AND starts<=($3::timestamptz AT TIME ZONE 'UTC')::date ORDER BY version DESC LIMIT 1) END,
+          earn AND discord_user_id IS NOT NULL,deal,participate AND (home!='$OUTSIDE' OR invited),weekly,shared,
+          CASE WHEN kind IN ('raid','war','world') AND discord_user_id IS NOT NULL THEN
+            least(high-previous,coalesce((SELECT sum(units) FROM (
+              SELECT max(g.amount-g.covered) AS units FROM $ns.gain g
+              WHERE g.guild=$2 AND g.person=discord_user_id AND g.kind=c.kind
+                AND g.seen>c.since AND g.seen<c.seen GROUP BY g.seen
+            ) earlier),0)) ELSE 0 END
+          FROM changed c JOIN sample USING(account,home,joined) LEFT JOIN linked_accounts ON minecraft_uuid=account AND linked_at<=since
+          CROSS JOIN LATERAL (
+            SELECT $4::bool AND count(*) FILTER(WHERE key LIKE 'levels/%')=0 AS earn,
+              $5::bool AND count(*) FILTER(WHERE key LIKE 'cards/%')=0 AS deal,
+              $6::bool AND count(*) FILTER(WHERE key LIKE 'events/%')=0 AS participate,
+              $7::bool AND count(*) FILTER(WHERE key LIKE 'weekly/%')=0 AS weekly,
+              $8::bool AND count(*) FILTER(WHERE key LIKE 'guild_quest/%')=0 AS shared
+            FROM $ns.history WHERE guild=$2 AND changed>since
+            HAVING count(*) FILTER(WHERE key LIKE 'record/%')=0
+          ) switches WHERE high>previous AND since>=to_timestamp(admitted/1e9)
+        RETURNING person
+        """,[std.json.encode(batch),b.guild.clone(),roster.refreshed_at.clone(),"$levels","${one(b.doc.root,"cards") == "on"}",
+            "${one(b.doc.root,"events") == "on"}","${one(b.doc.root,"weekly") == "on"}","${one(b.doc.root,"guild_quest")=="on"}",
+            if enabled { std.json.encode(roster.raids) } else { "{}" }])?
+    let changed: Set<str> = Set.new()
+    for row in gains { let _ = changed.insert(row[0].clone()) }
+    changed
+}

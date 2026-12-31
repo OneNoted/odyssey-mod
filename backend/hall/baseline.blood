@@ -1,0 +1,93 @@
+namespace hall
+
+priv fn baseline_layout(mut db: pg.Conn) -> bool needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+    let layout = scalar(mut db,"""
+        SELECT encode(sha256(convert_to(string_agg(t || ':' || attname || ':' || format_type(atttypid,atttypmod) || ':' || attnotnull::text,
+            ',' ORDER BY t COLLATE "C", attnum),'UTF8')),'hex')
+        FROM unnest(ARRAY['application_answers','application_events','application_form_drafts','application_forms',
+            'application_outcomes','application_page_inputs','application_panels','application_reminders','application_review_inputs',
+            'application_settings','application_votes','applications','audit_attachment_cache','audit_log_events','audit_log_settings',
+            'audit_member_cache','audit_message_cache','automation_messages','bridge_event_observers','bridge_events','bridge_webhooks',
+            'guild_activity','identity_links','link_attempts','minecraft_auth_challenges','minecraft_sessions','prune_access','role_panels',
+            'territory_alert_mentions','territory_ffa','territory_guild_colors','territory_list_watermark','territory_owners',
+            'territory_transitions','territory_war_estimates']) t
+        JOIN pg_attribute ON attrelid=to_regclass(t) AND attnum>0 AND NOT attisdropped
+        """)?
+    layout == "f3a3c34ede914563b154df001dcc72366661a41e50b8fb476b8654b8304a265c"
+}
+
+priv fn empty_schema(mut db: pg.Conn) -> bool needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+    scalar(mut db,"SELECT 1 FROM pg_class WHERE relnamespace=current_schema()::regnamespace LIMIT 1")? == ""
+}
+
+priv fn prepare_database(mut db: pg.Conn, path: str, cfg: Config, check: bool = false) -> bool
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+    if check { let _ = db.simple_query("SET default_transaction_read_only=on")? }
+    if scalar(mut db,"SELECT to_regclass('_sqlx_migrations')")? != "" {
+        if !known_schema(mut db)? || !baseline_layout(mut db)? { fail .Config("schema") }
+        return true
+    }
+    let sql = if scalar(mut db,"SELECT to_regclass('bridge_events')")? == "" { std.sys.Fs.read_text(path) ?? fail pg.Error.Config("missing baseline") } else { "" }
+    if check {
+        if !(empty_schema(mut db)? && !sql.is_empty()) && !baseline_layout(mut db)? { fail .Config("schema") }
+        return false
+    }
+    let _ = db.tx<bool>({ mut tx: pg.Conn =>
+        let _ = tx.simple_query("SELECT pg_advisory_xact_lock(7633174703761304685)")?
+        if !sql.is_empty() && empty_schema(mut tx)? {
+            let _ = tx.simple_query(sql)?
+        }
+        if !baseline_layout(mut tx)? { fail pg.Error.Config("schema") }
+        seed_applications(mut tx,cfg)?
+        true
+    })?
+    false
+}
+
+priv fn seed_applications(mut db: pg.Conn, cfg: Config) needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+    let _ = rows(mut db,"""
+        WITH tracks AS (
+            SELECT key AS track,CASE WHEN value->>'prefix'='' THEN 'accepted' ELSE 'joined' END AS grant_at,
+                (SELECT max(version) FROM application_forms WHERE track=key) AS version
+            FROM jsonb_each($1::jsonb)
+        ), forms AS (
+            INSERT INTO application_forms(track,version,definition)
+            SELECT track,1,'{"pages":[{"title":"About you","questions":[
+                {"key":"ign","label":"Minecraft username","required":true,"kind":{"short_text":{"min":3,"max":16}}},
+                {"key":"timezone","label":"Time zone","required":true,"kind":{"short_text":{"min":1,"max":100}}},
+                {"key":"why","label":"Why do you want to join?","required":true,"kind":{"paragraph":{"min":1,"max":4000}}}
+            ]}]}'::jsonb FROM tracks WHERE version IS NULL
+        )
+        INSERT INTO application_settings AS s(document)
+        SELECT '{"combat_level_hint":80,"draft_expiry":[604800,0],"accepted_expiry":[1209600,0],
+            "queue":{"mode":"auto","capacity_override":null},"staff_roles":{},"channels":{},"role_sets":[],"reminders":{}}'::jsonb
+            || jsonb_build_object('tracks',coalesce(jsonb_object_agg(track,jsonb_build_object(
+                'open',false,'role_set',null,'role_set_when',grant_at,'form_version',coalesce(version,1),'rules','{}'::jsonb)),'{}'))
+        FROM tracks
+        ON CONFLICT(singleton) DO UPDATE SET revision=s.revision+1,updated_at=now(),
+            document=jsonb_set(s.document,'{tracks}',(excluded.document->'tracks') || (s.document->'tracks'))
+        WHERE NOT (s.document->'tracks' ?& ARRAY(SELECT track FROM tracks))
+        """,[std.json.encode(cfg.tracks)])?
+}
+
+priv fn check_installation(mut db: pg.Conn, cfg: Config, mut issues: Vec<str>)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+    if scalar(mut db,"""
+        SELECT 1 WHERE has_database_privilege(current_database(),'CREATE')
+        AND coalesce(has_schema_privilege(to_regnamespace('hall'),'CREATE') AND has_schema_privilege(to_regnamespace('hall'),'USAGE'),true)
+        """)? != "1" {
+        issues.push("The database role needs CREATE on the database and CREATE and USAGE on the hall schema if present.")
+    }
+    if cfg.panel is .Some(panel) && (cfg.rust_schema || (scalar(mut db,"SELECT to_regclass('role_panels')")? != ""
+        && scalar(mut db,"SELECT 1 FROM role_panels LIMIT 1")? == "1")) && !snowflake(published_panel(mut db,panel,false)?) {
+        issues.push("HALL_PANEL does not match the verified role panel.")
+    }
+    if !cfg.terrain.is_empty() {
+        for (name,_,_,width) in terrain_tiles() {
+            if read_tile(cfg.terrain,name,width).is_none() {
+                issues.push("HALL_TERRAIN cannot load map-$name.png.")
+                break
+            }
+        }
+    }
+}

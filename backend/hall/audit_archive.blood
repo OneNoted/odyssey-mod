@@ -1,0 +1,120 @@
+namespace hall
+
+priv const FILE_CAP: u64 = 8*1024*1024
+priv const MESSAGE_CAP: u64 = 20*1024*1024
+priv const ARCHIVE_CAP: u64 = 512*1024*1024
+
+priv fn audit_file_type(file: AuditFile) -> str {
+    let parts = std.text.ascii_lower_str(file.filename).split(".")
+    if parts.len() < 2 { return "" }
+    let ext = parts[parts.len()-1]
+    let allowed: Vec<str> = ["png","jpg","jpeg","gif","webp","bmp","avif","mp4","webm","mov","mkv","m4v",
+        "mp3","ogg","oga","opus","wav","flac","m4a","aac","txt","md","log","csv","json","toml","yaml","yml","pdf"]
+    if !allowed.contains(ext) { return "" }
+    let mime = std.text.ascii_lower_str(file.content_type ?? "").trim()
+    for prefix in ["text/html","application/xhtml","image/svg","application/javascript","text/javascript",
+        "application/x-msdownload","application/x-executable","application/x-sh","application/java-archive"] {
+        if mime.starts_with(prefix) { return "" }
+    }
+    ext.clone()
+}
+
+priv fn audit_file_policy(file: AuditFile, used: u64) -> str {
+    if audit_file_type(file).is_empty() { return "blocked_file_type" }
+    if file.size > FILE_CAP { return "too_large" }
+    if used.saturating_add(file.size) > MESSAGE_CAP { return "message_budget_exceeded" }
+    if !file.url.starts_with("https://cdn.discordapp.com/attachments/") &&
+        !file.url.starts_with("https://media.discordapp.net/attachments/") { return "untrusted_url" }
+    if file.url.contains("\\") || file.url.contains("#") || !safe_text(file.url,4096) { return "untrusted_url" }
+    ""
+}
+
+priv fn queue_archive(mut db: pg.Conn, log: AuditLog, s: AuditSnapshot)
+    needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+    let ns = log.ns
+    if log.disabled.contains("messages") { return }
+    for file in s.attachments {
+        if !snowflake(file.id) { continue }
+        let _ = rows(mut db,"""
+            INSERT INTO $ns.audit_downloads(id,message,channel,meta)
+            SELECT $1,$2,$3,$4::jsonb WHERE NOT EXISTS (SELECT 1 FROM audit_attachment_cache WHERE attachment_id=$1)
+            ON CONFLICT(id) DO NOTHING
+            """,[file.id.clone(),s.message_id.clone(),s.channel_id.clone(),std.json.encode(file)])?
+    }
+}
+
+priv fn audit_evict(mut db: pg.Conn, limit: u64 = ARCHIVE_CAP) needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+    let _ = rows(mut db,"""
+        WITH usage AS (
+            SELECT attachment_id,retained_for_delivery,sum(size_bytes) OVER
+            (ORDER BY retained_for_delivery DESC,cached_at DESC,attachment_id DESC) AS bytes
+            FROM audit_attachment_cache WHERE data IS NOT NULL
+        )
+        DELETE FROM audit_attachment_cache WHERE attachment_id IN (
+            SELECT attachment_id FROM usage WHERE NOT retained_for_delivery AND bytes>$1::bigint)
+        """,["$limit"])?
+}
+
+priv fn download_attachment(file: AuditFile, cap: u64 = FILE_CAP) -> Option<Vec<u8>> needs { http.Client } {
+    let request = http.ClientRequest { method: .Get, url: file.url.clone(), max_response_bytes: cap,
+        timeout: http.ClientTimeout { total_ms: 3000, connect_ms: 1500 } }
+    let res = http.Client.execute(request) ?? return .None
+    if res.status != 200 || res.body.len() > cap { return .None }
+    .Some(res.body.clone())
+}
+
+priv fn archive_next(mut db: pg.Conn, log: AuditLog) -> bool
+    needs { std.sys.Net, std.sys.Poll, http.Client, tls.Tls } fails { pg.Error } {
+    let ns = log.ns
+    let list = rows(mut db,"""
+        SELECT message,channel,meta,coalesce((SELECT sum(size_bytes) FROM audit_attachment_cache
+          WHERE message_id=message AND data IS NOT NULL),0)
+        FROM $ns.audit_downloads ORDER BY queued,id LIMIT 1
+        """)?
+    if list.is_empty() { return false }
+    let row = list[0]
+    let file = std.json.decode<AuditFile>(row[2]) ?? fail .Codec("audit attachment")
+    let used = std.num.parse_u64(row[3]) ?? fail .Codec("attachment bytes")
+    let skip = audit_file_policy(file,used)
+    let bytes: Vec<u8> = []
+    if skip.is_empty() {
+        if download_attachment(file) is .Some(data) {
+            if used.saturating_add(data.len()) > MESSAGE_CAP { skip = "message_budget_exceeded" }
+            else { bytes = data.clone() }
+        } else { skip = "fetch_failed" }
+    }
+    let size = if skip.is_empty() { bytes.len() } else { std.num.min(file.size,FILE_CAP+1) }
+    let ext = audit_file_type(file)
+    let filename = if ext.is_empty() { "${file.id}.bin" } else { "${file.id}.$ext" }
+    let _ = db.tx<bool>({ mut tx: pg.Conn =>
+        let _ = rows(mut tx,"""
+            WITH ready AS (DELETE FROM $ns.audit_downloads WHERE id=$1 RETURNING id,message,channel)
+            INSERT INTO audit_attachment_cache(attachment_id,message_id,channel_id,filename,content_type,size_bytes,sha256,data,skip_reason,retained_for_delivery)
+            SELECT id,message,channel,$2,nullif($3,''),$4::bigint,
+              CASE WHEN $5='' THEN $6 END,CASE WHEN $5='' THEN decode($7,'base64') END,nullif($5,''),
+              EXISTS (SELECT 1 FROM $ns.audit_pending WHERE fact->'files' ? ready.id) FROM ready
+            ON CONFLICT DO NOTHING
+            """,[file.id.clone(),filename.clone(),file.content_type ?? "","$size",skip.clone(),std.enc.hex_32(std.crypto.sha256(bytes)),std.enc.base64_str(bytes,.Standard)])?
+        if skip.is_empty() { audit_evict(mut tx)? }
+        true
+    })?
+    true
+}
+
+priv fn finish_archive(mut db: pg.Conn, log: AuditLog, mut e: AuditFact) needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+    if e.files.is_empty() { return }
+    let ns = log.ns
+    let ids = std.json.encode(e.files)
+    let _ = rows(mut db,"DELETE FROM $ns.audit_downloads WHERE id IN (SELECT jsonb_array_elements_text($1::jsonb))",[ids.clone()])?
+    let saved = rows(mut db,"""
+        SELECT filename,sha256 FROM audit_attachment_cache WHERE data IS NOT NULL
+          AND attachment_id IN (SELECT jsonb_array_elements_text($1::jsonb)) ORDER BY attachment_id
+        """,[ids.clone()])?
+    for row in saved {
+        let name = row[0]
+        if e.image.is_empty() && (name.ends_with(".png") || name.ends_with(".jpg") || name.ends_with(".jpeg") || name.ends_with(".webp") || name.ends_with(".gif")) {
+            e.image = "attachment://$name"
+        }
+    }
+    if saved.len() < e.files.len() { fact_field(mut e,"Saved files","${saved.len()} of ${e.files.len()}. Other files are listed by name only.") }
+}

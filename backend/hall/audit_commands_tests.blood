@@ -1,0 +1,93 @@
+namespace hall
+
+priv fn audit_enabled(mut db: pg.Conn) -> Service
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error, std.sys.IoError, Malformed } {
+    let svc = configured(mut db)?
+    audit_fixture(mut db)?
+    svc.config.audit_channel = "82"
+    svc.config.features = [.Audit]
+    let _ = db.simple_query("INSERT INTO audit_log_settings(guild_id,disabled_categories) VALUES ('60','{voice}')")?
+    let b = install_book(mut db,svc.config)?
+    apply_book(mut svc,move b)
+    svc
+}
+
+priv fn audit_call(mut db: pg.Conn, mut svc: Service, sub: str, opts: str = "[]", permissions: str = "32") -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } fails { pg.Error } {
+    let raw = """
+        {"type":2,"id":"2","token":"fake","application_id":"90","guild_id":"60",
+        "member":{"user":{"id":"1"},"roles":[],"permissions":"$permissions"},
+        "data":{"name":"audit-log","options":[{"type":1,"name":"$sub","options":$opts}]}}
+        """
+    let i = discord.parse_interaction(raw,std.sys.Clock.now()) ?? fail .Codec("interaction")
+    let job = interaction(mut db,mut svc,i,std.json.Value.parse(raw) ?? fail .Codec("json"))? ?? return ""
+    if job.feature == .Some(.Audit) {
+        assert job.reply is .Some(.Defer { ephemeral: true })
+        return audit_answer(mut db,svc.config,job)?
+    }
+    let .Message { body, ephemeral: true } = job.reply ?? fail pg.Error.Codec("reply") else { fail .Codec("public") }
+    body.clone()
+}
+
+@tag("postgres")
+test "audit shortcuts and signed controls share the original row, manager check, revision and undo" {
+    provide { crypto.Unaudited, std.sys.Host, tls.Disabled } {
+        let db = local_database()?
+        defer { db.close() }
+        let svc = audit_enabled(mut db)?
+        assert values(svc.hall.book.doc.root,"paused") == ["voice"]
+        assert press(mut db,mut svc)?.contains("Audit log")
+        let menu = press(mut db,mut svc,signed(svc,"jump"),["audit"])?
+        assert menu.contains("Pause or resume a channel") && !menu.contains("channel_types")
+        let bridge = press(mut db,mut svc,signed(svc,"jump"),["channels"])?
+        assert bridge.contains(r#""channel_types":[0,5]"#)
+        let status = audit_call(mut db,mut svc,"status")?
+        assert status.contains("awaiting delivery") && status.contains("View Audit Log") && status.contains("Attach Files")
+        let options = r#"[{"name":"category","value":"messages"},{"name":"enabled","value":false}]"#
+        assert audit_call(mut db,mut svc,"toggle",options,"0")?.contains("Manage Server")
+        assert audit_call(mut db,mut svc,"toggle",options)?.contains("Undo")
+        assert scalar(mut db,"SELECT disabled_categories FROM audit_log_settings")? == "{voice,messages}"
+        let old = signed(svc,"set","paused")
+        assert press(mut db,mut svc,signed(svc,"undo"))?.contains("Undo")
+        assert scalar(mut db,"SELECT disabled_categories FROM audit_log_settings")? == "{voice}"
+        assert press(mut db,mut svc,old,["roles"])?.contains("Settings changed")
+        let opts = r#"[{"name":"channel","value":"80"},{"name":"ignored","value":true}]"#
+        assert audit_call(mut db,mut svc,"ignore-channel",opts)?.contains("Paused audit logging")
+        assert scalar(mut db,"SELECT ignored_channel_ids FROM audit_log_settings")? == "{80}"
+        assert press(mut db,mut svc,signed(svc,"set","ignored"),["80"])?.contains("Resumed")
+        assert scalar(mut db,"SELECT ignored_channel_ids FROM audit_log_settings")? == "{}"
+        assert press(mut db,mut svc,signed(svc,"set","paused"),["unknown"])?.contains("listed category")
+        let _ = db.simple_query("UPDATE audit_log_settings SET ignored_channel_ids='{83}'")?
+        let latest = install_book(mut db,svc.config)?
+        apply_book(mut svc,move latest)
+        assert values(svc.hall.book.doc.root,"ignored") == ["83"]
+        assert press(mut db,mut svc,signed(svc,"undo"))?.contains("expired")
+        svc.config.features.clear()
+        assert audit_call(mut db,mut svc,"status")?.is_empty()
+        assert !press(mut db,mut svc)?.contains("Audit log")
+        assert !press(mut db,mut svc,signed(svc,"set","paused"),["members"])?.contains("Undo")
+    }
+}
+
+@tag("postgres")
+test "private search combines person, role in event, both ends of a move, cursor and receipt without rendering a legacy mention" {
+    provide { crypto.Unaudited, std.sys.Host, tls.Disabled } {
+        let db = local_database()?
+        defer { db.close() }
+        let svc = audit_enabled(mut db)?
+        let _ = db.simple_query("""
+            INSERT INTO audit_log_events(category,event_type,summary,actor_user_id,target_user_id,channel_id,
+              source_channel_id,actor_inferred,payload,occurred_at,delivery_state,terminal_at,discord_message_id)
+            SELECT 'voice','voice_move','`@everyone`','51','52','83','84',true,'{}',now(),'delivered',now(),'91'
+            FROM generate_series(1,3)
+            """)?
+        let opts = r#"[{"name":"user","value":"52"},{"name":"actor","value":"51"},{"name":"target","value":"52"},{"name":"channel","value":"84"},{"name":"category","value":"voice"},{"name":"limit","value":1}]"#
+        assert audit_call(mut db,mut svc,"query",opts,"0")?.contains("Manage Server")
+        let page = audit_call(mut db,mut svc,"query",opts)?
+        assert page.contains("Likely <@51>") && page.contains("before:3") && page.contains("channels/60/82/91") && !page.contains("@everyone")
+        let older = audit_call(mut db,mut svc,"query",r#"[{"name":"before","value":3},{"name":"channel","value":"83"}]"#)?
+        assert older.contains("#2") && older.contains("#1") && !older.contains("#3")
+        assert audit_call(mut db,mut svc,"query",r#"[{"name":"event","value":2}]"#)?.contains("#2")
+        assert audit_call(mut db,mut svc,"query",r#"[{"name":"target","value":"51"}]"#)?.contains("Nothing matched")
+    }
+}

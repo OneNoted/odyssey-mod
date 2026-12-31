@@ -1,0 +1,95 @@
+namespace hall;
+
+priv fn lookup(rest: discord.Rest, route: Route, message: Post) -> Receipt
+    needs { discord.Transport, std.sys.Clock, std.sys.Random } {
+    let now = std.sys.Clock.wall().ns/1000000
+    let first = message.first_ms-2000
+    let before = ""
+    for _ in 0..10 {
+        let page = get(rest,"/channels/${route.channel}/messages?limit=100$before") ?? return .Unknown
+        let earliest = now
+        for data in page {
+            let at = std.time.parse_rfc3339(string(data,"timestamp")) ?? return .Unknown
+            let ms = at.ns/1000000
+            earliest = std.num.min(earliest,ms)
+            let id = string(data,"id")
+            if ms < first || ms > now+2000 || !snowflake(id) || message.taken.contains(id) { continue }
+            if string(data,"channel_id") == route.channel && route.owned.contains(string(data,"webhook_id"))
+                && string(field(data,"author"),"username") == message.username
+                && string(data,"content") == message.text.trim() { return .Delivered(id) }
+        }
+        if page.len() < 100 || earliest < first {
+            if now-message.first_ms < 5000 { return .Unknown }
+            return .Absent
+        }
+        let last = string(page[page.len()-1],"id")
+        if !snowflake(last) { return .Unknown }
+        before = "&before=$last"
+    }
+    .Unknown
+}
+
+@derive(std.Json)
+priv struct Payload {
+    username: str,
+    content: str,
+    flags: u64,
+    allowed_mentions: AllowedMentions,
+    @std.Json(omit_empty) avatar_url: Option<str> = .None,
+    @std.Json(omit_empty) embeds: Vec<Embed> = [],
+    @std.Json(omit_empty) components: Vec<Buttons> = [],
+}
+
+@derive(std.Json)
+priv struct AllowedMentions { parse: Vec<str> = [], users: Vec<str>, roles: Vec<str> }
+@derive(std.Json)
+priv struct ImageLink { url: str }
+@derive(std.Json)
+priv struct Embed { title: str, color: u32, image: ImageLink }
+@derive(std.Json)
+priv struct Buttons { type: u8 = 1, components: Vec<Button> }
+@derive(std.Json)
+priv struct Button { type: u8 = 2, style: u8 = 2, label: str, custom_id: str }
+
+priv fn payload(msg: Post, prefix: str) -> (str,Vec<discord.File>) {
+    let data = Payload { username: msg.username.clone(), content: msg.text.clone(), flags: 4,
+        allowed_mentions: AllowedMentions { users: msg.allowed_users.clone(), roles: msg.allowed_roles.clone() } }
+    if valid_id(msg.avatar) { data.avatar_url = .Some("https://nmsr.nickac.dev/headiso/${msg.avatar}?width=128") }
+    let buttons: Vec<Button> = []
+    let files: Vec<discord.File> = []
+    for i in 0..msg.items.len() {
+        let item = msg.items[i]
+        if item.kind == "wynntils" {
+            let label = if msg.items.len() == 1 { "Copy item code" } else { "Copy item ${i+1} code" }
+            buttons.push(Button { label, custom_id: "$prefix${msg.event_id}:$i" })
+        }
+        let .Some(image) = item.png else { continue }
+        let clean = sanitized(image) ?? continue
+        let bytes = std.enc.base64_decode_vec(clean,.Standard) ?? continue
+        let name = "item-${files.len()}.png"
+        files.push(discord.File { name: name.clone(), mime: "image/png", bytes })
+        data.embeds.push(Embed { title: item.name.clone(), color: item.color, image: ImageLink { url: "attachment://$name" } })
+        data.flags = 0
+    }
+    if !buttons.is_empty() { data.components.push(Buttons { components: buttons }) }
+    (std.json.encode(data),files)
+}
+
+priv fn post(rest: discord.Rest, route: Route, job: Attempt, prefix: str) -> Receipt
+    needs { discord.Transport, std.sys.Clock, std.sys.Random } {
+    if job.readback {
+        let prior = lookup(rest,route,job.message)
+        if !(prior is .Absent) { return prior }
+    }
+    if job.expired || job.message.text.is_empty() { return .Permanent }
+    let (body,files) = payload(job.message,prefix)
+    match try discord.webhook_post(rest,route.url.expose(),body,files) {
+        .Ok(id) => .Delivered(id.text()),
+        .Err(.RateLimited { retry_ms }) => .Retry((retry_ms+999)/1000),
+        .Err(.Api { code: .Some(10015), .. }) | .Err(.Api { status: 404, code: .None, .. }) => .MissingWebhook,
+        .Err(.Network { sent: false }) | .Err(.TooLate { sent: false }) => .Retry(1),
+        .Err(.Api { status, .. }) => if status >= 400 && status < 500 && status != 408 { .Permanent } else { .Unknown },
+        .Err(.Malformed) | .Err(.TooLong) => .Permanent,
+        _ => .Unknown,
+    }
+}

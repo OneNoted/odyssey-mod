@@ -1,0 +1,179 @@
+namespace hall
+
+@tag("postgres")
+test "A shared bar counts home raiders once and pays active members once, including chat and late arrivals" {
+    provide { crypto.Unaudited, std.sys.Host, tls.Disabled } {
+        let (db, b) = test_database(test_book)?
+        defer { db.close() }
+        b.doc.root.fields.insert("levels",["off"])
+        b.doc.root.fields.insert("coins",["on"])
+        let monday = scalar(mut db,"SELECT date_trunc('week',now() AT TIME ZONE 'UTC')::date")?
+        let at = "${monday}T10:00:00Z"
+        cards_on_roster(mut db,b,at)?
+        assert scalar(mut db,"SELECT count(*) FROM guild_week")?=="0"
+        b.doc.root.fields.insert("guild_quest",["on"])
+        let _ = db.simple_query("""
+            INSERT INTO raid_gain(guild,home,seen,since,amount,for_guild)
+              SELECT '60',home::uuid,'$at','$at'::timestamptz-interval '2 minutes',amount,true
+              FROM (VALUES('$HOME',30),('$AWAY',10)) h(home,amount);
+            INSERT INTO gain(guild,account,home,joined,person,kind,amount,since,seen,for_guild)
+              SELECT '60',account::uuid,home::uuid,1,person,kind,amount,'$at'::timestamptz-interval '2 minutes','$at',true
+              FROM (VALUES('$FIRST','$HOME','11','raid',30),('$SECOND','$HOME','11','raid',40),
+                ('$SECOND','$OUTSIDE','55','raid',100),('$FIRST','$HOME','22','world',1)) v(account,home,person,kind,amount);
+            INSERT INTO room_messages(id,sent,data,speaker,member_chat)
+              VALUES(gen_random_uuid(),'$at','{}','33',true),(gen_random_uuid(),'$at','{}','55',false);
+            """)?
+        let h = sample()
+        h.book = b.clone()
+        progress_chat(mut db,mut h)?
+        cards_on_roster(mut db,b,at)?
+        let home = RoomAccess { state: "member",person: "11" }
+        let guest = RoomAccess { state: "guest",person: "55",by_role: true }
+        assert !me(mut db,b,"55",guest)?.contains("g1")
+        guest.guild_chat = true
+        let view = array(field(std.json.Value.parse(me(mut db,b,"55",guest)?)?,"quests"))
+        assert view.len()==1 && number(view[0],"done")==40 && !std.json.encode(view[0]).contains("coins")
+        let quests = array(field(std.json.Value.parse(me(mut db,b,"11",home)?)?,"quests"))
+        assert quests.len()==1 && string(quests[0],"id")=="g1" && string(quests[0],"kind")=="guild"
+        let examples = array(field(v3_examples()?,"server"))
+        let frame = examples.find({ f => string(f,"type")=="me" && field(f,"quests").len()==5 }) ?? fail NotFound {}
+        let example = array(field(frame,"quests"))[4]
+        for key in ["text","kind","id","icon","goal","done","state","coins"] { assert same_json(field(example,key),field(quests[0],key)) }
+        assert number(quests[0],"people")==1
+        assert number(quests[0],"coins")==40 && number(quests[0],"goal")==60 && string(quests[0],"state")=="open"
+        assert scalar(mut db,"SELECT count(*) FROM ledger")?=="0"
+        let late = "${monday}T11:00:00Z"
+        let _ = db.simple_query("""
+            INSERT INTO raid_gain(guild,home,seen,since,amount,for_guild) VALUES('60','$HOME','$late','$at',21,true);
+            INSERT INTO gain(guild,account,home,joined,person,kind,amount,since,seen,for_guild)
+              VALUES('60','$SECOND','$HOME',1,'22','raid',61,'$at','$late',true)
+            """)?
+        for _ in 0..2 { cards_on_roster(mut db,b,late)? }
+        assert rows(mut db,"SELECT person,coins FROM ledger ORDER BY person")?==[["11","40"],["22","40"],["33","40"]]
+        let paid = array(field(std.json.Value.parse(me(mut db,b,"11",home)?)?,"quests"))
+        assert number(paid[0],"people")==2 && number(paid[0],"done")==61 && string(paid[0],"state")=="paid"
+        let _ = db.simple_query("INSERT INTO room_messages(id,sent,data,speaker,member_chat) VALUES(gen_random_uuid(),'$late','{}','44',true)")?
+        progress_chat(mut db,mut h)?
+        assert rows(mut db,"SELECT person,coins FROM ledger WHERE person='44'")?==[["44","40"]]
+    }
+}
+
+@tag("postgres")
+test "A late Sunday raid finishes one guild week and a tick stays a tick" {
+    provide { crypto.Unaudited, std.sys.Host, tls.Disabled } {
+        let db = local_database()?
+        defer { db.close() }
+        let h = sample()
+        h.book = test_book(mut db)?
+        h.book.doc.root.fields.insert("levels",["off"])
+        h.book.doc.root.fields.insert("guild_quest",["on"])
+        for (at,raids) in [("2026-12-27T23:58Z",50i64),("2026-12-28T00:02Z",150)] {
+            let r = sample_roster("00",raids)?
+            r.refreshed_at = at.clone()
+            r.raids.insert(HOME.clone(),if raids==50 { 10u64 } else { 70u64 })
+            progress_roster(mut db,mut h,r)?
+            h.book.doc.root.fields.insert("coins",["on"])
+            progress_roster(mut db,mut h,r)?
+            h.book.doc.root.fields.insert("coins",["off"])
+        }
+        assert rows(mut db,"SELECT day,done FROM guild_week ORDER BY day")?==[["2026-12-21","60"],["2026-12-28","0"]]
+        assert rows(mut db,"SELECT kind,coins FROM ledger")?==[["guild","0"]]
+        let _ = db.simple_query("""
+            INSERT INTO history(guild,rev,actor,key,changed,was,current_doc,summary)
+              VALUES('60',1,'1','guild_quest/0','2026-12-28T00:03Z','{}','{}','Turn on')
+            """)?
+        let r = sample_roster("00",250)?
+        r.refreshed_at = "2026-12-28T00:04Z"
+        r.raids.insert(HOME.clone(),170)
+        progress_roster(mut db,mut h,r)?
+        assert scalar(mut db,"SELECT done FROM guild_week WHERE day='2026-12-28'")?=="0"
+    }
+}
+
+@tag("postgres")
+test "An unchanged roster clears settlement for everyone and only contributors get a progress moment" {
+    provide { crypto.Unaudited, std.sys.Host, tls.Disabled } {
+        let db = local_database()?
+        defer { db.close() }
+        let h = sample()
+        h.book = test_book(mut db)?
+        h.book.doc.root.fields.insert("levels",["off"])
+        h.book.doc.root.fields.insert("guild_quest",["on"])
+        let day = scalar(mut db,"SELECT (now() AT TIME ZONE 'UTC')::date")?
+        let first = sample_roster("00",50)?
+        first.refreshed_at = scalar(mut db,"SELECT ('$day'::date-1)::text||'T23:58:00Z'")?
+        first.raids.insert(HOME.clone(),50)
+        let _ = record_roster(mut db,h.book,first)?
+        let _ = db.simple_query("""
+            INSERT INTO guild_week(guild,day,version,goal,label,icon,pay)
+              VALUES('60','$day'::date-7,1,60,'Complete 60 guild raids together','raid',40)
+            """)?
+        cards_on_roster(mut db,h.book,"${day}T00:00:00Z")?
+        for i in 0..2 {
+            let id = if i==0 { "11" } else { "22" }
+            h.peers[i].v3 = true
+            h.peers[i].account.person = id.clone()
+            h.peers[i].access = RoomAccess { state: "member",person: id.clone() }
+            assert me(mut db,h.book,id,h.peers[i].access)?.contains("settling")
+        }
+        let latest = sample_roster("00",50)?
+        latest.raids.insert(HOME.clone(),50)
+        latest.refreshed_at = "${day}T00:02:00Z"
+        progress_roster(mut db,mut h,latest)?
+        for i in 0..2 {
+            let frames = v3_out(mut h.peers[i])?
+            assert frames.len()==1 && field(frames[0],"quests").len()==1
+        }
+        let played = sample_roster("00",52)?
+        played.raids.insert(HOME.clone(),52)
+        played.refreshed_at = "${day}T00:04:00Z"
+        progress_roster(mut db,mut h,played)?
+        flush_steps(mut h)
+        let raider = v3_out(mut h.peers[0])?
+        assert raider.len()==2 && string(raider[0],"type")=="me" && string(raider[1],"kind")=="progress"
+        assert number(raider[1],"by")==2 && number(raider[1],"done")==2 && (field(raider[1],"guild").as_bool() ?? false)
+        let viewer = v3_out(mut h.peers[1])?
+        assert viewer.len()==1 && string(viewer[0],"type")=="me"
+    }
+}
+
+@tag("postgres")
+test "Four raiders advance the guild once, then a guild-only reading rewards everyone active once" {
+    provide { crypto.Unaudited, std.sys.Host, tls.Disabled } {
+        let db = local_database()?
+        defer { db.close() }
+        let h = sample()
+        h.book = test_book(mut db)?
+        h.book.doc.root.fields.insert("levels",["off"])
+        h.book.doc.root.fields.insert("guild_quest",["on"])
+        h.book.doc.root.fields.insert("coins",["on"])
+        let day = scalar(mut db,"SELECT (now() AT TIME ZONE 'UTC')::date")?
+        for i in 0..4 {
+            h.peers[i].v3 = true
+            let person = "${i+11}"
+            h.peers[i].account.person = person.clone()
+            h.peers[i].access = RoomAccess { state: "member",person }
+        }
+        let _ = db.simple_query("""
+            INSERT INTO gain(guild,account,home,joined,person,kind,amount,since,seen,for_guild)
+              SELECT '60',gen_random_uuid(),'$HOME',1,n::text,'raid',1,'${day}T08:00Z','${day}T08:02Z',true
+              FROM generate_series(11,14) n
+            """)?
+        for (minute,n) in [("00",50u64),("02",51),("04",0),("06",51),("08",110),("10",110)] {
+            let r = Roster { refreshed_at: "${day}T08:${minute}:00Z" }
+            let data = std.json.decode<GuildData>("""
+                {"name":"Rock","prefix":"R","uuid":"$HOME","members":{"total":0},"raids":$n}
+                """)?
+            add_guild(mut r,Home { name: "Rock",prefix: "R" },data)?
+            progress_roster(mut db,mut h,r)?
+            if minute=="06" { assert rows(mut db,"SELECT done,people FROM guild_week")?==[["1","4"]] }
+        }
+        flush_steps(mut h)
+        for i in 0..4 {
+            let receipts = v3_out(mut h.peers[i])?
+            receipts.retain { m => string(m,"kind")=="card" }
+            assert receipts.len()==1 && string(receipts[0],"id")=="g1" && number(receipts[0],"coins")==40
+        }
+        assert rows(mut db,"SELECT count(*),sum(coins) FROM ledger")?==[["4","160"]]
+    }
+}

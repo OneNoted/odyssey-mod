@@ -1,0 +1,79 @@
+namespace hall
+
+priv fn install_access(mut db: pg.Conn, cfg: Config) needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+    let _ = db.simple_query("""
+        CREATE TABLE IF NOT EXISTS ${settings_space(cfg)}.application_access(
+            person text, target text, action text, application_id uuid, interaction numeric, enabled boolean, pending boolean,
+            expires timestamptz NOT NULL DEFAULT now()+interval '5 minutes',retry_at timestamptz NOT NULL DEFAULT now(),
+            PRIMARY KEY(person,target,action));
+        CREATE TABLE IF NOT EXISTS ${settings_space(cfg)}.application_retry(
+            key text PRIMARY KEY, rev bigint, settings bigint, wake timestamptz, delay integer);
+        CREATE TABLE IF NOT EXISTS ${settings_space(cfg)}.application_panel_attempts(
+            channel text PRIMARY KEY, started timestamptz NOT NULL DEFAULT now())
+        """)?
+}
+
+priv fn notification_role(staff: ReviewRoles) -> Option<str> {
+    let id = staff.new_application_ping ?? return .None
+    if !snowflake(id) || staff.managers.contains(id) || staff.voters.contains(id) || staff.inviters.contains(id) { return .None }
+    .Some(id.clone())
+}
+
+priv fn request_access(mut db: pg.Conn, job: ApplicationJob, a: GuildApplication, staff: ReviewRoles, roles: Vec<str>, op: str)
+    -> discord.Reply needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+    let i = job.interaction
+    let bell = op == "bell"
+    let target = if bell { notification_role(staff) ?? return applicant_note("Choose a separate notification role in /settings first.") }
+        else { a.applicant_thread_id.clone() ?? return applicant_note("The private thread is opening. Try again shortly.") }
+    let enabled = !bell || !roles.contains(target)
+    let change = scalar(mut db,"""
+        INSERT INTO ${job.space}.application_access AS r(person,target,action,application_id,interaction,enabled,pending)
+        VALUES ($1,$2,$3,$4::uuid,$5::numeric,$6::bool,true)
+        ON CONFLICT(person,target,action) DO UPDATE SET application_id=excluded.application_id,
+            interaction=excluded.interaction,enabled=excluded.enabled,pending=true,expires=excluded.expires,retry_at=now() WHERE r.interaction<excluded.interaction
+        RETURNING person
+        """,[i.user.text(),target.clone(),op.clone(),a.id.clone(),i.id.text(),"$enabled"])?
+    if change.is_empty() { return applicant_note("Already requested.") }
+    if bell { return applicant_note(if enabled { "🔔 We’ll turn on new application pings for you." } else { "We’ll turn off new application pings for you." }) }
+    let guild = i.guild ?? return applicant_note(REVIEW_CHANGED)
+    let link = discord.Component.link("https://discord.com/channels/${guild.text()}/$target","Open applicant thread")
+    applicant_prompt(a,"Adding you to the private thread…",[link])
+}
+
+priv fn set_member_role(rest: discord.Rest, guild: str, member: GuildMember, role: str, enabled: bool)
+    needs { discord.Transport, std.sys.Clock, std.sys.Random } fails { discord.Error } {
+    if !snowflake(role) || role == guild || member.user.username.is_empty() { fail .Malformed }
+    if enabled == member.roles.contains(role) { return }
+    let path = "/guilds/$guild/members/${member.user.id}/roles/$role"
+    let _ = rest.call(discord.Request { method: if enabled { .Put } else { .Delete }, path, repeat: .Never, reason: "Guild application" })?
+}
+
+priv fn apply_access(mut db: pg.Conn, rest: discord.Rest, cfg: Config)
+    needs { std.sys.Net, std.sys.Poll, discord.Transport, std.sys.Clock, std.sys.Random, tls.Tls } fails { pg.Error } {
+    let table = "${settings_space(cfg)}.application_access"
+    let _ = rows(mut db,"UPDATE $table SET pending=false WHERE pending AND expires<=now()")?
+    for r in rows(mut db,"""
+        UPDATE $table SET retry_at=now()+interval '1 minute' WHERE interaction IN (
+            SELECT interaction FROM $table WHERE pending AND retry_at<=now() ORDER BY interaction LIMIT 16)
+        RETURNING person,target,action,application_id,interaction,enabled
+        """)? {
+        let m = lookup_recipient(rest,cfg.room,r[0]) ?? continue
+        let live = scalar(mut db,"""
+            SELECT jsonb_build_object('staff',document->'staff_roles','private',applicant_thread_id,'staff_thread',staff_thread_id)
+            FROM application_settings,applications,$table r WHERE id=$1::uuid AND discord_user_id<>$2 AND r.interaction=$3::numeric AND pending
+            """,[r[3].clone(),r[0].clone(),r[4].clone()])?
+        let data = std.json.Value.parse(live) ?? continue
+        let staff = std.json.decode<ReviewRoles>(field(data,"staff").encode()) ?? ReviewRoles {}
+        if has_any(m.roles,staff.voters) || has_any(m.roles,staff.managers) || has_any(m.roles,staff.inviters) {
+            if r[2] == "bell" && notification_role(staff) == .Some(r[1].clone()) {
+                if (try set_member_role(rest,cfg.room.guild,m,r[1],r[5] == "t")).is_err() { continue }
+            }
+            if r[2] == "thread" && string(data,"private") == r[1] {
+                if (try thread_member(rest,r[1],r[0])).is_err() { continue }
+                let thread = string(data,"staff_thread")
+                if snowflake(thread) && (try thread_member(rest,thread,r[0])).is_err() { continue }
+            }
+        }
+        let _ = rows(mut db,"UPDATE $table SET pending=false WHERE interaction=$1::numeric",[r[4].clone()])?
+    }
+}

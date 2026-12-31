@@ -1,0 +1,239 @@
+namespace hall;
+
+priv fn activity(mut db: pg.Conn, mut h: Hall, i: u64, active: bool)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { pg.Error } {
+    observe(mut db,mut h,i,.ObserverState { v: 2, active })?
+}
+
+@tag("postgres")
+test "seeded virtual schedules distinguish late witnesses, reconnects and duplicates" {
+    provide { crypto.Unaudited, std.sys.Host, tls.Disabled } {
+        let (db, _) = test_database(fixture)?
+        defer { db.close() }
+        provide { std.sim.SimClockStore, std.sim.SimClock, std.sim.SimTapeStore } {
+            for seed in 1u64..=24 {
+                std.sim.TapeCtrl.seed(seed)
+                let h = sample()
+                let _ = rows(mut db,"DELETE FROM bridge_events")?
+                let left = std.sim.TapeCtrl.pick(2)+1
+                let right = 3-left
+                let delay = std.sim.TapeCtrl.uint_span(751,1998)
+                let reconnect = std.sim.TapeCtrl.pick(2) == 1
+                observe(mut db,mut h,left,report(FIRST,"same"))?
+                std.sys.Clock.sleep(std.time.millis(delay.to_i64()))
+                observe(mut db,mut h,left,report(FIRST,"same"))?
+                if reconnect {
+                    activity(mut db,mut h,0,false)?
+                    activity(mut db,mut h,0,true)?
+                }
+                observe(mut db,mut h,right,report(SECOND,"same"))?
+                assert scalar(mut db,"SELECT confidence FROM bridge_events")? == "corroborated"
+                observe(mut db,mut h,0,report(THIRD,"same"))?
+                let expected = if reconnect { "2" } else { "1" }
+                assert scalar(mut db,"SELECT count(*) FROM bridge_events")? == expected
+                let restarted = sample()
+                observe(mut db,mut restarted,0,report(THIRD,"same"))?
+                assert scalar(mut db,"SELECT count(*) FROM bridge_events")? == expected
+            }
+        }
+    }
+}
+
+@tag("postgres")
+test "750 ms sole observer cutoff never widens to the two second chat deadline" {
+    provide { crypto.Unaudited, std.sys.Host, tls.Disabled } {
+        let (db, _) = test_database(fixture)?
+        defer { db.close() }
+        provide { std.sim.SimClockStore, std.sim.SimClock } {
+            let h = sample()
+            activity(mut db,mut h,0,false)?
+            observe(mut db,mut h,1,report(FIRST,"once"))?
+            std.sys.Clock.sleep(std.time.millis(750))
+            activity(mut db,mut h,2,false)?
+            assert outcome(h,SECOND,FIRST).contains("pending")
+            std.sys.Clock.sleep(std.time.millis(1250))
+            advance(mut db,mut h,tick())?
+            assert outcome(h,SECOND,FIRST).contains("not_corroborated")
+            activity(mut db,mut h,2,true)?
+            observe(mut db,mut h,1,report(SECOND,"again"))?
+            std.sys.Clock.sleep(std.time.millis(749))
+            activity(mut db,mut h,2,false)?
+            assert scalar(mut db,"SELECT confidence FROM bridge_events")? == "single_observer"
+            activity(mut db,mut h,2,true)?
+            observe(mut db,mut h,1,report(THIRD,"pending"))?
+            activity(mut db,mut h,1,false)?
+            assert outcome(h,SECOND,THIRD).contains("observer_inactive")
+            assert scalar(mut db,"SELECT count(*) FROM bridge_events")? == "1"
+        }
+    }
+}
+
+priv fn notice(id: str, event: Event, claim: str) -> Client {
+    .GuildEvent { id: id.clone(), event: event.clone(), v: 2,
+        actor_username: if claim.is_empty() { .None } else { .Some(claim.clone()) } }
+}
+
+@tag("postgres")
+test "event capabilities, FIFO witnesses, actor claims and archive rollback" {
+    provide { crypto.Unaudited, std.sys.Host, tls.Disabled } {
+        let (db, _) = test_database(fixture)?
+        defer { db.close() }
+        let h = sample()
+        let event = Event.ResourceGifted { sender: "Gneiss", amount: 3, resource: "ore", guild: "Iron" }
+        h.peers[0].caps = ["guild_events"]
+        observe(mut db,mut h,0,notice(HOME,event,""))?
+        assert outcome(h,FIRST,HOME).contains("capability_missing")
+        observe(mut db,mut h,1,notice(FIRST,event,"Quartz"))?
+        observe(mut db,mut h,1,notice(SECOND,event,"Gneiss"))?
+        observe(mut db,mut h,2,notice(THIRD,event,"quartz"))?
+        observe(mut db,mut h,2,notice(FOURTH,event,"Quartz"))?
+        assert scalar(mut db,"SELECT count(*) FROM guild_activity")? == "2"
+        assert scalar(mut db,"SELECT count(*) FROM bridge_events WHERE delivery_channel='eco'")? == "2"
+        assert scalar(mut db,"SELECT count(*) FROM guild_activity WHERE actor_minecraft_name='Quartz'")? == "1"
+        assert scalar(mut db,"SELECT count(*) FROM guild_activity WHERE actor_minecraft_name IS NULL")? == "1"
+        let _ = rows(mut db,"ALTER TABLE guild_activity ADD CHECK(kind<>'member_joined')")?
+        let join = Event.MemberJoined { player: "Sky" }
+        observe(mut db,mut h,1,notice(AWAY,join,""))?
+        observe(mut db,mut h,2,notice(HOME,join,""))?
+        assert outcome(h,THIRD,HOME).contains("internal_error")
+        assert scalar(mut db,"SELECT count(*) FROM bridge_events")? == "2"
+        assert h.peers[3].tx.is_empty()
+    }
+}
+
+@tag("postgres")
+test "self leave, stale roster and same person on two accounts fail closed" {
+    provide { crypto.Unaudited, std.sys.Host, tls.Disabled } {
+        let (db, _) = test_database(fixture)?
+        defer { db.close() }
+        let h = sample()
+        h.peers[2].account.person = "2"
+        observe(mut db,mut h,1,report(FIRST,"needs another person"))?
+        observe(mut db,mut h,2,report(SECOND,"needs another person"))?
+        assert scalar(mut db,"SELECT count(*) FROM bridge_events")? == "0"
+        h.peers[2].account.person = "3"
+        h.peers[1].caps = []
+        h.peers[2].caps = []
+        observe(mut db,mut h,0,notice(THIRD,.MemberLeft { player: "Quartz" },""))?
+        assert !allows(h.roster,h.peers[0],.ReadDiscord,tick())
+        assert !allows(h.roster,h.peers[0],.Report { guild: HOME, support: 0 },tick())
+        observe(mut db,mut h,0,report(FOURTH,"private"))?
+        assert scalar(mut db,"SELECT count(*) FROM bridge_events")? == "1"
+        h.roster.until = tick()
+        assert !allows(h.roster,h.peers[1],.ReadGame(AWAY),tick())
+        assert !allows(h.roster,h.peers[1],.ReadDiscord,tick())
+    }
+}
+
+@tag("postgres")
+test "seeded crashes on either side of the webhook call preserve one post" {
+    provide { crypto.Unaudited, std.sys.Host, tls.Disabled } {
+        let (db, _) = test_database(fixture)?
+        defer { db.close() }
+        provide { std.sim.SimClockStore, std.sim.SimClock, std.sim.SimTapeStore } {
+            for seed in 11u64..23 {
+                std.sim.TapeCtrl.seed(seed)
+                provide { Fake } {
+                    let _ = rows(mut db,"DELETE FROM room_messages")?
+                    let _ = rows(mut db,"DELETE FROM bridge_events")?
+                    let h = sample()
+                    observe(mut db,mut h,0,report(FIRST,"Saved"))?
+                    std.sys.Clock.sleep(std.time.millis(1100))
+                    let _ = rows(mut db,"UPDATE bridge_events SET retry_at=now()")?
+                    let .Some(job) = claim(mut db,h)? else { fail Malformed { at: 0 } }
+                    if std.sim.TapeCtrl.pick(2) == 1 { let _ = attempt(job) }
+                    std.sys.Clock.sleep(std.time.millis(30000))
+                    let _ = rows(mut db,"UPDATE bridge_events SET retry_at=now()")?
+                    let restart = sample()
+                    deliver(mut db,restart)?
+                    assert Control.posts().len() == 1
+                    assert scalar(mut db,"SELECT delivery_state FROM bridge_events")? == "delivered"
+                }
+            }
+        }
+    }
+}
+
+@tag("postgres")
+test "disconnect cancels the witness and a new pair gets its full window" {
+    provide { crypto.Unaudited, std.sys.Host, tls.Disabled } {
+        let (db, _) = test_database(fixture)?
+        defer { db.close() }
+        provide { std.sim.SimClockStore, std.sim.SimClock } {
+            let h = sample()
+            add_player(mut h,AWAY,"Shale",Guild { uuid: HOME, prefix: "Rock" })
+            observe(mut db,mut h,1,report(FIRST,"Wave"))?
+            h.peers.retain { p => p.account.uuid != SECOND }
+            std.sys.Clock.sleep(std.time.millis(500))
+            observe(mut db,mut h,1,report(SECOND,"Wave"))?
+            assert outcome(h,SECOND,FIRST).contains("observer_inactive")
+            assert outcome(h,THIRD,SECOND).contains("pending")
+            std.sys.Clock.sleep(std.time.millis(1700))
+            observe(mut db,mut h,3,report(THIRD,"Wave"))?
+            assert outcome(h,THIRD,SECOND).contains("accepted")
+            assert scalar(mut db,"SELECT count(*) FROM bridge_events")? == "1"
+        }
+    }
+}
+
+@tag("postgres")
+test "one two and three observers pair repeated unmodded lines by account under seeded reordering" {
+    provide { crypto.Unaudited, std.sys.Host, tls.Disabled } {
+        let (db, _) = test_database(fixture)?
+        defer { db.close() }
+        provide { std.sim.SimClockStore, std.sim.SimClock, std.sim.SimTapeStore } {
+            let ids: Vec<str> = [FIRST,SECOND,THIRD,FOURTH,HOME,AWAY]
+            let indexes: Vec<u64> = [1,2,4]
+            for count in 1u64..=3 {
+                for seed in 1u64..=32 {
+                    std.sim.TapeCtrl.seed(seed)
+                    let _ = rows(mut db,"DELETE FROM bridge_events")?
+                    let h = sample()
+                    add_player(mut h,AWAY,"Shale",Guild { uuid: HOME, prefix: "Rock" })
+                    h.peers[0].active = false
+                    h.peers[2].active = count >= 2
+                    h.peers[4].active = count == 3
+                    let sent: Vec<u64> = [0,0,0]
+                    for step in 0..count*2 {
+                        let n = std.sim.TapeCtrl.pick(count)
+                        while sent[n] == 2 { n = (n+1)%count }
+                        let id = ids[n*2+sent[n]].clone()
+                        sent[n] += 1
+                        if step == 1 { std.sys.Clock.sleep(std.time.millis(850)) }
+                        std.sys.Clock.sleep(std.time.millis(std.sim.TapeCtrl.pick(120).to_i64()))
+                        observe(mut db,mut h,indexes[n],report(id,"gg"))?
+                        observe(mut db,mut h,indexes[n],report(id,"gg"))?
+                    }
+                    assert scalar(mut db,"SELECT count(*) FROM bridge_events")? == "2"
+                    assert scalar(mut db,"SELECT count(*) FROM bridge_event_observers")? == "${count*2}"
+                    for n in 1..count {
+                        for i in 0..2 {
+                            let a = scalar(mut db,"SELECT event_id FROM bridge_event_observers WHERE client_observation_id=$1",[ids[i].clone()])?
+                            let b = scalar(mut db,"SELECT event_id FROM bridge_event_observers WHERE client_observation_id=$1",[ids[n*2+i].clone()])?
+                            assert a == b
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@tag("postgres")
+test "two accounts of one person share an event but supply only one vote" {
+    provide { crypto.Unaudited, std.sys.Host, tls.Disabled } {
+        let (db, _) = test_database(fixture)?
+        defer { db.close() }
+        let h = sample()
+        h.peers[2].account.person = "2"
+        let event = Event.MemberJoined { player: "Sky" }
+        observe(mut db,mut h,1,notice(FIRST,event,""))?
+        observe(mut db,mut h,2,notice(SECOND,event,""))?
+        assert h.recent.len() == 1
+        assert scalar(mut db,"SELECT count(*) FROM bridge_events")? == "0"
+        observe(mut db,mut h,0,notice(THIRD,event,""))?
+        assert scalar(mut db,"SELECT confidence FROM bridge_events")? == "corroborated"
+        assert scalar(mut db,"SELECT count(*) FROM guild_activity")? == "1"
+        assert scalar(mut db,"SELECT count(*) FROM bridge_event_observers")? == "3"
+    }
+}

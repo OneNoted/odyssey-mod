@@ -1,0 +1,52 @@
+namespace discord
+
+@derive(Copy, Eq, Show)
+pub enum Error {
+    Malformed
+    TooLong
+    TooLate { sent: bool }
+    Network { sent: bool }
+    RateLimited { retry_ms: u64 }
+    Api { status: u16, code: Option<u64>, sent: bool }
+}
+
+pub struct Config {
+    pub token: std.Redacted<str>
+    pub guild: Id
+    pub application: Id
+    pub intents: Intents
+}
+
+@derive(Copy, Eq)
+pub struct Intents { pub bits: u64 }
+
+pub fn Intents.for_bot(audit: bool) -> Intents {
+    let core: u64 = 1 | 2 | 8 | 512 | 32768
+    let extra: u64 = 4 | 64 | 128 | 1024 | 65536 | (1 << 21) | (1 << 24)
+    Intents { bits: if audit { core | extra } else { core } }
+}
+
+priv const MS: u64 = 1_000_000
+
+priv fn random_unit() -> f64 needs { std.sys.Random } {
+    let bytes = std.sys.Random.bytes(4) ?? return 0.5
+    let n: u64 = 0
+    for b in bytes { n = n * 256 + b.to_u64() }
+    n.to_f64() / 4294967296.0
+}
+
+priv fn json<T: std.Json>(text: str) -> T fails { Error } {
+    std.json.decode<T>(text) ?? fail Error.Malformed
+}
+
+priv fn field(value: std.json.Value, key: str) -> std.json.Value {
+    value.get(key) ?? std.json.Value.Null
+}
+
+priv fn string(value: std.json.Value, key: str) -> str {
+    field(value, key).as_str() ?? ""
+}
+
+priv fn number(value: std.json.Value, key: str) -> u64 fails { Error } {
+    field(value, key).as_u64() ?? fail Error.Malformed
+}

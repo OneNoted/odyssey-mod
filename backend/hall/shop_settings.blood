@@ -1,0 +1,260 @@
+namespace hall
+
+@derive(std.Json)
+priv struct Stock {
+    item: str = "", slot: str = "", label: str = "", price: u64 = 0, style: std.json.Value = .Null,
+    position: u64 = 1, hidden: bool = true, ends: str = "", copies: u64 = 0, sold: u64 = 0,
+}
+
+priv fn shop_slots() -> Vec<(str,str)> {
+    [("new","New"),("name","Names"),("title","Titles"),
+     ("accent","Accents"),("owned","Yours")]
+}
+
+priv fn shop_home(mut db: pg.Conn,svc: Service,p: Panel) -> discord.Reply needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+    let b = svc.hall.book
+    let ns = b.space
+    let items = rows(mut db,"""
+        SELECT item,label,slot,price,CASE WHEN hidden THEN 'Hidden' WHEN sold>=copies THEN 'Sold out'
+          WHEN ends<=now() THEN 'Ended' ELSE 'On sale' END,position FROM $ns.offer
+        WHERE guild=$1 ORDER BY position,item LIMIT 11 OFFSET $2
+        """,[b.guild.clone(),"${p.index}"])?
+    let unit = svc.config.progression.currency.get("icon") ?? ""
+    let parts: Vec<discord.Component> = [discord.Component.text("## Shop\n-# New items stay hidden until you show them. Owners keep hidden items.")]
+    let choices: Vec<discord.Choice> = []
+    let nav = settings_page(mut items,p,"shop",panel_id(p,"view","progression"),("Previous","Next"))
+    for item in items {
+        let info = "${item[5]} · ${item[2]} · $unit ${item[3]} · ${item[4]}"
+        parts.push(discord.Component.text("**${item[1]}**  ·  $info"))
+        choices.push(discord.Choice { value: item[0].clone(),label: item[1].clone(),description: .Some(info) })
+    }
+    if !choices.is_empty() { parts.push(discord.Component.row([discord.Component.select(panel_id(p,"shopitem"),.Strings(choices),"Edit an item…")])) }
+    let kinds: Vec<discord.Choice> = []
+    let sections: Vec<discord.Choice> = []
+    let names = rows(mut db,"SELECT slot,label FROM $ns.shop_section WHERE guild=$1",[b.guild.clone()])?
+    for (key,label) in shop_slots() {
+        let title = names.find({ row => row[0]==key })
+        let choice = discord.Choice { value: key.clone(),label: if title is .Some(row) { row[1].clone() } else { label.clone() } }
+        sections.push(choice.clone())
+        if key!="new" && key!="owned" { kinds.push(discord.Choice { value: key.clone(),label: label.clone() }) }
+    }
+    parts.push(discord.Component.row([discord.Component.select(panel_id(p,"shopadd"),.Strings(kinds),"Add an item…")]))
+    parts.push(discord.Component.row([discord.Component.select(panel_id(p,"shopsection"),.Strings(sections),"Section names and order…")]))
+    parts.push(discord.Component.row(nav))
+    settings_update(svc,parts)
+}
+
+priv fn style_text(style: std.json.Value) -> str {
+    let colors: Vec<str> = []
+    for color in array(field(style,"colors")) {
+        let n = color.as_u64() ?? return ""
+        let rgb: Vec<u8> = [((n>>16)&255).to_u8(),((n>>8)&255).to_u8(),(n&255).to_u8()]
+        colors.push("#${std.enc.hex_str(rgb)}")
+    }
+    if colors.is_empty() { string(style,"text") } else { std.text.join(colors," ") }
+}
+
+priv fn shop_detail(svc: Service,p: Panel,s: Stock) -> discord.Reply {
+    let unit = svc.config.progression.currency.get("icon") ?? ""
+    let status = if s.hidden { "Hidden" } else { "Listed" }
+    let until = if s.ends.is_empty() { "No end" } else { "${s.ends} UTC" }
+    let limit = if s.copies==0 { "Unlimited" } else { "${s.copies} copies" }
+    let look = if number(s.style,"width")>0 { "${number(s.style,"width")} × ${number(s.style,"height")} pixels" } else { style_text(s.style) }
+    let detail = "## ${s.label}\n**${s.slot}**  ·  $look\n**Price**  $unit ${s.price}  ·  $status  ·  Order ${s.position}"
+    detail.push("\n**Sale**  $until  ·  $limit  ·  ${s.sold} sold")
+    settings_update(svc,[discord.Component.text(detail),
+        discord.Component.row([discord.Component.button(panel_id(p,"shop"),"Back",2,false),
+            discord.Component.button(panel_id(p,"shopedit",s.item),"Edit",2,false),
+            discord.Component.button(panel_id(p,"shopsale",s.item),"Sale and order",2,false),
+            discord.Component.button(panel_id(p,"shopshow",s.item),if s.hidden { "Show" } else { "Hide" },if s.hidden { 1 } else { 4 },false)])])
+}
+
+priv fn shop_modal(p: Panel,s: Stock,sale: bool) -> discord.Reply {
+    let parts: Vec<discord.Component> = []
+    if sale {
+        parts.push(quest_input("position","Order","${s.position}","Lower numbers appear first."))
+        parts.push(quest_input("ends","Sale ends in UTC",s.ends,"Use 2027-01-03 20:00 or leave empty.",false))
+        parts.push(quest_input("copies","Total copies",if s.copies==0 { "" } else { "${s.copies}" },"${s.sold} sold. Leave empty for no limit.",false))
+    } else {
+        parts.push(quest_input("label","Item name",s.label))
+        parts.push(quest_input("price","Price",if s.price==0 { "" } else { "${s.price}" },"Choose 1 to 1,000,000."))
+        if s.slot=="title" { parts.push(quest_input("style","Title",style_text(s.style))) }
+        else if s.slot is "frame" | "badge" {
+            let label = if s.item.is_empty() { "Picture" } else { "Picture (leave blank to keep)" }
+            let hint = if s.slot=="frame" { "At 12 × 12 the face fills the inner 8 × 8." } else { "Use 24 × 24 for finer dots." }
+            parts.push(discord.Component.label(label,discord.Component.upload("file",s.item.is_empty()),"$SHOP_PICTURE $hint"))
+        } else { parts.push(quest_input("style","One or two colors",style_text(s.style),"Use #ffaa88 or #ffaa88 #ff7766.")) }
+    }
+    let key = if s.item.is_empty() { "+${s.slot}" } else { s.item.clone() }
+    .Modal { custom_id: panel_id(p,if sale { "shoplimit" } else { "shopsave" },key),
+        title: if sale { "Sale and order" } else if s.item.is_empty() { "Add a look" } else { "Edit a look" },
+        components: discord.components(parts) ?? return applicant_note("Reopen /settings.") }
+}
+
+priv fn shop_style(slot: str,text: str) -> Option<std.json.Value> {
+    if slot=="title" {
+        if !safe_text(text,80) { return .None }
+        return (try std.json.Value.parse("{\"text\":${std.json.encode(text)}}")).ok()
+    }
+    if !(slot is "name" | "accent") { return .None }
+    let colors: Vec<u32> = []
+    for value in text.split(" ") {
+        let color = (accent_color(value) ?? .None) ?? return .None
+        colors.push(color)
+    }
+    if colors.is_empty() || colors.len()>2 { return .None }
+    (try std.json.Value.parse("{\"colors\":${std.json.encode(colors)}}")).ok()
+}
+
+priv fn save_stock(mut db: pg.Conn,mut svc: Service,p: Panel,i: discord.Interaction,s: Stock,section: bool) -> discord.Reply
+    needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+    let b = svc.hall.book.clone()
+    let ns = b.space
+    let what = if section { "section" } else if s.hidden { "hidden item" } else { "item" }
+    let saved = db.tx<bool>({ mut tx: pg.Conn =>
+        if s.copies>0 {
+            let _ = scalar(mut tx,"SELECT guild FROM $ns.settings WHERE guild=$1 FOR UPDATE",[b.guild.clone()])?
+            if scalar(mut tx,"SELECT sold>$3::int FROM $ns.shop_item WHERE guild=$1 AND item=$2",
+                [b.guild.clone(),s.item.clone(),"${s.copies}"])?=="t" { return false }
+        }
+        if !commit_change(mut tx,b,b.doc,i.user.text(),"catalogue/${s.slot}","Updated shop $what · ${s.label}")? { return false }
+        if section {
+            let _ = rows(mut tx,"""
+              INSERT INTO $ns.shop_section(guild,slot,label,position) VALUES($1,$2,$3,$4::int)
+              ON CONFLICT(guild,slot) DO UPDATE SET label=excluded.label,position=excluded.position
+              """,[b.guild.clone(),s.slot.clone(),s.label.clone(),"${s.position}"])?
+        } else {
+            let _ = rows(mut tx,"""
+              INSERT INTO $ns.shop_section(guild,slot,label,position)
+                SELECT $1,x->>'value',x->>'label',n FROM jsonb_array_elements($2::jsonb) WITH ORDINALITY AS slots(x,n)
+                WHERE x->>'value' IN ('new','owned',$3) ON CONFLICT DO NOTHING
+              """,[b.guild.clone(),std.json.encode(app_choices(shop_slots())),s.slot.clone()])?
+            let _ = rows(mut tx,"""
+              INSERT INTO $ns.shop_item AS v(guild,item,slot,label,price,style,position,hidden,ends,copies,listed)
+              VALUES($1,$2,$3,$4,$5::int,$6::jsonb,$7::int,$8::bool,nullif($9,'')::timestamp AT TIME ZONE 'UTC',nullif($10::int,0),NULL)
+              ON CONFLICT(guild,item) DO UPDATE SET label=excluded.label,price=excluded.price,style=excluded.style,
+                position=excluded.position,hidden=excluded.hidden,ends=excluded.ends,copies=excluded.copies,
+                listed=coalesce(v.listed,CASE WHEN NOT excluded.hidden THEN now() END),revision=v.revision+1
+              """,[b.guild.clone(),s.item.clone(),s.slot.clone(),s.label.clone(),"${s.price}",s.style.encode(),
+                "${s.position}","${s.hidden}",s.ends.clone(),"${s.copies}"])?
+        }
+        true
+    })?
+    if !saved { return applicant_note("The shop changed. Reopen /settings.") }
+    svc.hall.book.revision += 1
+    let next = p.clone()
+    next.revision += 1
+    if section { return shop_home(mut db,svc,next)? }
+    shop_detail(svc,next,s)
+}
+
+priv fn shop_setting(mut db: pg.Conn,mut svc: Service,p: Panel,i: discord.Interaction,action: str,arg: str,art: Option<str>) -> discord.Reply
+    needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+    let bad = applicant_note("Reopen the shop in /settings.")
+    let b = svc.hall.book.clone()
+    let ns = b.space
+    if (i.kind==5)!=(action is "shopsave" | "shoplimit" | "shoprename") { return bad }
+    if action=="shop" { return shop_home(mut db,svc,p)? }
+    let key = if arg.is_empty() { i.values.get_cloned(0) ?? return bad } else { arg.clone() }
+    let slot = key.strip_prefix("+") ?? key.clone()
+    let s = Stock {}
+    if action=="shopsection" || action=="shoprename" || action=="shopadd" || key.starts_with("+") {
+        let options = shop_slots()
+        let n = options.find_index({ k => k.0==slot }) ?? return bad
+        s.slot = slot.clone()
+        if action=="shopsection" {
+            let current = rows(mut db,"SELECT label,position FROM $ns.shop_section WHERE guild=$1 AND slot=$2",[b.guild.clone(),slot.clone()])?
+            let label = if current.is_empty() { options[n].1.clone() } else { current[0][0].clone() }
+            let order = if current.is_empty() { "${n+1}" } else { current[0][1].clone() }
+            return .Modal { custom_id: panel_id(p,"shoprename",slot), title: "Edit section",
+              components: discord.components([quest_input("label","Section name",label),quest_input("position","Order",order)]) ?? return bad }
+        }
+        if action!="shoprename" && (slot=="new" || slot=="owned") { return bad }
+        if action=="shopadd" { return shop_modal(p,s,false) }
+        s.item = "i${p.revision}"
+    } else {
+        let raw = scalar(mut db,"""
+            SELECT to_jsonb(s)||jsonb_build_object('ends',coalesce(to_char(ends AT TIME ZONE 'UTC','YYYY-MM-DD HH24:MI'),''),
+              'copies',coalesce(copies,0)) FROM $ns.shop_item s WHERE guild=$1 AND item=$2
+            """,[b.guild.clone(),key])?
+        s = std.json.decode<Stock>(raw) ?? return bad
+        if action=="shopitem" { return shop_detail(svc,p,s) }
+        if action=="shopedit" || action=="shopsale" { return shop_modal(p,s,action=="shopsale") }
+        if action=="shopshow" {
+            s.hidden = !s.hidden
+            return save_stock(mut db,mut svc,p,i,s,false)?
+        }
+    }
+    let fields = popup_fields(i.components) ?? return bad
+    if action!="shoplimit" {
+        s.label = quest_value(fields,"label")
+        if !safe_text(s.label,if action=="shoprename" { 40 } else { 80 }) { return applicant_note("Use a short name.") }
+    }
+    if action=="shopsave" {
+        s.price = std.num.parse_u64(quest_value(fields,"price")) ?? 0
+        if s.price==0 || s.price>1000000 { return applicant_note("Choose a price from 1 to 1,000,000.") }
+        if s.slot is "frame" | "badge" {
+            if fields.get_view("file") is .Some(input) && !array(field(input,"values")).is_empty() {
+                let data = art ?? return .DeferUpdate
+                s.style = std.json.Value.parse(data) ?? return applicant_note("$SHOP_PICTURE Reopen /settings.")
+            } else if number(s.style,"width")==0 { return applicant_note("Choose a picture.") }
+        } else {
+            s.style = shop_style(s.slot,quest_value(fields,"style")) ?? return applicant_note("Check the colors or title.")
+        }
+    } else {
+        s.position = std.num.parse_u64(quest_value(fields,"position")) ?? 0
+        if s.position==0 || s.position>1000000 { return applicant_note("Choose an order from 1 to 1,000,000.") }
+        if action=="shoplimit" {
+            let copies = quest_value(fields,"copies")
+            s.copies = if copies.is_empty() { 0u64 } else { std.num.parse_u64(copies) ?? return bad }
+            if !copies.is_empty() && (s.copies==0 || s.copies>1000000 || s.copies<s.sold) { return applicant_note("Check the copy limit and how many have sold.") }
+            let ends = quest_value(fields,"ends")
+            if ends.is_empty() { s.ends = "" }
+            else if ends!=s.ends {
+                let stamp = event_when(mut db,ends,"UTC")?
+                if stamp.is_empty() { return applicant_note("Choose a future time in the next year.") }
+                s.ends = scalar(mut db,"SELECT to_char($1::timestamptz AT TIME ZONE 'UTC','YYYY-MM-DD HH24:MI')",[stamp])?
+            }
+        }
+    }
+    save_stock(mut db,mut svc,p,i,s,action=="shoprename")?
+}
+
+priv const SHOP_PNG: u64 = 32768
+priv const SHOP_PICTURE: str = "Use a still PNG, 12 × 12 or 24 × 24 pixels, up to 32 KiB."
+
+priv fn shop_file(i: discord.Interaction,raw: std.json.Value) -> Option<AuditFile> {
+    let inputs = popup_fields(i.components) ?? return .None
+    let upload = inputs.get_view("file") ?? return .None
+    let ids = array(field(upload,"values"))
+    if number(upload,"type")!=19 || ids.len()!=1 { return .None }
+    let id = ids[0].as_str() ?? return .None
+    let files = field(field(field(raw,"data"),"resolved"),"attachments")
+    if !snowflake(id) || files.len()!=1 { return .None }
+    let file = std.json.decode<AuditFile>(field(files,id).encode()) ?? return .None
+    if file.id!=id || file.size==0 || file.size>SHOP_PNG || audit_file_type(file)!="png" || !audit_file_policy(file,0).is_empty() { return .None }
+    .Some(file)
+}
+
+priv fn shop_pixels(bytes: [u8]) -> Option<str> {
+    let picture = still_png(bytes,false,SHOP_PNG,24,24) ?? return .None
+    if picture.w!=picture.h || (picture.w!=12 && picture.w!=24) { return .None }
+    let art = std.enc.base64_str(picture.pixels,.Standard)
+    .Some("{\"width\":${picture.w},\"height\":${picture.h},\"art\":\"$art\"}")
+}
+
+priv fn shop_picture(file: AuditFile) -> Option<str> needs { http.Client } {
+    let bytes = download_attachment(file,file.size) ?? return .None
+    if bytes.len()!=file.size { return .None }
+    shop_pixels(bytes)
+}
+
+priv fn finish_picture(mut db: pg.Conn,mut svc: Service,i: discord.Interaction,permissions: u64,style: str) -> ResponseJob
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { pg.Error } {
+    let reply = settings_action(mut db,mut svc,i,permissions,[],.Some(style.clone()))?
+    let body = match reply {
+        .Update { body } | .Message { body, .. } => body.clone(),
+        _ => content("Reopen /settings."),
+    }
+    ResponseJob { feature: .Some(.Progression), interaction: i.clone(), body }
+}

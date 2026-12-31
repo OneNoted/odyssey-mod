@@ -1,0 +1,117 @@
+namespace hall
+
+priv fn player_info(origin: str, name: str, full: bool) -> Option<std.json.Value> needs { http.Client } {
+    let bad = "{\"username\":${std.json.encode(name)},"
+    if full && (!valid_ign(name) || name.len()<3) { return (try std.json.Value.parse("${bad}\"unknown\":true}")).ok() }
+    if !valid_ign(name) && !valid_id(name) { return .None }
+    let base = "$origin/v3/player"
+    let suffix = if full { "?fullResult" } else { "" }
+    let response = request("$base/$name$suffix") ?? return .None
+    if response.status == 300 && full {
+        let options = std.json.decode<Map<str,str>>(response.text() ?? return .None) ?? return .None
+        let matches: Vec<str> = []
+        for id in options.keys_view() {
+            if valid_id(id) && std.text.ascii_lower_str(options.get(id) ?? continue) == std.text.ascii_lower_str(name) { matches.push(id.clone()) }
+        }
+        if matches.len() != 1 { return (try std.json.Value.parse("${bad}\"ambiguous\":true}")).ok() }
+        response = request("$base/${matches[0]}$suffix") ?? return .None
+    }
+    if response.status == 404 && full { return (try std.json.Value.parse("${bad}\"unknown\":true}")).ok() }
+    if response.status != 200 || !json_input(response.body) { return .None }
+    let player = std.json.Value.parse(response.text() ?? return .None) ?? return .None
+    if full && (!valid_id(string(player,"uuid")) || std.text.ascii_lower_str(string(player,"username")) != std.text.ascii_lower_str(name)) {
+        return (try std.json.Value.parse("${bad}\"unknown\":true}")).ok()
+    }
+    let fields = field(player,"restrictions")
+    for key in ["onlineStatus","online_status"] {
+        if fields.get_view(key) is .Some(flag) && (flag.as_bool() ?? true) {
+            let safe = std.json.decode<Map<str,std.json.Value>>(player.encode()) ?? return .None
+            for k in ["online","server","lastJoin"] { let _ = safe.remove(k) }
+            return (try std.json.Value.parse(std.json.encode(safe))).ok()
+        }
+    }
+    .Some(player)
+}
+
+priv fn save_player(mut db: pg.Conn, a: GuildApplication, info: std.json.Value) -> bool needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+    !scalar(mut db,"""
+        UPDATE applications SET profile=$3::jsonb || jsonb_build_object('observedAt',now()),minecraft_uuid=($3::jsonb->>'uuid')::uuid,
+            profile_fetched_at=now(),revision=revision+1,player_card_filename=NULL,player_card_attachment=NULL
+        WHERE id=$1::uuid AND minecraft_username=$2 AND profile IS NULL AND NOT threads_closed RETURNING id
+        """,[a.id.clone(),a.minecraft_username.clone() ?? return false,info.encode()])?.is_empty()
+}
+
+priv fn save_presence(mut db: pg.Conn, a: GuildApplication, info: Option<std.json.Value>) needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+    let player = info ?? .Null
+    let online = field(player,"online").as_bool() ?? false
+    let last = (try std.time.parse_rfc3339(string(player,"lastJoin"))).ok()
+    let login = if last is .Some(t) { t.ns/1000000000 } else { 0 }
+    let _ = rows(mut db,"""
+        INSERT INTO application_outcomes AS o(application_id,review_cycle,presence_checked_at,presence_failures,online_since,online_server)
+        SELECT id,review_cycle,now(),CASE WHEN $3::bool THEN 1 ELSE 0 END,CASE WHEN $4::bool THEN now() END,NULLIF($5,'')
+        FROM applications WHERE id=$1::uuid AND revision=$2::bigint AND state IN ('accepted','invited')
+        ON CONFLICT(application_id,review_cycle) DO UPDATE SET presence_checked_at=now(),
+            presence_failures=CASE WHEN $3 THEN o.presence_failures+1 ELSE 0 END,
+            online_since=CASE WHEN $3 THEN o.online_since WHEN $4 THEN greatest(coalesce(o.online_since,now()),
+                CASE WHEN to_timestamp($6::bigint)<=now() THEN to_timestamp($6::bigint) END) END,
+            online_server=excluded.online_server
+        """,[a.id.clone(),"${a.revision}","${info.is_none()}","$online",if online { string(player,"server") } else { "" },"$login"])?
+}
+
+priv fn refresh_member(mut db: pg.Conn, rest: discord.Rest, guild: str, a: GuildApplication) -> bool
+    needs { std.sys.Net, std.sys.Poll, discord.Transport, std.sys.Clock, std.sys.Random, tls.Tls } fails { pg.Error, discord.Error } {
+    let person = a.discord_user_id
+    let member = match try thread_lookup(rest,"/guilds/$guild/members/$person") {
+        .Ok(m) => m.clone(),
+        .Err(.Api { status: 404, code: .Some(10007), .. }) => std.json.Value.Null,
+        .Err(e) => fail e,
+    }
+    let left = member.is_null()
+    let user = field(member,"user")
+    if !left && string(user,"id") != person { fail discord.Error.Malformed }
+    if !left && a.member_left && a.applicant_thread_id is .Some(id) { thread_member(rest,id,person)? }
+    let label = display(user,string(member,"nick"))
+    let joined = (try std.time.parse_rfc3339(string(member,"joined_at"))).ok()
+    let time = if joined is .Some(t) { "${t.ns/1000000000}" } else { "" }
+    let avatar = audit_avatar(user)
+    let icon = string(member,"avatar")
+    if !icon.is_empty() && name(icon,false) { avatar = "https://cdn.discordapp.com/guilds/$guild/users/$person/avatars/$icon.png" }
+    !scalar(mut db,"""
+        UPDATE applications SET member_left=$2::bool,member_display_name=coalesce(NULLIF($3,''),member_display_name),
+            member_avatar=CASE WHEN $2 THEN member_avatar ELSE NULLIF($4,'') END,member_joined_at=coalesce(NULLIF($5,'')::bigint,member_joined_at),
+            revision=revision+1 WHERE id=$1::uuid AND NOT threads_closed AND
+            (member_left<>$2 OR (NOT $2 AND (member_display_name,member_avatar) IS DISTINCT FROM ($3,NULLIF($4,'')))) RETURNING id
+        """,[a.id.clone(),"$left",label,avatar,time])?.is_empty()
+}
+
+priv fn refresh_applicants(mut db: pg.Conn, rest: discord.Rest, cfg: Config) -> bool
+    needs { std.sys.Net, std.sys.Poll, discord.Transport, std.sys.Clock, std.sys.Random, http.Client, tls.Tls } fails { pg.Error } {
+    let pending = rows(mut db,"""
+        SELECT id,membership_checked_at IS NULL OR membership_checked_at<now()-interval '10 minutes' AS check_member,
+            profile IS NULL AND minecraft_username IS NOT NULL AND (profile_fetched_at IS NULL OR profile_fetched_at<now()-interval '5 minutes') AS check_player,
+            state IN ('accepted','invited') AND (presence_checked_at IS NULL OR presence_checked_at<now()-make_interval(mins=>2<<least(presence_failures,4))) AS check_online
+        FROM applications a LEFT JOIN application_outcomes o ON (o.application_id,o.review_cycle)=(a.id,a.review_cycle)
+        WHERE submitted_at IS NOT NULL AND NOT threads_closed AND state IN ('submitted','queued','accepted','invited')
+        ORDER BY membership_checked_at NULLS FIRST
+        """)?
+    let origin = if cfg.lab is .Some(port) { "http://127.0.0.1:$port" } else { "https://api.wynncraft.com" }
+    for row in pending {
+        if row[1] != "t" && row[2] != "t" && row[3] != "t" { continue }
+        let a = application(mut db,row[0],cfg.tracks)? ?? continue
+        let changed = false
+        if row[1] == "t" {
+            let _ = rows(mut db,"UPDATE applications SET membership_checked_at=now() WHERE id=$1::uuid",[a.id.clone()])?
+            changed = refresh_member(mut db,rest,cfg.room.guild,a) ?? false
+        }
+        if row[2] == "t" && a.minecraft_username is .Some(ign) {
+            let _ = rows(mut db,"UPDATE applications SET profile_fetched_at=now() WHERE id=$1::uuid AND minecraft_username=$2 AND profile IS NULL",[a.id.clone(),ign.clone()])?
+            if player_info(origin,ign,true) is .Some(info) { changed = save_player(mut db,a,info)? || changed }
+        }
+        if !changed && row[3] == "t" && !a.route.prefix.is_empty() {
+            let target = a.minecraft_uuid ?? a.minecraft_username ?? ""
+            save_presence(mut db,a,player_info(origin,target,false))?
+        }
+        if changed || (row[3] == "t" && !a.route.prefix.is_empty()) { return true }
+    }
+    false
+}

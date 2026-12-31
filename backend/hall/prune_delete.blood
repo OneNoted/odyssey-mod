@@ -1,0 +1,66 @@
+namespace hall
+
+@derive(Copy)
+priv struct Progress { cleared: u64 = 0, missing: u64 = 0, skipped: u64 = 0 }
+
+priv fn clear_prune(mut db: pg.Conn, rest: discord.Rest, cfg: Config, scope: Moderator, plan: PrunePlan, mut report: Progress)
+    needs { std.sys.Net, std.sys.Poll, discord.Transport, std.sys.Clock, std.sys.Random, tls.Tls } fails { pg.Error, discord.Error } {
+    let base = "/channels/${scope.channel}/messages"
+    let reason = "${prune_prefix(cfg.brand)}${scope.user}"
+    let deadline = tick()+600000
+    let start: u64 = 0
+    for page in 0..(plan.breaks.len()+1) {
+        if tick() >= deadline || !can_prune(mut db,rest,cfg,scope)? { return }
+        let end = if page < plan.breaks.len() { plan.breaks[page] } else { plan.ids.len() }
+        if end <= start || end > plan.ids.len() || end-start > 100 { return }
+        let newest = plan.ids[if plan.filters.oldest { end-1 } else { start }]
+        let before = (std.num.parse_u64(newest) ?? return).saturating_add(1)
+        let batch = get(rest,"$base?limit=100&before=$before")?
+        let messages: Map<str,std.json.Value> = Map.new()
+        for msg in batch { messages.insert(string(msg,"id"),msg.clone()) }
+        let people = bridge_people(mut db,cfg,scope,batch,plan.filters.bridge)?
+        let cutoff = std.num.parse_u64(since_id(std.sys.Clock.wall().ns/1000000-1206000000)) ?? std.u64.MAX
+        let recent: Vec<str> = []
+        let single: Vec<str> = []
+        for n in start..end {
+            let id = plan.ids[n]
+            let .Some(msg) = messages.get_view(id) else { report.missing += 1; continue }
+            if !matches_prune(plan.filters,scope.channel,msg,people) { report.skipped += 1; continue }
+            if (std.num.parse_u64(id) ?? 0) > cutoff { recent.push(id.clone()) } else { single.push(id.clone()) }
+        }
+        start = end
+        if recent.len() > 1 {
+            if tick() >= deadline || !can_prune(mut db,rest,cfg,scope)? || tick() >= deadline { return }
+            let _ = rest.call(discord.Request { method: .Post, path: "$base/bulk-delete", reason: reason.clone(),
+                repeat: .Once, body: "{\"messages\":${std.json.encode(recent)}}" })?
+            report.cleared += recent.len()
+        } else if recent.len() == 1 { single.push(recent[0].clone()) }
+        for id in single {
+            if tick() >= deadline || !can_prune(mut db,rest,cfg,scope)? { return }
+            if tick() >= deadline { return }
+            let _ = rest.call(discord.Request { method: .Delete, path: "$base/$id", reason: reason.clone(), repeat: .Once }) catch {
+                discord.Error.Api { status: 404, code: .Some(10008), .. } => { report.missing += 1; continue },
+                e => fail e,
+            }
+            report.cleared += 1
+        }
+    }
+}
+
+priv fn finish_prune(mut db: pg.Conn, rest: discord.Rest, cfg: Config, scope: Moderator, control: str) -> str
+    needs { std.sys.Net, std.sys.Poll, discord.Transport, std.sys.Clock, std.sys.Random, tls.Tls } fails { pg.Error } {
+    let ns = settings_space(cfg)
+    let result = rows(mut db,"""
+        DELETE FROM $ns.prune_previews WHERE guild=$1 AND actor=$2 AND channel=$3 AND ($4=confirm OR $4=cancel)
+          AND expires>now() RETURNING plan,confirm=$4
+        """,[cfg.room.guild.clone(),scope.user.clone(),scope.channel.clone(),hash(control)])?
+    if result.is_empty() { return "This preview is no longer available. Run /prune again." }
+    if result[0][1] != "t" { return "Cancelled. No messages deleted." }
+    let plan = std.json.decode<PrunePlan>(result[0][0]) ?? fail .Codec("prune plan")
+    let report = Progress {}
+    let done: Option<()> = try clear_prune(mut db,rest,cfg,scope,plan,mut report)
+    let left = plan.ids.len()-report.cleared-report.skipped-report.missing
+    let text = "Cleared ${report.cleared} · Skipped ${report.skipped} · Already gone ${report.missing}"
+    if done.is_none() || left > 0 { text.push("\nStopped with $left unconfirmed. Check access and run a fresh preview.") }
+    text
+}

@@ -1,0 +1,114 @@
+{
+  "client": [
+    {"type": "hello", "mod": "1.0.0", "minecraft": "26.4.1", "after": 4120},
+    {"type": "say", "id": "c1", "text": "anyone up for a raid?"},
+    {"type": "say", "id": "c2", "text": "me!", "reply_to": "m4118"},
+    {"type": "say", "id": "c14", "text": ":wave: :wave: :wave: :wave: :wave: :wave: :wave: :wave: :wave: :wave: :wave: :wave: :wave: :wave: :wave: :wave:"},
+    {"type": "line", "id": "c3", "grant": 7, "author": "Brannoc", "text": "gg everyone"},
+    {"type": "line", "id": "c4", "grant": 7, "author": "Brannoc", "text": "look at \udbc0\udc01", "items": [{"kind": "wynntils", "encoded": "\udbc0\udc01", "name": "Test item", "color": 11141290}]},
+    {"type": "event", "id": "c5", "grant": 7, "event": {"type": "member_joined", "player": "Thessaly"}},
+    {"type": "event", "id": "c13", "grant": 7, "event": {"type": "bank_deposit", "player": "Brannoc", "count": 2, "item": "Light Paper"}, "actor": "Brannoc"},
+    {"type": "do", "id": "c6", "action": "wear", "slot": "name", "item": "name-dawn"},
+    {"type": "do", "id": "c7", "action": "wear", "slot": "name", "item": null},
+    {"type": "do", "id": "c8", "action": "buy", "item": "frame-ring", "revision": 1, "price": 400},
+    {"type": "do", "id": "c9", "action": "gift", "item": "frame-ring", "to": "900000000000000102"},
+    {"type": "do", "id": "c10", "action": "swap", "card": "d42"},
+    {"type": "do", "id": "c11", "action": "join", "event": "e9"},
+    {"type": "do", "id": "c12", "action": "leave", "event": "e9"}
+  ],
+  "server": [
+    {"type": "access", "state": "member", "person": "900000000000000101", "accounts": [{"uuid": "b7a22000-0000-4000-8000-00000000000b", "name": "Brannoc", "main": true}, {"uuid": "b7a22000-0000-4000-8000-0000000000a1", "name": "Brannoc_Alt", "main": false}], "guild_chat": true, "guild": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", "relay": {"grant": 7, "guild": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", "roster": ["Brannoc", "Ysolde", "Thessaly"]}},
+    {"type": "access", "state": "guest", "person": "900000000000000103", "accounts": [{"uuid": "5c0a7000-0000-4000-8000-00000000000a", "name": "Scout", "main": true}], "guild_chat": false, "guild": "11111111-2222-4333-8444-555555555555", "until": "2027-01-03T18:00:00Z"},
+    {"type": "access", "state": "unlinked", "link": "https://discord.com/channels/60"},
+    {"type": "access", "state": "none", "person": "900000000000000104", "accounts": []},
+    {"type": "people", "full": true, "set": [
+      {"id": "900000000000000101", "name": "Wren", "accounts": [{"uuid": "b7a22000-0000-4000-8000-00000000000b", "name": "Brannoc", "world": "WC1"}], "role": {"label": "Warden", "colors": [15774258]}, "level": 21, "look": {"name": "name-dawn", "frame": "frame-ring"}, "guest": false},
+      {"id": "900000000000000103", "name": "Pip", "accounts": [], "role": null, "level": 1, "look": {}, "guest": true}
+    ]},
+    {"type": "people", "set": [{"id": "900000000000000103", "name": "Pip", "accounts": [{"uuid": "5c0a7000-0000-4000-8000-00000000000a", "name": "Scout"}], "role": null, "level": 2, "look": {}, "guest": true}], "remove": ["900000000000000109"]},
+    {"type": "chat", "seq": 4121, "id": "m4121", "source": "channel", "from": "900000000000000101", "author": "Wren", "account": "b7a22000-0000-4000-8000-00000000000b", "text": "anyone up for a raid?", "sent_at": "2026-12-28T00:10:00Z"},
+    {"type": "chat", "seq": 4122, "id": "m4122", "source": "discord", "from": "900000000000000102", "author": "Kestrel", "text": "me!", "sent_at": "2026-12-28T00:10:04Z", "reply": {"id": "m4121", "from": "900000000000000101", "text": "anyone up for a raid?"}, "ping": true},
+    {"type": "chat", "seq": 4123, "id": "m4123", "source": "guild", "guild": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", "author": "Ysolde", "text": "selling this", "sent_at": "2026-12-28T00:10:09Z", "items": [{"kind": "wynntils", "encoded": "\udbc0\udc01", "name": "Test item", "color": 11141290}]},
+    {"type": "chat", "seq": 4124, "id": "m4124", "source": "discord", "from": "900000000000000102", "text": "nice <:wave:910000000000000055> @Wren", "sent_at": "2026-12-28T00:10:12Z", "reply": {"id": "m4123"}, "files": [{"url": "https://cdn.discordapp.com/attachments/1/2/cat.png", "name": "cat.png", "type": "image/png", "size": 48211, "width": 640, "height": 480}]},
+    {"type": "chat", "seq": 4125, "id": "m4125", "source": "channel", "from": "900000000000000101", "account": "b7a22000-0000-4000-8000-00000000000b", "text": "<:wave:910000000000000055> <:wave:910000000000000055> <:wave:910000000000000055> <:wave:910000000000000055> <:wave:910000000000000055> <:wave:910000000000000055> <:wave:910000000000000055> <:wave:910000000000000055> <:wave:910000000000000055> <:wave:910000000000000055> <:wave:910000000000000055> <:wave:910000000000000055> <:wave:910000000000000055> <:wave:910000000000000055> <:wave:910000000000000055> <:wave:910000000000000055>", "sent_at": "2026-12-28T00:10:13Z"},
+    {"type": "chat", "seq": 4126, "id": "m4126", "source": "discord", "from": "900000000000000102", "text": "", "sent_at": "2026-12-28T00:10:14Z", "files": [{"url": "https://cdn.discordapp.com/attachments/1/3/sun.png", "name": "sun.png", "type": "image/png", "size": 720, "width": 64, "height": 64}]},
+    {"type": "gone", "id": "m4122"},
+    {"type": "ack", "id": "c1", "ok": true, "seq": 4121},
+    {"type": "ack", "id": "c4", "ok": true, "seq": 4123, "image": "m4123"},
+    {"type": "ack", "id": "c14", "ok": true, "seq": 4125},
+    {"type": "ack", "id": "c15", "ok": false, "reason": "too_long"},
+    {"type": "ack", "id": "c8", "ok": false, "reason": "too_expensive"},
+    {"type": "me", "level": 21, "xp": 42350, "from": 42000, "to": 46200, "coins": 540, "quests": [
+      {"id": "d41", "kind": "daily", "icon": "raid", "text": "Complete 2 guild raids", "done": 1, "goal": 2, "ends_at": "2026-12-29T00:00:00Z", "state": "open", "coins": 10},
+      {"id": "d42", "kind": "daily", "icon": "world", "text": "Finish 3 world events", "done": 0, "goal": 3, "ends_at": "2026-12-29T00:00:00Z", "state": "open", "can_swap": true, "coins": 10, "note": "May count after you log out."},
+      {"id": "d43", "kind": "daily", "icon": "cave", "text": "Explore a cave", "done": 2, "goal": 1, "ends_at": "2026-12-29T00:00:00Z", "state": "paid", "coins": 10},
+      {"id": "w1", "kind": "weekly", "icon": "raid", "text": "Complete 8 guild raids", "done": 2, "goal": 8, "other": {"text": "Be around on 4 days", "done": 1, "goal": 4}, "ends_at": "2027-01-04T00:00:00Z", "state": "open", "coins": 80},
+      {"id": "g1", "kind": "guild", "icon": "raid", "text": "Complete 60 guild raids together", "done": 40, "goal": 60, "people": 12, "ends_at": "2027-01-04T00:00:00Z", "state": "open", "coins": 40}
+    ], "look": {"name": "name-dawn", "frame": "frame-ring"}},
+    {"type": "me", "level": 2, "xp": 260, "from": 200, "to": 600, "coins": null, "quests": [
+      {"id": "d51", "kind": "daily", "icon": "chat", "text": "Say hello", "done": 1, "goal": 1, "ends_at": "2026-12-29T00:00:00Z", "state": "finished"},
+      {"id": "w2", "kind": "weekly", "icon": "presence", "text": "Be around on 4 days", "done": 3, "goal": 4, "ends_at": "2026-12-28T00:00:00Z", "state": "settling"}
+    ], "look": {}},
+    {"type": "me", "level": null, "coins": null, "quests": null, "look": {}},
+    {"type": "moment", "kind": "level", "level": 21},
+    {"type": "moment", "kind": "level", "level": 10, "preview": true},
+    {"type": "moment", "kind": "progress", "id": "d41", "icon": "raid", "text": "Complete 2 guild raids", "by": 2, "done": 2, "goal": 2, "guild": false},
+    {"type": "moment", "kind": "progress", "id": "e10", "icon": "raid", "text": "A hundred raids", "by": 2, "done": 5, "goal": 100, "guild": true},
+    {"type": "moment", "kind": "card", "id": "d43", "text": "Explore a cave", "coins": 10},
+    {"type": "moment", "kind": "card", "id": "d51", "text": "Say hello"},
+    {"type": "moment", "kind": "coins", "coins": 40, "text": "Raid night"},
+    {"type": "moment", "kind": "event", "event": "e9", "text": "Raid night", "starts_at": "2026-12-28T20:00:00Z"},
+    {"type": "moment", "kind": "gift", "from": "900000000000000102", "item": "frame-ring"},
+    {"type": "notice", "code": "gap", "text": "Some messages were missed."},
+    {"type": "notice", "code": "event_cancelled", "text": "Raid night is cancelled: The server is down."},
+    {"type": "notice", "code": "guest_ending", "text": "Your visit ends tomorrow."},
+    {"type": "notice", "code": "guest_ended", "text": "Your guest pass ended. Ask for a new one in Discord."}
+  ],
+  "guest_presence": [
+    {"type": "access", "state": "guest", "person": "900000000000000103", "accounts": [{"uuid": "5c0a7000-0000-4000-8000-00000000000a", "name": "Scout", "main": true}], "guild_chat": true},
+    {"type": "people", "full": true, "set": [
+      {"id": "900000000000000101", "name": "Wren", "accounts": [{"uuid": "b7a22000-0000-4000-8000-00000000000b", "name": "Brannoc", "online": true}, {"uuid": "b7a22000-0000-4000-8000-0000000000a1", "name": "Brannoc_Alt", "online": false}], "role": null, "level": null, "look": {}, "guest": false}
+    ]},
+    {"type": "access", "state": "guest", "person": "900000000000000103", "accounts": [{"uuid": "5c0a7000-0000-4000-8000-00000000000a", "name": "Scout", "main": true}], "guild_chat": false},
+    {"type": "people", "full": true, "set": [
+      {"id": "900000000000000101", "name": "Wren", "accounts": [{"uuid": "b7a22000-0000-4000-8000-00000000000b", "name": "Brannoc"}, {"uuid": "b7a22000-0000-4000-8000-0000000000a1", "name": "Brannoc_Alt"}], "role": null, "level": null, "look": {}, "guest": false}
+    ]}
+  ],
+  "stale_roster": [
+    {"type": "access", "state": "member", "person": "1", "accounts": [{"uuid": "11111111-2222-4333-8444-555555555555", "name": "Quartz", "main": true}], "guild_chat": true, "guild": "aaaaaaaa-2222-4333-8444-555555555555", "relay": {"grant": 1, "guild": "aaaaaaaa-2222-4333-8444-555555555555", "roster": ["Basalt", "Gneiss", "Quartz"]}},
+    {"type": "access", "state": "none"},
+    {"type": "access", "state": "member", "person": "1", "accounts": [{"uuid": "11111111-2222-4333-8444-555555555555", "name": "Quartz", "main": true}], "guild_chat": true, "guild": "aaaaaaaa-2222-4333-8444-555555555555", "relay": {"grant": 2, "guild": "aaaaaaaa-2222-4333-8444-555555555555", "roster": ["Basalt", "Gneiss", "Quartz"]}}
+  ],
+  "https": {
+    "GET /api/v3/shop": {"coins": 540, "revision": 1, "sections": [
+      {"id": "new", "label": "New", "total": 2, "next": null, "items": ["name-dawn", "frame-ring"]},
+      {"id": "frame", "label": "Frames", "total": 1, "next": null, "items": ["frame-ring"]},
+      {"id": "name", "label": "Names", "total": 1, "next": null, "items": ["name-dawn"]},
+      {"id": "title", "label": "Titles", "total": 1, "next": null, "items": ["title-early"]},
+      {"id": "owned", "label": "Yours", "total": 2, "next": null, "items": ["name-dawn", "title-early"]}
+    ], "items": [
+      {"id": "name-dawn", "kind": "name", "text": "Dawn", "revision": 1, "price": 600, "owned": true, "new": true, "style": {"colors": [16757575, 16740207]}},
+      {"id": "frame-ring", "kind": "frame", "text": "Ring", "revision": 1, "price": 400, "owned": false, "new": true, "style": {"width": 12, "height": 12, "art": "AAAAAAAAAAAAAAAA/8lm///JZv//8LD///Cw///JZv//yWb/AAAAAAAAAAAAAAAAAAAAAP/wsP//8LD/AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA//Cw///wsP8AAAAAAAAAAP/JZv8AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAP/JZv8AAAAA/8lm/wAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD/yWb//8lm/wAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD/yWb///Cw/wAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD/8LD///Cw/wAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD/8LD//8lm/wAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD/yWb//8lm/wAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD/yWb/AAAAAP/JZv8AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAP/JZv8AAAAAAAAAAP/wsP//8LD/AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA//Cw///wsP8AAAAAAAAAAAAAAAAAAAAA/8lm///JZv//8LD///Cw///JZv//yWb/AAAAAAAAAAAAAAAA"}},
+      {"id": "title-early", "kind": "title", "text": "Early bird", "revision": 1, "price": null, "owned": true, "new": false, "remaining": 0, "style": {"text": "Early bird"}}
+    ]},
+    "GET /api/v3/looks?ids=name-dawn": {"items": [{"id": "name-dawn", "kind": "name", "revision": 1, "style": {"colors": [16757575, 16740207]}}]},
+    "GET /api/v3/history": {"rows": [
+      {"id": "h82", "at": "2026-12-28T00:04:00Z", "text": "Tonight: one cave", "xp": 0, "coins": 20},
+      {"id": "h81", "at": "2026-12-28T00:02:00Z", "text": "Guild raid", "xp": 40, "coins": 0}
+    ], "more": true},
+    "GET /api/v3/events": {"events": [
+      {"id": "e9", "text": "Raid night", "icon": "raid", "starts_at": "2026-12-28T20:00:00Z", "ends_at": "2026-12-28T22:00:00Z", "pay": 40, "people": 14, "joined": true, "individual": false, "must_join": false, "goal": null},
+      {"id": "e10", "text": "A hundred raids", "icon": "raid", "starts_at": "2026-12-27T00:00:00Z", "ends_at": "2027-01-03T00:00:00Z", "pay": 40, "people": 41, "joined": true, "individual": false, "must_join": false, "goal": {"done": 78, "goal": 100}}
+    ]},
+    "GET /api/v3/territories": {
+      "guilds": [{"id": "11111111-2222-4333-8444-555555555555", "name": "Flint Lodge", "prefix": "FL", "color": 1193046}],
+      "territories": [
+        {"name": "Brook", "guild": null, "since": null, "hq": false},
+        {"name": "King's Ridge", "guild": 0, "since": 1760000000, "hq": true, "treasury": 1, "defences": 3,
+         "base": [9000, 3600, 3600, 3600, 3600], "production": [9900, 0, 3960, 0, 0], "stored": [19955, 20, 5967, 0, 0], "limit": [20000, 6000, 6000, 6000, 6000]},
+        {"name": "Spring", "guild": 0, "since": 1760000030, "hq": false}
+      ]
+    },
+    "GET /api/v3/emoji": {"emoji": [{"id": "910000000000000055", "name": "wave", "animated": false}, {"id": "910000000000000056", "name": "party", "animated": true}]}
+  }
+}

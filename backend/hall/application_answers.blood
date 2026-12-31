@@ -1,0 +1,91 @@
+namespace hall
+
+priv fn literal_answer(text: str) -> str {
+    let out = ""
+    for c in text.chars() {
+        if c == 10 { out.push("\n") }
+        else if c == 64 { out.push("@​") }
+        else if c == 9 { out.push("    ") }
+        else if !invisible(c) || c == 0x200d {
+            if (c >= 33 && c <= 47) || (c >= 58 && c <= 63) || (c >= 91 && c <= 96) || (c >= 123 && c <= 126) {
+                out.push("\\")
+            }
+            out.push_scalar(c)
+        }
+    }
+    out
+}
+
+priv fn displayed_answer(q: Question, answer: FormAnswer) -> str {
+    if answer.text is .Some(text) { return literal_answer(text) }
+    let labels: Vec<str> = []
+    let options = spec(q).options
+    for v in selected(answer) {
+        if options.find_index({ opt => opt.value == v }) is .Some(n) { labels.push(options[n].label.clone()) }
+    }
+    std.text.join(labels,", ")
+}
+
+priv fn answer_break(text: str, limit: u64) -> u64 {
+    let end: u64 = 0
+    let used: u64 = 0
+    let space: u64 = 0
+    while end < text.len() {
+        let next = std.text.next_grapheme(text,end)
+        if text.byte(end) == 92 && next < text.len() { next = std.text.next_grapheme(text,next) }
+        used += std.utf16.utf8_to_utf16(text[end..next]).len()
+        if used > limit {
+            if space > end/2 { return space }
+            if end > 0 { return end }
+            let at = text.floor_char_boundary(limit)
+            return at
+        }
+        if text.byte(end) == 32 || text.byte(end) == 10 { space = next }
+        end = next
+    }
+    end
+}
+
+priv fn answer_pages(a: GuildApplication, first: u64 = 4000) -> Vec<str> {
+    let pages: Vec<str> = []
+    let body = ""
+    let left = first
+    for page in a.form.pages {
+        for q in page.questions {
+            let .Some(answer) = a.answers.get_view(q.key) else { continue }
+            if !visible(q,a.answers) { continue }
+            let value = displayed_answer(q,answer)
+            let at: u64 = 0
+            while at < value.len() {
+                let gap = if body.is_empty() { "" } else { "\n\n" }
+                let more = if at == 0 { "" } else { " (continued)" }
+                let label = "$gap**${q.label}$more**\n"
+                let title = std.utf16.utf8_to_utf16(label).len()
+                let rest: view str = value[at..]
+                if left < 4000 && title+std.utf16.utf8_to_utf16(rest).len() > left {
+                    pages.push(std.mem.take(mut body))
+                    left = 4000
+                    continue
+                }
+                let size = answer_break(rest,left-title)
+                body.push(label)
+                body.push(rest[..size])
+                left -= title+std.utf16.utf8_to_utf16(rest[..size]).len()
+                at += size
+            }
+        }
+    }
+    pages.push(body)
+    pages
+}
+
+priv fn read_answers(a: GuildApplication, page: u64, update: bool) -> discord.Reply {
+    let pages = answer_pages(a)
+    let n = std.num.min(page,pages.len()-1)
+    if pages[n].is_empty() { return applicant_note("No answers yet.") }
+    let buttons: Vec<discord.Component> = []
+    if n > 0 { buttons.push(applicant_button(a,"read","Previous",2,":${n-1}")) }
+    if n+1 < pages.len() { buttons.push(applicant_button(a,"read","Next",2,":${n+1}")) }
+    if buttons.is_empty() { return applicant_note(pages[n],update) }
+    applicant_prompt(a,pages[n],buttons,update)
+}

@@ -1,0 +1,547 @@
+namespace hall
+
+priv fn event_service(mut db: pg.Conn) -> Service
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error, std.sys.IoError, Malformed } {
+    let svc = sandbox_service()?
+    svc.config.lab = .Some(1)
+    svc.config.features = features("progression")?
+    svc.config.progression = settings<Branding>("../branding.toml")?.progression
+    svc.settings_key = .Some(std.Redacted.new(std.crypto.sha256("example")))
+    let b = test_book(mut db)?
+    b.doc.root.fields.insert("events",["on"])
+    b.doc.root.fields.insert("coins",["on"])
+    let _ = rows(mut db,"UPDATE settings SET doc=$1::jsonb",[std.json.encode(b.doc)])?
+    apply_book(mut svc,move b)
+    svc
+}
+
+@tag("postgres")
+test "A manager previews an event, posts it once and Discord cancellation edits the invitation" {
+    provide { crypto.Unaudited, std.sys.Host, tls.Disabled, discord.Offline } {
+        let (db, svc) = test_database(event_service)?
+        defer { db.close() }
+        assert commands(svc.config).find_index({ c => c.name=="event" && c.manager }).is_some()
+        let raw = r#"{"type":2,"id":"2","token":"fake","application_id":"90","guild_id":"60","channel_id":"81","member":{"user":{"id":"1"},"permissions":"32"},"data":{"name":"event","options":[{"name":"template","value":"raid"}]}}"#
+        let i = discord.parse_interaction(raw,std.sys.Clock.now())?
+        let manager = std.json.Value.parse(raw)?
+        let job = interaction(mut db,mut svc,i,manager)? ?? fail NotFound {}
+        let .Some(.Modal { custom_id,components,.. }) = job.reply else { fail NotFound {} }
+        assert array(std.json.Value.parse(components)?).len()==5
+        i.kind=5
+        i.custom_id=custom_id.clone()
+        i.components=popup_text([("name","Raid night"),("minutes","120"),("reward","Normal"),("when","Tomorrow 20:00 UTC")])
+        assert reply_text(event_interaction(mut db,mut svc,i,.Null)?).contains("Manage Server")
+        assert event_when(mut db,"Tomorrow 20:00 Unknown","UTC")?.is_empty()
+        assert event_when(mut db,"Tomorrow 23:99","UTC")?.is_empty()
+        let preview = reply_text(event_interaction(mut db,mut svc,i,manager)?)
+        assert preview.contains("<t:") && preview.contains("Post") && preview.contains("40")
+        assert scalar(mut db,"SELECT state FROM event")?=="draft"
+        let post = (settings_cid(svc,"1") ?? fail NotFound {}).seal(1,"event","post/1")?
+        assert press(mut db,mut svc,post,[],"","2")?.contains("again")
+        assert press(mut db,mut svc,post)?.contains("scheduled")
+        assert press(mut db,mut svc,post)?.contains("again")
+        assert press(mut db,mut svc,"hall-event/join/e1",[],"","11","0")?.contains("in.")
+        let rest = test_bot()?
+        defer rest.close()
+        let alarm = AuditAlarm { at: std.sync.Atomic.new(std.u64.MAX) }
+        defer release_alarm(move alarm)
+        discord.Fake.push(.Accept)
+        discord.Fake.reply(200,"[]")
+        discord.Fake.reply(200,r#"{"id":"99"}"#)
+        event_pass(mut db,rest,svc.config,alarm)?
+        assert rows(mut db,"SELECT message,mirror FROM event")?==[["1","99"]]
+        assert alarm.at.load(.Acquire)==std.u64.MAX
+        let calls = discord.Fake.requests()
+        assert calls.len()==3 && calls[2].url.ends_with("/guilds/60/scheduled-events")
+        let .Json { data } = calls[2].body else { fail NotFound {} }
+        assert number(std.json.Value.parse(data)?,"entity_type")==3
+        let (poll, bus) = test_bus()?
+        defer close_test_bus(mut poll,move bus)?
+        let cancelled = audit_event(1,"GUILD_SCHEDULED_EVENT_UPDATE",r#"{"id":"99","guild_id":"60","status":4}"#)
+        assert audit_capture(bus.audit,cancelled,100)
+        dispatch(mut db,mut svc,bus,cancelled)?
+        assert !cancel_event(mut db,mut svc,"99","Duplicate",true)?
+        discord.Fake.reply(200,"{}")
+        event_pass(mut db,rest,svc.config,alarm)?
+        assert discord.Fake.requests()[3].url.ends_with("/channels/81/messages/1")
+        assert scalar(mut db,"SELECT state FROM event")?=="cancelled"
+        assert event_deadline(mut db,mut svc.hall)?==std.u64.MAX
+        let notice = std.json.Value.parse(cancellation("Raid night","The server is down."))?
+        assert array(field(v3_examples()?,"server")).find_index({ f => same_json(f,notice) }).is_some()
+    }
+}
+
+@tag("postgres")
+test "Joins and leaves match v3, chat consumes the role cooldown and a reminder fires once" {
+    provide { crypto.Unaudited, std.sys.Host, tls.Disabled } {
+        let (db, svc) = test_database(event_service)?
+        defer { db.close() }
+        let b = svc.hall.book.clone()
+        let _ = db.simple_query("""
+            ALTER TABLE event ALTER COLUMN id RESTART WITH 9;
+            INSERT INTO event(guild,creator,channel,interaction,version,template,label,icon,kind,starts,ends,settle,pay,state,role)
+              VALUES('60','1','81','9',1,'raid','Raid night','raid','raid',now()+interval '10 minutes',
+                now()+interval '130 minutes',now()+interval '132 minutes',40,'posted','42');
+            INSERT INTO ping_uses VALUES(gen_random_uuid(),'42','60','11','$FIRST',now());
+            """)?
+        let join = example_action("join","c11")?
+        let ack = progression_do(mut db,b,"1",join)?
+        assert ack.contains("\"ok\":true")
+        assert progression_do(mut db,b,"1",example_action("leave","c12")?)?.contains("\"ok\":true")
+        assert progression_do(mut db,b,"1",join)?==ack
+        assert scalar(mut db,"SELECT count(*) FROM event_person WHERE joined IS NOT NULL")?=="0"
+        for n in 1..15 { assert attend(mut db,b,"$n","e9",true)?.is_empty() }
+        let list = std.json.Value.parse(progression_list(mut db,b,"1","/api/v3/events","")?)?
+        let actual = array(field(list,"events"))[0]
+        let example = array(field(field(field(v3_examples()?,"https"),"GET /api/v3/events"),"events"))[0]
+        let adjusted = actual.encode().replace(string(actual,"starts_at"),string(example,"starts_at")).replace(string(actual,"ends_at"),string(example,"ends_at"))
+        assert same_json(std.json.Value.parse(adjusted)?,example)
+        svc.hall.peers[0].v3=true
+        svc.hall.peers[0].access=RoomAccess { state: "member",person: "1" }
+        assert event_deadline(mut db,mut svc.hall)?>tick()
+        let reminder = std.json.Value.parse(event_reminder("e9","Raid night","2026-12-28T20:00:00Z"))?
+        assert array(field(v3_examples()?,"server")).find_index({ f => same_json(f,reminder) }).is_some()
+        let sent = svc.hall.peers[0].tx.len()
+        assert sent>0
+        let _ = event_deadline(mut db,mut svc.hall)?
+        assert svc.hall.peers[0].tx.len()==sent
+        let ping = Values {}
+        ping.fields.insert("role",["42"])
+        ping.fields.insert("on",["on"])
+        ping.fields.insert("pause",["600"])
+        svc.hall.book.doc.pings.push(move ping)
+        let _ = db.simple_query("UPDATE event SET starts=now()-interval '1 minute'")?
+        let _ = event_deadline(mut db,mut svc.hall)?
+        assert rows(mut db,"SELECT phase,role FROM event_post")?==[["start",""]]
+        assert scalar(mut db,"SELECT count(*) FROM ping_uses")?=="1"
+    }
+}
+
+@tag("postgres")
+test "Annihilation requires a signup and a gain, goals count the busier account and settlement pays once" {
+    provide { crypto.Unaudited, std.sys.Host, tls.Disabled } {
+        let db = local_database()?
+        defer { db.close() }
+        let b = event_service(mut db)?.hall.book
+        let _ = db.simple_query("""
+            INSERT INTO event(guild,creator,channel,interaction,version,template,label,icon,kind,starts,ends,settle,pay,state,goal)
+              SELECT '60','1','81',name,1,name,name,kind,kind,now()-interval '3 hours',now()-interval '2 hours',
+                now()-interval '1 minute',40,'running',goal
+              FROM (VALUES('anni','world',NULL),('war','war',NULL),('goal','raid',3),('miss','raid',4)) v(name,kind,goal);
+            INSERT INTO event_person(event,person,joined) VALUES(1,'11',now()-interval '3 hours'),(1,'12',now()-interval '3 hours');
+            INSERT INTO gain(guild,account,home,joined,person,kind,amount,for_events,since,seen)
+              SELECT '60',gen_random_uuid(),'$HOME',1,person,kind,amount,true,
+                now()-make_interval(mins=>CASE WHEN kind='raid' THEN age+2 ELSE 121 END),now()-make_interval(mins=>age)
+              FROM (VALUES('11','world',1,5),('13','world',1,5),('13','war',1,8),
+                ('11','raid',2,130),('11','raid',1,130),('12','raid',1,130),('13','raid',4,90)) v(person,kind,amount,age)
+            """)?
+        assert close_events(mut db,b)?.len()==4
+        assert close_events(mut db,b)?.is_empty()
+        assert rows(mut db,"SELECT person,reason,coins FROM ledger ORDER BY person,reason")?==
+            [["11","anni","40"],["11","goal","40"],["12","goal","40"],["13","war","40"]]
+        assert scalar(mut db,"SELECT total FROM event WHERE template='goal'")?=="3"
+        assert attend(mut db,b,"13","e1",true)?=="unavailable"
+    }
+}
+
+@tag("postgres")
+test "A restart picks up the recorded raids and edits the original post once with Wallet off" {
+    provide { crypto.Unaudited, std.sys.Host, tls.Disabled, discord.Offline } {
+        let (db, svc) = test_database(event_service)?
+        defer { db.close() }
+        let b = svc.hall.book.clone()
+        let _ = db.simple_query("""
+            INSERT INTO event(guild,creator,channel,interaction,version,template,label,icon,kind,starts,ends,settle,pay,state,message)
+              VALUES('60','1','81','9',1,'raid','Raid night','raid','raid','2026-12-01T19:58Z','2026-12-01T20:06Z',
+                '2026-12-01T20:08Z',40,'posted','98')
+            """)?
+        let _ = record_roster(mut db,b,sample_roster("00",50)?)?
+        b.doc.root.fields.insert("events",["off"])
+        let _ = record_roster(mut db,b,sample_roster("02",52)?)?
+        assert progression_list(mut db,b,"11","/api/v3/events","")?.is_empty()
+        assert attend(mut db,b,"11","e1",true)?=="unavailable"
+        let _ = record_roster(mut db,svc.hall.book,sample_roster("04",53)?)?
+        svc.hall.book.doc.root.fields.insert("coins",["off"])
+        assert event_deadline(mut db,mut svc.hall)?==std.u64.MAX
+        assert rows(mut db,"SELECT total,state FROM event")?==[["1","finished"]]
+        assert rows(mut db,"SELECT person,coins FROM ledger")?==[["11","0"]]
+        let rest = test_bot()?
+        defer rest.close()
+        discord.Fake.reply(200,"{}")
+        sync_event(mut db,rest,svc.config,"pg_temp")?
+        sync_event(mut db,rest,svc.config,"pg_temp")?
+        let calls = discord.Fake.requests()
+        assert calls.len()==1 && calls[0].url.ends_with("/channels/81/messages/98")
+        let .Json { data } = calls[0].body else { fail NotFound {} }
+        assert data.contains("<@11>") && !data.contains("Count me in")
+    }
+}
+
+@tag("postgres")
+test "A second preview shows the day's awards and cancellation asks for the event before its reason" {
+    provide { crypto.Unaudited, std.sys.Host, tls.Disabled } {
+        let (db, svc) = test_database(event_service)?
+        defer { db.close() }
+        let _ = db.simple_query("""
+            INSERT INTO event(guild,creator,channel,interaction,version,template,label,icon,kind,starts,ends,settle,pay,state)
+              SELECT '60','1','81','9',1,'raid','Raid night','raid','raid',t,t+interval '1 hour',t+interval '62 minutes',40,'posted'
+              FROM (SELECT ((now() AT TIME ZONE 'UTC')::date+1+time '17:00') AT TIME ZONE 'UTC' AS t) next
+            """)?
+        let raw = r#"{"type":2,"id":"2","token":"fake","application_id":"90","guild_id":"60","channel_id":"81","member":{"user":{"id":"1"},"permissions":"32"},"data":{"name":"event","options":[{"name":"template","value":"cancel"}]}}"#
+        let i = discord.parse_interaction(raw,std.sys.Clock.now())?
+        let manager = std.json.Value.parse(raw)?
+        let menu = reply_text(event_interaction(mut db,mut svc,i,manager)?)
+        assert menu.contains("Raid night") && menu.contains("17:00 UTC") && !menu.contains("Event number")
+        let cid = settings_cid(svc,"1") ?? fail NotFound {}
+        i.kind=5
+        i.custom_id=cid.seal(1,"event","form/war")?
+        i.components=popup_text([("name","War push"),("minutes","90"),("reward","Normal"),("when","Tomorrow 20:00 UTC")])
+        assert reply_text(event_interaction(mut db,mut svc,i,manager)?).contains("Members already earn 40 that day.")
+        let choose = cid.seal(1,"event","choose/0")?
+        let modal = std.json.Value.parse(press(mut db,mut svc,choose,["1"])?)?
+        assert string(modal,"title")=="Cancel Raid night" && field(modal,"components").len()==1
+        let send = string(modal,"custom_id")
+        assert press(mut db,mut svc,send,[],popup_text([("reason"," ")]))?.contains("again")
+        assert press(mut db,mut svc,send,[],popup_text([("reason","Maintenance")]))?.contains("cancelled")
+        assert rows(mut db,"SELECT state,reason FROM event WHERE id=1")?==[["cancelled","Maintenance"]]
+    }
+}
+
+@tag("postgres")
+test "Events share one UTC limit per person across batches and still count everyone" {
+    provide { crypto.Unaudited, std.sys.Host, tls.Disabled } {
+        let db = local_database()?
+        defer { db.close() }
+        let b = event_service(mut db)?.hall.book
+        let _ = db.simple_query("""
+            INSERT INTO event(guild,creator,channel,interaction,version,template,label,icon,kind,starts,ends,settle,pay,state)
+              SELECT '60','1','81',n,1,'raid',n,'raid','raid',t-interval '60 minutes',t,t+interval '2 minutes',pay,
+                CASE WHEN n=1 THEN 'running' ELSE 'posted' END
+              FROM (VALUES(1,25),(2,40),(3,80),(4,40),(5,80)) v(n,pay),
+                LATERAL (SELECT '2026-01-01T23:55Z'::timestamptz+make_interval(mins=>n) AS t) dt;
+            INSERT INTO gain(guild,account,home,joined,person,kind,amount,for_events,since,seen)
+              VALUES('60','$FIRST','$HOME',1,'11','raid',1,true,'2026-01-01T23:30Z','2026-01-01T23:32Z'),
+                ('60','$SECOND','$HOME',1,'12','raid',1,true,'2026-01-01T23:57Z','2026-01-01T23:58Z')
+            """)?
+        assert close_events(mut db,b)?.len()==1
+        let _ = db.simple_query("UPDATE event SET state='running' WHERE state='posted'")?
+        let _ = close_events(mut db,b)?
+        assert rows(mut db,"SELECT coins FROM ledger WHERE person='11' ORDER BY reason")?==[["25"],["40"],["15"],["0"],["80"]]
+        assert scalar(mut db,"SELECT coins FROM profile WHERE person='12'")?=="160"
+        assert scalar(mut db,"SELECT count(*) FROM event_person WHERE counted AND person='11'")?=="5"
+    }
+}
+
+priv fn test_invite(mut db: pg.Conn) needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+    let _ = db.simple_query("""
+        INSERT INTO event(guild,creator,channel,interaction,version,template,label,icon,kind,starts,ends,settle,pay,state)
+          VALUES('60','1','81','9',1,'raid','Raid night','raid','raid',now()+interval '10 minutes',
+            now()+interval '130 minutes',now()+interval '132 minutes',40,'posted');
+        INSERT INTO event_post(event,phase) VALUES(1,'invite');
+        """)?
+}
+
+@tag("postgres")
+test "A guest can use personal actions and history without receiving guild events" {
+    provide { crypto.Unaudited, std.sys.Host, tls.Disabled } {
+        let (db, svc) = test_database(event_service)?
+        defer { db.close() }
+        test_invite(mut db)?
+        svc.config.features.push(.Guests)
+        install_guests(mut db,"pg_temp")?
+        let _ = svc.hall.roster.players.remove(FOURTH)
+        svc.hall.directory.members.insert("4",Member { name: "Jasper", roles: [] })
+        let _ = db.simple_query("""
+            INSERT INTO identity_links VALUES ('4','$FOURTH','Jasper');
+            INSERT INTO guest_passes(person,officer,expires,reason) VALUES ('4','1',now()+interval '1 day','Visit');
+            INSERT INTO room_tokens(token_hash,minecraft_uuid) VALUES(decode('${hash("4")}','hex'),'$FOURTH');
+            """)?
+        svc.hall.peers[3].v3 = true
+        let welcome = v3_welcome(mut db,mut svc,3)?
+        assert string(welcome[0],"state")=="guest"
+        sample_shop(mut db)?
+        for path in ["events","history","shop"] {
+            let raw = "GET /api/v3/$path HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer 4\r\n\r\n"
+            let offset = 0u64
+            let .Whole { req } = http.next_request(raw,mut offset,8192) else { fail NotFound {} }
+            let res = room_http(mut db,mut svc,req,raw)?
+            if path=="shop" { assert res.status==200 && res.body.contains("style") }
+            else if path=="history" { assert res.status==200 && res.body.contains("rows") }
+            else { assert res.status==403 }
+        }
+        svc.hall.book.doc.root.fields.insert("shop",["on"])
+        svc.hall.book.doc.root.fields.insert("cards",["on"])
+        let _ = db.simple_query("""
+            INSERT INTO ledger(guild,person,day,key,kind,reason,version,coins) VALUES('60','4',current_date,'test','card','Award',1,600);
+            INSERT INTO card(guild,person,day,slot,version,kind,goal,label,icon,pay)
+              VALUES('60','4',(now() AT TIME ZONE 'UTC')::date,1,1,'raid',1,'One raid','raid',20);
+            INSERT INTO card_swap(guild,person,day,kind,goal,label,icon)
+              VALUES('60','4',(now() AT TIME ZONE 'UTC')::date,'world',1,'Finish a world event','world')
+            """)?
+        for frame in [r#"{"type":"do","id":"order","action":"buy","item":"name-dawn","revision":1,"price":600}"#,
+            r#"{"type":"do","id":"equip","action":"wear","slot":"name","item":"name-dawn"}"#,
+            r#"{"type":"do","id":"swap","action":"swap","card":"d1"}"#] {
+            room_frame(mut db,mut svc,3,frame)?
+            let response = v3_out(mut svc.hall.peers[3])?
+            assert response.len()==2 && (field(response[0],"ok").as_bool() ?? false) && string(response[1],"type")=="me"
+        }
+        assert scalar(mut db,"SELECT count(*) FROM card WHERE kind='world' AND id!=1")?=="1"
+        assert scalar(mut db,"SELECT wearing->>'name' FROM profile WHERE person='4'")?=="name-dawn"
+        for action in ["join","leave","gift"] {
+            room_frame(mut db,mut svc,3,"{\"type\":\"do\",\"action\":\"$action\",\"id\":\"$action\",\"event\":\"e1\"}")?
+            assert string(v3_out(mut svc.hall.peers[3])?[0],"reason")=="no_access"
+        }
+        for action in ["join","leave"] {
+            assert press(mut db,mut svc,"hall-event/$action/e1",[],"","4","0")?.contains("Link a guild account")
+        }
+        assert scalar(mut db,"SELECT count(*) FROM event_person")?=="0"
+        assert attend(mut db,svc.hall.book,"4","e1",true)?.is_empty()
+        let _ = event_deadline(mut db,mut svc.hall)?
+        let _ = db.simple_query("UPDATE event SET starts=now()")?
+        let _ = event_deadline(mut db,mut svc.hall)?
+        assert cancel_event(mut db,mut svc,"1","Rain",false)?
+        assert svc.hall.peers[3].tx.is_empty()
+    }
+}
+
+@tag("postgres")
+test "A long cancellation shortens only the audit header and finishes calendar deletion" {
+    provide { crypto.Unaudited, std.sys.Host, tls.Disabled, discord.Offline } {
+        let (db, svc) = test_database(event_service)?
+        defer { db.close() }
+        test_invite(mut db)?
+        let rest = test_bot()?
+        defer rest.close()
+        let _ = db.simple_query("UPDATE event SET mirror='91',message='92'")?
+        let reason = "å".repeat(180)
+        assert cancel_event(mut db,mut svc,"1",reason,false)?
+        discord.Fake.reply(204,"")
+        discord.Fake.reply(200,"{}")
+        sync_event(mut db,rest,svc.config,"pg_temp")?
+        let calls = discord.Fake.requests()
+        assert calls.len()==2 && calls[0].url.ends_with("/scheduled-events/91")
+        assert calls[0].headers.get("X-Audit-Log-Reason")==.Some("%C3%A5".repeat(85))
+        let .Json { data } = calls[1].body else { fail NotFound {} }
+        assert data.contains(reason)
+        assert scalar(mut db,"SELECT count(*) FROM event WHERE sync_at IS NOT NULL")?=="0"
+    }
+}
+
+@tag("postgres")
+test "A definitely unsent start keeps its role, but a lost receipt never pings again" {
+    provide { crypto.Unaudited, std.sys.Host, tls.Disabled, discord.Offline, EventQueue("pg_temp","60",0) } {
+        let (db, _) = test_database(event_service)?
+        defer { db.close() }
+        test_invite(mut db)?
+        let rest = test_bot()?
+        defer rest.close()
+        let _ = db.simple_query("UPDATE event_post SET phase='start',role='42'")?
+        let first = BotQueue.claim(mut db,120)? ?? fail NotFound {}
+        BotQueue.record(mut db,first,.Retry(5))?
+        let _ = db.simple_query("UPDATE event_post SET due=now()")?
+        let retry = BotQueue.claim(mut db,120)? ?? fail NotFound {}
+        let post = BotQueue.render(mut db,retry)?
+        assert post.body.contains("<@&42>")
+        discord.Fake.push(.Accept)
+        assert send_bot(rest,"90",retry,post) is .Delivered("1")
+        let _ = db.simple_query("UPDATE event_post SET due=now()")?
+        let uncertain = BotQueue.claim(mut db,120)? ?? fail NotFound {}
+        assert !BotQueue.render(mut db,uncertain)?.body.contains("<@&42>")
+        discord.Fake.reply(200,r#"[{"id":"1","author":{"id":"90"},"channel_id":"81","nonce":"e1s"}]"#)
+        assert send_bot(rest,"90",uncertain,BotQueue.render(mut db,uncertain)?) is .Delivered("1")
+        assert discord.Fake.requests().len()==2 && discord.Fake.accepted()==1
+    }
+}
+
+@tag("postgres")
+test "Cancellation finds an invitation accepted before a crash and removes its buttons" {
+    provide { crypto.Unaudited, std.sys.Host, tls.Disabled, discord.Offline } {
+        let (db, svc) = test_database(event_service)?
+        defer { db.close() }
+        test_invite(mut db)?
+        let rest = test_bot()?
+        defer rest.close()
+        let alarm = AuditAlarm { at: std.sync.Atomic.new(std.u64.MAX) }
+        defer release_alarm(move alarm)
+        provide { EventQueue("pg_temp","60",0) } {
+            let job = BotQueue.claim(mut db,120)? ?? fail NotFound {}
+            discord.Fake.push(.Accept)
+            assert send_bot(rest,"90",job,BotQueue.render(mut db,job)?) is .Delivered("1")
+        }
+        assert cancel_event(mut db,mut svc,"1","Rain",false)?
+        event_pass(mut db,rest,svc.config,alarm)?
+        assert alarm.at.load(.Acquire)<std.u64.MAX
+        let _ = db.simple_query("UPDATE event_post SET due=now()")?
+        discord.Fake.reply(200,r#"[{"id":"1","author":{"id":"90"},"channel_id":"81","nonce":"e1i"}]"#)
+        discord.Fake.reply(200,"{}")
+        event_pass(mut db,rest,svc.config,alarm)?
+        let calls = discord.Fake.requests()
+        assert calls.len()==3 && calls[2].url.ends_with("/channels/81/messages/1")
+        let .Json { data } = calls[2].body else { fail NotFound {} }
+        assert data.contains("Cancelled") && data.contains("\"components\":[]")
+        assert rows(mut db,"SELECT message,sync_at FROM event")?==[["1",""]]
+    }
+}
+
+@tag("postgres")
+test "A missing invitation after expiry is checked once and never recreated" {
+    provide { crypto.Unaudited, std.sys.Host, tls.Disabled, discord.Offline, EventQueue("pg_temp","60",0) } {
+        let (db, _) = test_database(event_service)?
+        defer { db.close() }
+        test_invite(mut db)?
+        let rest = test_bot()?
+        defer rest.close()
+        let _ = db.simple_query("""
+            UPDATE event_post SET first_try=now()-interval '10 minutes',attempt=1;
+            UPDATE event SET starts=now()-interval '1 hour',ends=now()-interval '1 minute';
+            """)?
+        discord.Fake.reply(200,"[]")
+        assert deliver_bot(mut db,rest,"90")?
+        assert discord.Fake.requests().len()==1 && discord.Fake.requests()[0].url.contains("/messages?")
+        assert scalar(mut db,"SELECT count(*) FROM event_post WHERE due IS NOT NULL")?=="0"
+    }
+}
+
+@tag("postgres")
+test "returning mid-event skips the stale invitation, start ping and calendar entry" {
+    provide { crypto.Unaudited, std.sys.Host, tls.Disabled, discord.Offline } {
+        let (db, svc) = test_database(event_service)?
+        defer { db.close() }
+        let _ = db.simple_query("""
+            INSERT INTO event(guild,creator,channel,interaction,version,template,label,icon,kind,starts,ends,settle,pay,state,sync_at)
+            VALUES('60','1','81','9',1,'raid','Cedar','raid','raid',now()-interval '2 days',
+              now()+interval '1 hour',now()+interval '2 hours',40,'posted',now());
+            INSERT INTO event_post(event,phase) VALUES(1,'invite'),(1,'start');
+            """)?
+        let _ = event_deadline(mut db,mut svc.hall)?
+        let alarm = AuditAlarm {}
+        defer release_alarm(move alarm)
+        let rest = test_bot()?
+        defer rest.close()
+        event_pass(mut db,rest,svc.config,alarm)?
+        assert discord.Fake.requests().is_empty()
+        assert scalar(mut db,"SELECT state FROM event")? == "running"
+        provide { EventQueue("pg_temp","60",0) } { assert BotQueue.claim(mut db,120)?.is_none() }
+    }
+}
+
+@tag("postgres")
+test "A guest with shared chat can join and leave until sharing or admission ends" {
+    provide { crypto.Unaudited, std.sys.Host, tls.Disabled } {
+        for role in [true,false] {
+            let (db, svc) = test_database(event_service)?
+            defer { db.close() }
+            test_invite(mut db)?
+            svc.config.features.push(.Guests)
+            install_guests(mut db,"pg_temp")?
+            let _ = svc.hall.roster.players.remove(FOURTH)
+            svc.hall.directory.members.insert("4",Member { name: "Jasper", roles: ["42"] })
+            let key = if role { "role_chat" } else { "guest_chat" }
+            svc.hall.book.doc.root.fields.insert(key.clone(),["on"])
+            if role { svc.config.room.guest_roles = ["42"] }
+            else { let _ = db.simple_query("INSERT INTO guest_passes(person,officer,expires,reason) VALUES ('4','1',now()+interval '1 day','Visit')")? }
+            let _ = db.simple_query("""
+                INSERT INTO identity_links VALUES ('4','$FOURTH','Jasper');
+                INSERT INTO room_tokens(token_hash,minecraft_uuid) VALUES(decode('${hash("4")}','hex'),'$FOURTH')
+                """)?
+            svc.hall.peers[3].v3 = true
+            let welcome = v3_welcome(mut db,mut svc,3)?
+            assert string(welcome[0],"state")=="guest" && field(welcome[0],"relay").is_null()
+            let raw = "GET /api/v3/events HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer 4\r\n\r\n"
+            let offset = 0u64
+            let .Whole { req } = http.next_request(raw,mut offset,8192) else { fail NotFound {} }
+            assert room_http(mut db,mut svc,req,raw)?.status==200
+            for action in ["join","leave"] {
+                room_frame(mut db,mut svc,3,"{\"type\":\"do\",\"action\":\"$action\",\"id\":\"$action\",\"event\":\"e1\"}")?
+                assert field(v3_out(mut svc.hall.peers[3])?[0],"ok").as_bool()==.Some(true)
+            }
+            assert press(mut db,mut svc,"hall-event/join/e1",[],"","4","0")?.contains("Only members")
+            let _ = event_deadline(mut db,mut svc.hall)?
+            assert string(v3_out(mut svc.hall.peers[3])?[0],"kind")=="event"
+            svc.hall.book.doc.root.fields.insert(key.clone(),["off"])
+            assert room_http(mut db,mut svc,req,raw)?.status==403
+            room_frame(mut db,mut svc,3,r#"{"type":"do","action":"leave","id":"blocked","event":"e1"}"#)?
+            assert string(v3_out(mut svc.hall.peers[3])?[0],"reason")=="no_access"
+            refresh_peer(mut db,mut svc,3)?
+            let _ = v3_out(mut svc.hall.peers[3])?
+            let _ = db.simple_query("UPDATE event SET starts=now()")?
+            let _ = event_deadline(mut db,mut svc.hall)?
+            assert svc.hall.peers[3].tx.is_empty()
+            svc.hall.book.doc.root.fields.insert(key.clone(),["on"])
+            refresh_peer(mut db,mut svc,3)?
+            assert event_access(svc.hall.peers[3].access)
+            if role { svc.hall.directory.members.insert("4",Member { name: "Jasper", roles: [] }) }
+            else { let _ = db.simple_query("DELETE FROM guest_passes")? }
+            refresh_peer(mut db,mut svc,3)?
+            assert !event_access(svc.hall.peers[3].access)
+            assert room_http(mut db,mut svc,req,raw)?.status==401
+        }
+    }
+}
+
+@tag("postgres")
+test "Joined visitors get personal credit but only home play can reach a shared goal" {
+    provide { crypto.Unaudited, std.sys.Host, tls.Disabled } {
+        let (db, svc) = test_database(event_service)?
+        defer { db.close() }
+        let h = svc.hall.clone()
+        h.peers[0].v3 = true
+        h.peers[0].access = RoomAccess { state: "guest", person: "1", guild_chat: true, by_role: true }
+        let _ = db.simple_query("""
+            INSERT INTO event(guild,creator,channel,interaction,version,template,label,icon,kind,starts,ends,settle,pay,state,goal)
+              SELECT '60','5','81',name,1,'goal',name,'raid','raid',now()-interval '3 hours',now()-interval '2 hours',
+                now()-interval '1 minute',40,'running',goal FROM (VALUES('won',2),('missed',3)) v(name,goal);
+            INSERT INTO event_person(event,person,joined) SELECT id,'1',now()-interval '4 hours' FROM event;
+            INSERT INTO gain(guild,account,home,joined,person,kind,amount,for_events,since,seen)
+              SELECT '60',gen_random_uuid(),home::uuid,1,person,'raid',amount,true,
+                now()-interval '150 minutes',now()-interval '144 minutes'
+              FROM (VALUES('1','$OUTSIDE',5),('2','$OUTSIDE',4),('3','$HOME',2)) v(person,home,amount)
+            """)?
+        let seen = scalar(mut db,"SELECT max(seen) FROM gain")?
+        event_steps(mut db,mut h,seen)?
+        flush_steps(mut h)
+        let steps = v3_out(mut h.peers[0])?
+        assert steps.len()==2
+        for step in steps {
+            assert field(step,"guild").as_bool()==.Some(false) && number(step,"done")==1 && number(step,"goal")==1
+        }
+        let _ = close_events(mut db,h.book)?
+        assert rows(mut db,"SELECT total FROM event ORDER BY id")?==[["2"],["2"]]
+        assert rows(mut db,"SELECT person,reason,coins FROM ledger ORDER BY person")?==[["1","won","40"],["3","won","40"]]
+        assert rows(mut db,"SELECT person,personal FROM event_person WHERE counted AND event=1 ORDER BY person")?==[["1","t"],["3","f"]]
+    }
+}
+
+@tag("postgres")
+test "Simultaneous home and visitor gains show one first step and only home progress toward a goal" {
+    provide { crypto.Unaudited, std.sys.Host, tls.Disabled } {
+        let (db, svc) = test_database(event_service)?
+        defer { db.close() }
+        svc.hall.peers[0].v3 = true
+        svc.hall.peers[0].access = RoomAccess { state: "member", person: "1" }
+        let _ = db.simple_query("""
+            INSERT INTO event(guild,creator,channel,interaction,version,template,label,icon,kind,starts,ends,settle,pay,state,goal)
+              SELECT '60','5','81',name,1,name,name,'raid','raid',now()-interval '1 hour',now()+interval '1 hour',
+                now()+interval '2 hours',40,'running',goal FROM (VALUES('raid',NULL),('goal',10)) v(name,goal);
+            INSERT INTO event_person(event,person,joined) SELECT id,'1',now()-interval '2 hours' FROM event;
+            """)?
+        for n in [1u64,2] {
+            let _ = db.simple_query("""
+                INSERT INTO gain(guild,account,home,joined,person,kind,amount,for_events,since,seen)
+                  SELECT '60',account::uuid,home::uuid,1,'1','raid',amount,true,now()-interval '30 minutes'+$n*interval '5 minutes',now()-interval '25 minutes'+$n*interval '5 minutes'
+                  FROM (VALUES('$FIRST','$HOME',2),('$SECOND','$OUTSIDE',5)) v(account,home,amount)
+                """)?
+            let seen = scalar(mut db,"SELECT max(seen) FROM gain")?
+            event_steps(mut db,mut svc.hall,seen)?
+            flush_steps(mut svc.hall)
+            let steps = v3_out(mut svc.hall.peers[0])?
+            assert steps.len()==3-n
+            let goal = steps.find({ s => string(s,"text")=="goal" }) ?? fail NotFound {}
+            assert field(goal,"guild").as_bool()==.Some(true) && number(goal,"by")==2 && number(goal,"done")==2*n
+            if n==1 {
+                let raid = steps.find({ s => string(s,"text")=="raid" }) ?? fail NotFound {}
+                assert number(raid,"by")==1 && number(raid,"done")==1 && number(raid,"goal")==1
+            }
+        }
+    }
+}

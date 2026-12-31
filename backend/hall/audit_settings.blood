@@ -1,0 +1,65 @@
+namespace hall
+
+priv fn category_name(key: str) -> str {
+    for (value,label) in AUDIT_CATEGORIES { if value == key { return label.clone() } }
+    ""
+}
+
+priv fn category_choices() -> Vec<discord.Choice> {
+    let list: Vec<discord.Choice> = []
+    for (value,label) in AUDIT_CATEGORIES { list.push(discord.Choice { value: value.clone(), label: label.clone() }) }
+    list
+}
+
+priv fn filter_item(mut items: Vec<str>, value: str, include: bool) {
+    if !include { items.retain { v => v != value } }
+    else if !items.contains(value) { items.push(value.clone()) }
+}
+
+priv fn import_audit(mut db: pg.Conn, mut b: Book) needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+    let log = AuditLog { guild: b.guild.clone(), channel: "", bot: "" }
+    audit_filters(mut db,mut log)?
+    let v = b.doc.root
+    if log.disabled == values(v,"paused") && log.ignored == values(v,"ignored") { return }
+    b.doc.root.fields.insert("paused",log.disabled.clone())
+    b.doc.root.fields.insert("ignored",log.ignored.clone())
+    let ns = b.space
+    let rev = scalar(mut db,"UPDATE $ns.settings SET doc=$2::jsonb,rev=rev+1 WHERE guild=$1 RETURNING rev",
+        [b.guild.clone(),std.json.encode(b.doc)])?
+    b.revision = std.num.parse_u64(rev) ?? fail .Codec("audit settings")
+}
+
+priv fn export_audit(mut db: pg.Conn, guild: str, v: Values) needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+    let _ = rows(mut db,"""
+        INSERT INTO audit_log_settings(guild_id,disabled_categories,ignored_channel_ids)
+        VALUES($1,ARRAY(SELECT jsonb_array_elements_text($2::jsonb)),ARRAY(SELECT jsonb_array_elements_text($3::jsonb)))
+        ON CONFLICT(guild_id) DO UPDATE SET disabled_categories=excluded.disabled_categories,
+          ignored_channel_ids=excluded.ignored_channel_ids,updated_at=now()
+        """,[guild.clone(),std.json.encode(values(v,"paused")),std.json.encode(values(v,"ignored"))])?
+}
+
+priv fn audit_access(svc: Service) -> str {
+    let channel = svc.config.audit_channel
+    let mask = channel_permissions(svc.hall.directory,svc.config.room.guild,channel)
+    let missing: Vec<str> = []
+    for (bit,label) in [(1024u64,"View Channel"),(2048u64,"Send Messages"),(16384u64,"Embed Links"),
+        (32768u64,"Attach Files"),(65536u64,"Read Message History")] {
+        if mask & bit == 0 { missing.push(label.clone()) }
+    }
+    let text = "**Destination**  ·  <#$channel>\n-# Message history 30 days  ·  Files 14 days  ·  Search 90 days"
+    if !missing.is_empty() { text.push("\n⚠ Missing in the log channel  ·  ${std.text.join(missing,", ")}") }
+    if mask & 128 == 0 { text.push("\n⚠ View Audit Log is needed to identify moderators.") }
+    if mask & 32 == 0 { text.push("\n⚠ Manage Server is needed to compare invite use.") }
+    text
+}
+
+priv fn audit_status(mut db: pg.Conn) -> str needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+    let counts = rows(mut db,"""
+        SELECT (SELECT count(*) FROM audit_message_cache),
+            (SELECT count(*) FROM audit_attachment_cache WHERE data IS NOT NULL),
+            (SELECT count(*) FROM audit_log_events WHERE occurred_at >= now()-interval '24 hours'),
+            (SELECT count(*) FROM audit_log_events WHERE delivery_state='pending')
+        """)?
+    let n = counts[0]
+    "**Last 24 hours**  ·  ${n[2]} events  ·  ${n[3]} awaiting delivery\n**Saved**  ·  ${n[0]} messages  ·  ${n[1]} files"
+}

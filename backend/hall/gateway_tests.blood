@@ -1,0 +1,304 @@
+namespace hall;
+
+priv fn test_bus(lab: Option<u16> = .None) -> (std.sys.Poller,Bus)
+    needs { std.sys.Poll } fails { std.sys.IoError } {
+    let poll = std.sys.Poll.open()?
+    errdefer { let _ = try std.sys.Poll.close(mut poll) }
+    let wake = poll.waker(std.sys.Token { raw: 0 })?
+    (move poll,Bus { lab, wake: move wake })
+}
+
+priv fn close_test_bus(mut poll: std.sys.Poller, move bus: Bus)
+    needs { std.sys.Poll } fails { std.sys.IoError } {
+    release_bus(move bus)
+    std.sys.Poll.close(mut poll)?
+}
+
+test "Discord mentions use the message nickname then global display then username" {
+    let d = sample_directory()
+    d.labels.insert("42","Maker")
+    let cases: Vec<(str,str)> = [
+        (r#"{"member":{"nick":"Local"},"global_name":"Global"}"#,"Local"),
+        (r#"{"member":{"nick":null},"global_name":"Global"}"#,"Global"),
+        (r#"{"member":null,"global_name":"Global"}"#,"Global"),
+        (r#"{"member":null,"global_name":null}"#,"Account"),
+    ]
+    for row in cases {
+        let user = std.json.decode<Map<str,std.json.Value>>(row.0)?
+        user.insert("id",.Str { value: "1" })
+        user.insert("username",.Str { value: "Account" })
+        let msg = std.json.decode<Map<str,std.json.Value>>(r#"{"content":"<@1> <@!1> <@&42> <#4> <:egg:22> <a:b:9> <@9> <@&9> <#9> <plain>","mention_channels":[{"id":"4","name":"hall"}]}"#)?
+        msg.insert("mentions",std.json.Value.parse("[${std.json.encode(user)}]")?)
+        assert discord_text(d,std.json.Value.parse(std.json.encode(msg))?) == "@${row.1} @${row.1} @Maker #hall :egg: :b: @user @role #channel <plain>"
+    }
+}
+
+test "gateway facts stay in their guild, highest configured role wins, removals revoke it" {
+    let d = sample_directory()
+    let r = room()
+    r.roles.push("43")
+    let role = std.json.Value.parse(r#"{"guild_id":"60","role":{"id":"43","name":"Miner","position":9,"colors":{"primary_color":456,"secondary_color":789}}}"#)?
+    amend(mut d,r,"GUILD_ROLE_CREATE",role)
+    let change = std.json.Value.parse(r#"{"guild_id":"60","user":{"id":"1","username":"Sky"},"nick":"Slate","roles":["42","43"]}"#)?
+    amend(mut d,r,"GUILD_MEMBER_UPDATE",change)
+    let m = member(d,"1") ?? fail NotFound {}
+    let b = badge(m) ?? fail NotFound {}
+    assert m.name == "Slate" && b.colors.primary == 456 && b.colors.secondary == .Some(789)
+    amend(mut d,r,"GUILD_MEMBER_REMOVE",std.json.Value.parse(r#"{"guild_id":"61","user":{"id":"1"}}"#)?)
+    assert member(d,"1").is_some()
+    amend(mut d,r,"GUILD_MEMBER_REMOVE",change)
+    assert member(d,"1").is_none()
+}
+
+test "recovery reads only receipts from the right webhook, author, text and time, once" {
+    provide { std.sys.Host, tls.Disabled, http.Client.Stub(http.ClientStubConfig.empty()), discord.Online } {
+        let config = discord.Config { guild: discord.Id.from_str("60")?, application: discord.Id.from_str("99")?,
+            token: std.Redacted.new("local"), intents: discord.Intents.for_bot(false) }
+        let rest = discord.Rest.new(config)
+        defer rest.close()
+        let url = "https://discord.com/api/v10/channels/80/messages?limit=100"
+        let route = Route { channel: "80", owned: ["55"], url: std.Redacted.new("unused") }
+        let msg = Post { event_id: FIRST, channel: "bridge", username: "Rock", text: "gg", items: [],
+            first_ms: std.sys.Clock.wall().ns/1000000-6000 }
+        let page: Vec<str> = []
+        let stamp = std.time.format_rfc3339(std.sys.Clock.wall())
+        let old = "2020-01-01T00:00:00Z"
+        for row in [("1","54","Rock","gg",stamp.clone()),("2","55","Sky","gg",stamp.clone()),("3","55","Rock","xx",stamp.clone()),
+            ("4","55","Rock","gg",old),("5","55","Rock","gg",stamp.clone()),("6","55","Rock","gg",stamp)] {
+            page.push("{\"id\":\"${row.0}\",\"webhook_id\":\"${row.1}\",\"channel_id\":\"80\",\"author\":{\"username\":\"${row.2}\"},\"content\":\"${row.3}\",\"timestamp\":\"${row.4}\"}")
+        }
+        let body = "[${std.text.join(page,",")}]"
+        http.ClientStubCtrl.on(.Get,.Url { url },200,body)
+        assert lookup(rest,route,msg) is .Delivered("5")
+        msg.taken.push("5")
+        msg.text = "gg "
+        assert lookup(rest,route,msg) is .Delivered("6")
+        msg.taken.push("6")
+        assert lookup(rest,route,msg) is .Absent
+        msg.first_ms = std.sys.Clock.wall().ns/1000000
+        assert lookup(rest,route,msg) is .Unknown
+    }
+}
+
+test "bounded single lines remove invisible controls and rank removal keeps the full name" {
+    assert bounded("  first\n\n second\tthird ${std.text.from_scalar(0x200b)}${std.text.from_scalar(0x202e)}end  ",200,1) == "first second third end"
+    assert bounded("first\nsecond\nthird",2000,2) == "first\nsecond…"
+    assert bounded("longer",4,1) == "lon…"
+    for pair in [("Marshal Sky","Sky"),("mARshal | Sky","Sky"),("[Marshal] Sky","Sky"),
+        ("Marshall Sky","Marshall Sky"),("Marshal","Marshal"),("[Marshal]","[Marshal]"),("Marshal - ","Marshal -")] {
+        assert unranked(pair.0,"Marshal") == pair.1
+    }
+    assert unranked("Senior Marshal: Sky","Senior Marshal") == "Sky"
+}
+
+@tag("postgres")
+test "partial directory still connects and a ten second history fetch never holds an interaction" {
+    provide { crypto.Unaudited, std.sys.Host, tls.Disabled, http.Client.Stub(http.ClientStubConfig.empty()), discord.Online } {
+        let cfg = Config { bind: std.sys.SocketAddr.localhost(0), wire: transport()?, homes: [], origin: "",
+            application: "99", eco: "81", room: Room { guild: "60", channel: "80", roles: ["42","43"] } }
+        let rest = discord.Rest.loopback(discord.Id.from_str("60")?,discord.Id.from_str("99")?,47822)
+        defer rest.close()
+        let base = "http://127.0.0.1:47822/api/v10"
+        http.ClientStubCtrl.on(.Get,.Url { url: "$base/guilds/60/roles" },200,
+            r#"[null,{"id":"42","name":"Builder","color":0}]"#)
+        http.ClientStubCtrl.on(.Get,.Url { url: "$base/guilds/60/channels" },200,r#"[{},{"id":"80","name":"Hall"}]"#)
+        http.ClientStubCtrl.on(.Get,.Url { url: "$base/guilds/60/members?limit=1000&after=0" },200,
+            r#"[{"user":{"id":"1","username":"Pearl"},"roles":["42","777"]},{"user":{"id":"2","username":"Brick"},"roles":["43"]},{"user":{"id":"3"},"roles":42},null]"#)
+        let d = synchronize(rest,cfg)?
+        http.ClientStubCtrl.on(.Get,.Url { url: "$base/guilds/60/emojis" },403,r#"{"code":50013}"#)
+        assert (try synchronize(rest,cfg,true)).is_err()
+        let pearl = member(d,"1") ?? fail NotFound {}
+        assert pearl.badge.is_none() && pearl.roles == ["42"] && ranked(cfg.room,pearl.roles)
+        assert !ranked(cfg.room,(member(d,"2") ?? fail NotFound {}).roles)
+        assert member(d,"3").is_none() && d.channels.len() == 1
+        let (db, _) = test_database(fixture)?
+        defer { db.close() }
+        let (poll, bus) = test_bus()?
+        defer close_test_bus(mut poll,move bus)?
+        let svc = Service { config: cfg, hall: sample() }
+        provide { std.sim.SimClockStore, std.sim.SimClock } {
+            gateway_update(mut db,mut svc,bus,.Gateway(.Resumed))?
+            gateway_update(mut db,mut svc,bus,.Synced { epoch: 1, data: .Some(d) })?
+            let raw = r#"{"type":2,"id":"222","application_id":"99","guild_id":"60","member":{"user":{"id":"1"},"roles":["42"]},"token":"local","data":{"name":"online"}}"#
+            gateway_update(mut db,mut svc,bus,.Gateway(.Dispatch { kind: "INTERACTION_CREATE", seq: 1, data: raw, arrived_ns: std.sys.Clock.now() }))?
+            assert !svc.hall.directory.connected && bus.responses.try_recv().is_ok()
+            std.sys.Clock.sleep(std.time.millis(10000))
+            gateway_update(mut db,mut svc,bus,.History { epoch: 1, messages: [.Null], complete: true })?
+            assert svc.hall.directory.connected && bus.responses.len() == 0
+        }
+    }
+}
+
+test "a missing channel or message does not replace a webhook" {
+    provide { std.sys.Host, tls.Disabled, discord.Offline } {
+        let rest = test_bot()?
+        defer rest.close()
+        let route = Route { channel: "80", owned: ["55"], url: std.Redacted.new("https://discord.com/api/webhooks/55/fake") }
+        let msg = Post { event_id: FIRST, channel: "bridge", username: "Rock", text: "hello", items: [] }
+        let job = Attempt { message: msg, number: 1, expired: false, readback: false, space: "pg_temp" }
+        discord.Fake.reply(404,r#"{"code":10003}"#)
+        assert post(rest,route,job,"") is .Permanent
+        job.number = 2
+        job.readback = true
+        discord.Fake.reply(404,"{}")
+        assert post(rest,route,job,"") is .Unknown
+    }
+}
+
+@tag("postgres")
+test "replay starts at the slower consumer and never repeats a link or overwrites a newer membership" {
+    provide { crypto.Unaudited, std.sys.Host, tls.Disabled } {
+        let (db, svc) = test_database(configured)?
+        defer { db.close() }
+        audit_fixture(mut db)?
+        svc.config.features.push(.Audit)
+        svc.config.audit_channel = "81"
+        let (poll, bus) = test_bus()?
+        defer close_test_bus(mut poll,move bus)?
+        let id = discord.Id.from_str("90")?
+        let ready = discord.Event.Ready { application: id, user: id, session: "test", url: "wss://gateway.discord.gg",
+            intents: gateway_intents(true,false).bits, seq: 9 }
+        gateway_update(mut db,mut svc,bus,.Gateway(ready))?
+        assert restore_gateway(mut db,mut svc,bus)?.is_none()
+        let journal = AuditLog { guild: "60", channel: "81", bot: "90", ns: "pg_temp" }
+        let session = audit_session("test")
+        assert audit_ingest(mut db,journal,AuditFrame { session: "$session", seq: 10, at: 1,
+            kind: "GUILD_CREATE", data: r#"{"id":"60","members":[],"threads":[]}"# })?
+        gateway_update(mut db,mut svc,bus,.Gateway(audit_event(10,"GUILD_CREATE",r#"{"id":"60"}"#)))?
+        gateway_update(mut db,mut svc,bus,.History { epoch: 1, messages: [], complete: true })?
+        checkpoint_gateway(mut db,mut svc,bus,1)?
+        gateway_update(mut db,mut svc,bus,.Gateway(.Disconnected))?
+        let update = audit_event(11,"GUILD_MEMBER_UPDATE",r#"{"guild_id":"60","user":{"id":"1","username":"Pearl"},"roles":["42"]}"#)
+        let link = audit_event(12,"INTERACTION_CREATE",r#"{"id":"3","application_id":"90","guild_id":"60","token":"fake","type":2,"member":{"user":{"id":"1"},"roles":["42"]},"data":{"name":"link"}}"#)
+        bus.received.store(12,.Release)
+        gateway_update(mut db,mut svc,bus,.Gateway(update.clone()))?
+        gateway_update(mut db,mut svc,bus,.Gateway(link.clone()))?
+        assert scalar(mut db,"SELECT seq FROM pg_temp.gateway_session")? == "10"
+        assert scalar(mut db,"SELECT commands FROM pg_temp.gateway_session")? == "12"
+        assert scalar(mut db,"SELECT count(*) FROM link_attempts")? == "1"
+        svc.live = Live {}
+        let cold = restore_gateway(mut db,mut svc,bus)? ?? fail NotFound {}
+        assert cold.seq==10 && cold.id.expose()=="test"
+        gateway_update(mut db,mut svc,bus,.Gateway(update.clone()))?
+        gateway_update(mut db,mut svc,bus,.Gateway(link))?
+        gateway_update(mut db,mut svc,bus,.Gateway(.Resumed))?
+        gateway_update(mut db,mut svc,bus,.History { epoch: 1, messages: [], complete: true })?
+        assert (member(svc.hall.directory,"1") ?? fail NotFound {}).name == "Pearl"
+        assert scalar(mut db,"SELECT count(*) FROM link_attempts")? == "1"
+        assert bus.responses.len()==1
+        bus.audit.saved.store(11,.Release)
+        checkpoint_gateway(mut db,mut svc,bus,2)?
+        svc.live = Live {}
+        let lag = restore_gateway(mut db,mut svc,bus)? ?? fail NotFound {}
+        assert lag.seq==10 && svc.live.gateway.seq==12
+        gateway_update(mut db,mut svc,bus,.Gateway(update))?
+        assert svc.live.pending.is_empty()
+        let _ = rows(mut db,"UPDATE pg_temp.audit_cursor SET seq=11")?
+        let current = restore_gateway(mut db,mut svc,bus)? ?? fail NotFound {}
+        assert current.seq==12
+        let _ = svc.config.features.pop()?
+        assert restore_gateway(mut db,mut svc,bus)?.is_none()
+        svc.config.features.push(.Audit)
+        let _ = rows(mut db,"UPDATE pg_temp.audit_context SET seen=now()-interval '30 days' WHERE kind='seed'")?
+        assert restore_gateway(mut db,mut svc,bus)?.is_none()
+        let _ = rows(mut db,"UPDATE pg_temp.audit_context SET seen=now() WHERE kind='seed'")?
+        let _ = rows(mut db,"UPDATE pg_temp.gateway_session SET seen=now()-interval '2 minutes'")?
+        assert restore_gateway(mut db,mut svc,bus)?.is_none()
+    }
+}
+
+test "the cold directory supplies membership, permissions and vote emoji before any replay" {
+    provide { std.sys.Host, tls.Disabled, discord.Offline } {
+        let svc = sandbox_service()?
+        let rest = test_bot()?
+        defer rest.close()
+        discord.Fake.reply(200,r#"[{"id":"42","name":"Builder","position":5,"color":456,"permissions":"66560"}]"#)
+        discord.Fake.reply(200,r#"[{"id":"77","name":"Sprout","animated":true},{"id":"78","name":"Hidden","roles":["42"]}]"#)
+        discord.Fake.reply(200,r#"[{"id":"80","name":"Hall","permission_overwrites":[]}]"#)
+        discord.Fake.reply(200,r#"[{"user":{"id":"90","username":"Guide"},"roles":["42"]}]"#)
+        svc.hall.directory = synchronize(rest,svc.config,true)?
+        let d = svc.hall.directory
+        assert d.bot == "90" && d.channels.get("80")? == "Hall" && history_access(d,svc.config.room)
+        assert (member(d,"90") ?? fail NotFound {}).badge.is_some()
+        assert setting_emoji(svc,"<a:Sprout:77>").is_some()
+        assert setting_emoji(svc,"<:Hidden:78>").is_none()
+        assert expand_emoji(d,":sprout:") == "<a:Sprout:77>"
+    }
+}
+
+@tag("postgres")
+test "a game connected before Discord gets one people list before the first role ping" {
+    provide { crypto.Unaudited, std.sys.Host, tls.Disabled } {
+        let (db, svc) = test_database(open_room)?
+        defer { db.close() }
+        svc.hall.directory = Directory { connected: true }
+        let (poll, bus) = test_bus()?
+        defer close_test_bus(mut poll,move bus)?
+        let due = Timers { heartbeat: std.u64.MAX, roster: std.u64.MAX, cleanup: std.u64.MAX, presentation: std.u64.MAX }
+        let sockets: Vec<Socket> = []
+        let welcome = v3_welcome(mut db,mut svc,0)?
+        assert std.json.decode<PeopleFrame>(welcome[1].encode())?.set[0].role.is_none()
+        update_people(mut db,mut svc.hall,tick())?
+        let guild = r#"{"id":"60","roles":[{"id":"42","name":"Miner","color":123}],"members":[{"user":{"id":"1","username":"Quartz"},"roles":["42"]}]}"#
+        report_back(bus,.Gateway(audit_event(1,"GUILD_CREATE",guild)))
+        for seq in 2u64..35 {
+            let role = """
+                {"guild_id":"60","role":{"id":"42","name":"Miner","color":$seq}}
+                """
+            report_back(bus,.Gateway(audit_event(seq,"GUILD_ROLE_UPDATE",role)))
+        }
+        let change = r#"{"guild_id":"60","user":{"id":"2","username":"Gneiss"},"roles":["42"]}"#
+        report_back(bus,.Gateway(audit_event(35,"GUILD_MEMBER_UPDATE",change)))
+        let sent = std.time.format_rfc3339(std.sys.Clock.wall())
+        let line = """
+            {"guild_id":"60","channel_id":"80","id":"501","author":{"id":"2"},"timestamp":"$sent","content":"Hi <@&42>","mention_roles":["42"]}
+            """
+        report_back(bus,.Gateway(audit_event(36,"MESSAGE_CREATE",line)))
+        while bus.updates.len()>0 { work(mut db,mut svc,mut due,bus,mut sockets)? }
+        let out = v3_out(mut svc.hall.peers[0])?
+        assert out.len()==2 && string(out[0],"type")=="people" && string(out[1],"type")=="chat"
+        let list = std.json.decode<PeopleFrame>(out[0].encode())?
+        let sender = list.set.find_index({ p => p.id=="2" }) ?? fail NotFound {}
+        let role = list.set[sender].role ?? fail NotFound {}
+        assert role.label=="Miner" && role.colors==[34]
+        assert string(out[1],"text")=="Hi @Miner" && field(out[1],"ping").as_bool()==.Some(true)
+    }
+}
+
+@tag("postgres")
+test "restoring the directory refreshes an early connection even before history arrives" {
+    provide { crypto.Unaudited, std.sys.Host, tls.Disabled } {
+        let (db, svc) = test_database(open_room)?
+        defer { db.close() }
+        svc.hall.directory = Directory {}
+        svc.live.catchup = true
+        let (poll, bus) = test_bus()?
+        defer close_test_bus(mut poll,move bus)?
+        let due = Timers { heartbeat: std.u64.MAX, roster: std.u64.MAX, cleanup: std.u64.MAX, presentation: std.u64.MAX }
+        let sockets: Vec<Socket> = []
+        let _ = v3_welcome(mut db,mut svc,0)?
+        update_people(mut db,mut svc.hall,tick())?
+        let d = sample_directory()
+        d.connected = false
+        report_back(bus,.Restored(d.clone()))
+        work(mut db,mut svc,mut due,bus,mut sockets)?
+        let restored = v3_out(mut svc.hall.peers[0])?
+        assert restored.len()==1 && string(restored[0],"type")=="people"
+        assert std.json.decode<PeopleFrame>(restored[0].encode())?.set[0].role is .Some(PublicRole { label: "Miner", .. })
+        d.members.insert("2",Member { name: "Gneiss", roles: ["42"] })
+        report_back(bus,.Synced { epoch: 0, data: .Some(d) })
+        let sent = std.time.format_rfc3339(std.sys.Clock.wall())
+        let line = """
+            {"channel_id":"80","id":"502","author":{"id":"2"},"timestamp":"$sent","content":"Hi <@&42>","mention_roles":["42"]}
+            """
+        report_back(bus,.History { epoch: 0, messages: [std.json.Value.parse(line)?], complete: true })
+        work(mut db,mut svc,mut due,bus,mut sockets)?
+        let replay = v3_out(mut svc.hall.peers[0])?
+        assert replay.len()==2 && string(replay[0],"type")=="people" && string(replay[1],"type")=="chat"
+        assert field(replay[1],"ping").as_bool()==.Some(true)
+        report_back(bus,.Gateway(audit_event(1,"GUILD_MEMBER_REMOVE",r#"{"guild_id":"60","user":{"id":"1"}}"#)))
+        work(mut db,mut svc,mut due,bus,mut sockets)?
+        let removed = v3_out(mut svc.hall.peers[0])?
+        assert removed.len()==1 && std.json.decode<PeopleFrame>(removed[0].encode())?.set[0].role.is_none()
+    }
+}

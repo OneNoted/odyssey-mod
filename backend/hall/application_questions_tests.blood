@@ -1,0 +1,118 @@
+namespace hall
+
+priv fn question_input() -> str {
+    """
+    [{"component":{"custom_id":"label","value":"When are you usually online?"}},
+     {"component":{"custom_id":"description","value":"Choose your local time."}},
+     {"component":{"custom_id":"kind","value":"Single choice"}},
+     {"component":{"custom_id":"options","value":"day | Daytime\\nnight | Evenings"}},
+     {"component":{"custom_id":"required","value":true}}]
+    """
+}
+
+priv fn question_click(mut db: pg.Conn, mut svc: Service, op: str) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } fails { pg.Error } {
+    let id = signed(svc,"app",op)
+    press(mut db,mut svc,id)?
+}
+
+@tag("postgres")
+test "publish preserves running applications, undo restores a floating version and the unpublished draft" {
+    provide { crypto.Unaudited, std.sys.Host, tls.Disabled } {
+        let (db, svc) = test_database(application_admin)?
+        defer { db.close() }
+        let initial = svc.hall.book.doc.applications ?? fail NotFound {}
+        let started = start_application(mut db,"northbound","11",initial)?
+        let editor = press(mut db,mut svc,"odyssey_settings:0:form:northbound")?
+        assert editor.contains("Minecraft username") && editor.contains("Published version 2")
+        let modal = question_click(mut db,mut svc,"add:northbound:0")?
+        let id = string(std.json.Value.parse(modal)?,"custom_id")
+        assert !id.is_empty() && modal.contains("Multiple choice")
+        let draft = press(mut db,mut svc,id,[],question_input())?
+        assert draft.contains("Unpublished draft") && draft.contains("Daytime")
+        assert press(mut db,mut svc,id,[],question_input())?.contains("Settings changed")
+        assert scalar(mut db,"SELECT base_version FROM application_form_drafts")?=="2"
+        assert question_click(mut db,mut svc,"up:northbound:14")?.contains("Evenings")
+        let edited = app_submit(mut db,mut svc,"edit:northbound:13",question_input().replace("Daytime","Mornings"))?
+        assert edited.contains("Mornings")
+        assert !question_click(mut db,mut svc,"published:northbound")?.contains("Mornings")
+        assert question_click(mut db,mut svc,"publish:northbound")?.contains("Published version 3")
+        assert scalar(mut db,"SELECT count(*) FROM application_form_drafts")?=="0"
+        assert scalar(mut db,"SELECT definition#>>'{pages,2,questions,3,kind,single_choice,options,0,value}' FROM application_forms WHERE version=3")?=="day"
+        let next = start_application(mut db,"northbound","12",svc.hall.book.doc.applications ?? fail NotFound {})?
+        assert (application(mut db,started,svc.config.tracks)? ?? fail NotFound {}).form_version==2
+        let live = application(mut db,next,svc.config.tracks)? ?? fail NotFound {}
+        assert live.form_version==3 && live.form.pages[1].questions[1].condition.is_some()
+        let undo = signed(svc,"undo")
+        assert press(mut db,mut svc,undo)?.contains("Restored")
+        assert scalar(mut db,"SELECT document#>>'{tracks,northbound,form_version}' FROM application_settings")?=="2"
+        assert scalar(mut db,"SELECT base_version FROM application_form_drafts")?=="2"
+        assert question_click(mut db,mut svc,"publish:northbound")?.contains("Published version 4")
+        assert (application(mut db,next,svc.config.tracks)? ?? fail NotFound {}).form_version==3
+    }
+}
+
+@tag("postgres")
+test "an earlier draft can be edited, reordered, removed and discarded, without losing required or conditional fields" {
+    provide { crypto.Unaudited, std.sys.Host, tls.Disabled } {
+        let (db, svc) = test_database(application_admin)?
+        defer { db.close() }
+        let _ = db.simple_query("""
+            INSERT INTO application_form_drafts SELECT track,version,jsonb_set(definition,'{pages,0,questions,1,label}','"Where do you play?"')
+            FROM application_forms WHERE track='northbound' AND version=2
+            """)?
+        let b = install_book(mut db,svc.config)?
+        apply_book(mut svc,move b)
+        let view = question_click(mut db,mut svc,"pick:northbound:1")?
+        assert view.contains("Where do you play?") && view.contains("View published")
+        assert question_click(mut db,mut svc,"down:northbound:1")?.contains("Where do you play?")
+        assert question_click(mut db,mut svc,"ask_remove:northbound:2")?.contains("Confirm removal")
+        assert !question_click(mut db,mut svc,"remove:northbound:2")?.contains("Where do you play?")
+        assert app_submit(mut db,mut svc,"edit:northbound:0",question_input())?.contains("Try again")
+        assert question_click(mut db,mut svc,"remove:northbound:4")?.contains("Another question")
+        assert question_click(mut db,mut svc,"discard:northbound")?.contains("Draft discarded")
+        assert scalar(mut db,"SELECT count(*) FROM application_form_drafts")?=="0"
+        assert scalar(mut db,"SELECT max(version) FROM application_forms WHERE track='northbound'")?=="2"
+    }
+}
+
+@tag("postgres")
+test "applications and track settings fit Discord’s component budget with twenty-five tracks" {
+    provide { crypto.Unaudited, std.sys.Host, tls.Disabled } {
+        let (db, svc) = test_database(application_admin)?
+        defer { db.close() }
+        let s = svc.hall.book.doc.applications ?? fail NotFound {}
+        let tracks = field(s,"tracks")
+        for n in 0..23 {
+            let key = "test_$n"
+            svc.config.tracks.insert(key.clone(),Track { name: "Group $n",color: "#333333",icon: "🪁",description: "Test",welcome: "Welcome" })
+            tracks = with_key(tracks,key,field(tracks,"community").encode())?
+        }
+        svc.hall.book.doc.applications = .Some(with_key(s,"tracks",tracks.encode())?)
+        let home = question_click(mut db,mut svc,"home")?
+        assert home.contains("Group 22") && home.contains("Staff roles") && home.contains("Jump to")
+        let choose = signed(svc,"app","track")
+        let page = press(mut db,mut svc,choose,["test_22"])?
+        assert page.contains("Questions") && page.contains("Role set") && page.contains("Group 22")
+        assert question_click(mut db,mut svc,"tracks")?.contains("Group 22")
+    }
+}
+
+@tag("postgres")
+test "an oversized draft can be repaired before publication and a renamed dropdown keeps its format" {
+    provide { crypto.Unaudited, std.sys.Host, tls.Disabled } {
+        let (db, svc) = test_database(application_admin)?
+        defer { db.close() }
+        let data = question_input().replace("Single choice","Paragraph")
+        assert app_submit(mut db,mut svc,"add:community:0",data)?.contains("Draft saved")
+        assert question_click(mut db,mut svc,"publish:community")?.contains("five written")
+        assert question_click(mut db,mut svc,"remove:community:5")?.contains("Draft saved")
+        assert question_click(mut db,mut svc,"publish:community")?.contains("Published version 2")
+        assert app_submit(mut db,mut svc,"edit:northbound:1",question_input())?.contains("Draft saved")
+        assert scalar(mut db,"SELECT definition#>>'{pages,0,questions,1,kind,single_choice,style}' FROM application_form_drafts")?=="radio"
+        let stale = signed(svc,"app","publish:northbound")
+        let _ = db.simple_query("DELETE FROM application_form_drafts WHERE track='northbound'")?
+        assert press(mut db,mut svc,stale)?.contains("Another edit")
+        assert scalar(mut db,"SELECT max(version) FROM application_forms WHERE track='northbound'")?=="2"
+    }
+}

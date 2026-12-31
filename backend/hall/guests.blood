@@ -1,0 +1,91 @@
+namespace hall
+
+priv fn install_guests(mut db: pg.Conn, ns: str) needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+    let _ = db.simple_query("""
+        CREATE TABLE IF NOT EXISTS $ns.guest_passes(
+            person text PRIMARY KEY, rev bigint GENERATED ALWAYS AS IDENTITY UNIQUE, officer text NOT NULL,
+            reason text NOT NULL CHECK(length(reason) BETWEEN 1 AND 120), expires timestamptz NOT NULL,
+            remind timestamptz, guest_sent boolean NOT NULL DEFAULT false, officer_sent boolean NOT NULL DEFAULT false);
+        ALTER TABLE $ns.guest_passes ADD COLUMN IF NOT EXISTS guild_chat boolean
+        """)?
+}
+
+priv fn pass_chat(settings: Values, choice: str) -> bool {
+    if choice.is_empty() { one(settings,"guest_chat") == "on" } else { choice == "t" }
+}
+
+priv fn guest_until(mut db: pg.Conn, ns: str, person: str) -> str needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+    scalar(mut db,"""
+        SELECT to_char(expires AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"')
+        FROM $ns.guest_passes WHERE person=$1 AND expires>now()
+        """,[person.clone()])?
+}
+
+priv fn retire_guests(mut db: pg.Conn, svc: Service) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { pg.Error } {
+    if !owns(svc.config,.Guests) || tick() >= svc.hall.roster.until { return }
+    let ns = svc.hall.book.space
+    let home = svc.hall.roster.players.keys()
+    let _ = rows(mut db,"""
+        DELETE FROM $ns.guest_passes WHERE expires<=now() OR person IN (
+            SELECT discord_user_id FROM linked_accounts WHERE minecraft_uuid IN
+            (SELECT value::uuid FROM jsonb_array_elements_text($1::jsonb)))
+        """,[std.json.encode(home)])?
+}
+
+priv fn guest_allowed(rest: discord.Rest, room: Room, actor: str, settings: Values) -> bool
+    needs { discord.Transport, std.sys.Clock, std.sys.Random } {
+    let user = lookup_recipient(rest,room,actor) ?? return false
+    if user.pending || user.user.bot { return false }
+    for role in values(settings,"hosts") {
+        if role != room.guild && user.roles.contains(role) { return true }
+    }
+    false
+}
+
+priv fn guest_member(rest: discord.Rest, room: Room, who: str) -> bool
+    needs { discord.Transport, std.sys.Clock, std.sys.Random } {
+    if !snowflake(who) { return false }
+    let member = lookup_recipient(rest,room,who) ?? return false
+    !member.user.username.is_empty() && !member.user.bot && !member.pending
+}
+
+priv fn issue_pass(mut db: pg.Conn, book: Book, actor: str, who: str, days: u64, reason: str, chat: Option<bool> = .None) -> Vec<str>
+    needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+    let ns = book.space
+    let rows = rows(mut db,"""
+        INSERT INTO $ns.guest_passes AS old(person,officer,reason,expires,remind,guild_chat)
+        SELECT $1,$2,$3,now()+make_interval(days=>$4::int),
+            CASE WHEN $4::int>1 THEN now()+make_interval(days=>$4::int-1) END,nullif($7,'')::boolean
+        FROM $ns.settings WHERE guild=$5 AND rev=$6
+        ON CONFLICT(person) DO UPDATE SET rev=DEFAULT,officer=excluded.officer,reason=excluded.reason,
+            expires=excluded.expires,remind=excluded.remind,guild_chat=excluded.guild_chat,guest_sent=false,officer_sent=false
+        WHERE old.expires<=now() RETURNING rev,extract(epoch FROM expires)::bigint
+        """,[who.clone(),actor.clone(),reason.clone(),"$days",book.guild.clone(),"${book.revision}",if chat is .Some(on) { "$on" } else { "" }])?
+    if rows.is_empty() { [] } else { rows[0].clone() }
+}
+
+priv fn change_pass(mut db: pg.Conn, book: Book, rev: str, actor: str, days: u64) -> str
+    needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+    let ns = book.space
+    let limit = one(book.doc.root,"stay")
+    let stale = "That pass or your permissions changed. Run /guest again."
+    if days == 0 {
+        let ended = scalar(mut db,"""
+            DELETE FROM $ns.guest_passes WHERE rev=$1 AND expires>now()
+              AND EXISTS(SELECT FROM $ns.settings WHERE guild=$2 AND rev=$3) RETURNING person
+            """,[rev.clone(),book.guild.clone(),"${book.revision}"])?
+        if ended.is_empty() { return stale }
+        return "Ended the pass for <@$ended>."
+    }
+    let end = scalar(mut db,"""
+        WITH renew AS (
+            SELECT rev,least(expires+make_interval(days=>$2::int),now()+make_interval(days=>$3::int)) AS until
+            FROM $ns.guest_passes WHERE rev=$1 AND expires>now()
+        )
+        UPDATE $ns.guest_passes g SET rev=DEFAULT,officer=$4,expires=r.until,
+            remind=CASE WHEN r.until>now()+interval '1 day' THEN r.until-interval '1 day' END,
+            guest_sent=false,officer_sent=false FROM renew r WHERE r.rev=g.rev AND r.until>g.expires
+            AND EXISTS(SELECT FROM $ns.settings WHERE guild=$5 AND rev=$6) RETURNING extract(epoch FROM expires)::bigint
+        """,[rev.clone(),"$days",limit,actor.clone(),book.guild.clone(),"${book.revision}"])?
+    if end.is_empty() { stale } else { "Extended the pass until <t:$end:f>." }
+}

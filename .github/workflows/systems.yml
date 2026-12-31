@@ -1,0 +1,48 @@
+name: Other systems
+on:
+  workflow_dispatch:
+  pull_request:
+    paths: [mod/gradle.properties, .github/workflows/systems.yml]
+
+permissions: {}
+
+concurrency:
+  group: systems-${{ github.event.number || github.sha }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions: {contents: read}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with: {persist-credentials: false}
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880
+        with: {distribution: temurin, java-version: "25"}
+      - uses: gradle/actions/setup-gradle@3f5f9adaf7d9fecd50b5935e54106014257a94e6
+        with: {cache-read-only: true}
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: mod/.gradle/loom-cache
+          key: loom-${{ hashFiles('mod/*.gradle.kts', 'mod/buildSrc/*.gradle.kts', 'mod/gradle/wrapper/*') }}
+          restore-keys: loom-
+      - run: cd mod && ./gradlew plainTests
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with: {name: plain-tests, path: mod/build/plain-tests, if-no-files-found: error, retention-days: 1}
+
+  test:
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix: {system: [windows-2025, macos-15]}
+    runs-on: ${{ matrix.system }}
+    timeout-minutes: 10
+    permissions: {}
+    steps:
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880
+        with: {distribution: temurin, java-version: "25"}
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+        with: {name: plain-tests, path: tests}
+      - run: bash tests/plain-tests.sh
+        shell: bash

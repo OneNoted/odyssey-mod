@@ -1,0 +1,135 @@
+namespace hall
+
+// https://www.fontspace.com/minecraft-font-f28180
+priv const PLAYER_GLYPHS: str = "BAAAAAAAAAAAAAKAgICAgACAAAAFUFCgAAAAAAAABlBQ+FD4UFAAAAYgeIBwCPAgAAAGiJAQIEBIiAAABiBQIGiwkGgAAANAQIAAAAAAAAAFMECAgIBAMAAABcAgEBAQIMAAAAUAAJBgkAAAAAAGACAg+CAgAAAAAgAAAAAAgICAAAYAAAD4AAAAAAACAAAAAACAgAAABggQECBAQIAAAAZwiJioyIhwAAAGIGAgICAg+AAABnCICDBAiPgAAAZwiAgwCIhwAAAGGChIiPgICAAABviA8AgIiHAAAAYwQIDwiIhwAAAG+IgIECAgIAAABnCIiHCIiHAAAAZwiIh4CBBgAAACAICAAACAgAAAAgCAgAAAgICAAAUQIECAQCAQAAAGAAD4AAD4AAAABYBAIBAgQIAAAAZwiAgQIAAgAAAHeIS0tLyAeAAABnCI+IiIiIgAAAbwiPCIiIjwAAAGcIiAgICIcAAABvCIiIiIiPAAAAb4gOCAgID4AAAG+IDggICAgAAABniAmIiIiHAAAAaIiPiIiIiIAAAE4EBAQEBA4AAABggICAgIiHAAAAaIkOCQiIiIAAAGgICAgICA+AAABojYqIiIiIgAAAaIyKiYiIiIAAAGcIiIiIiIcAAABvCI8ICAgIAAAAZwiIiIiJBoAAAG8IjwiIiIiAAABniAcAgIiHAAAAb4ICAgICAgAAAGiIiIiIiIcAAABoiIiIhQUCAAAAaIiIiIqNiIAAAGiFAgUIiIiAAABohQICAgICAAAAb4CBAgQID4AAAE4ICAgICA4AAABoBAQCAQEAgAAATgICAgICDgAAAGIFCIAAAAAAAABgAAAAAAAAD4AANAQIAAAAAAAAAGAABwCHiIeAAABoCAsMiIiPAAAAYAAHCIgIhwAAAGCAhomIiIeAAABgAAcIj4gHgAAAUwQPBAQEBAAAAGAAB4iIh4CPAABoCAsMiIiIgAAAKAAICAgICAAAAGCAAICAgIiHAABYCAkKDAoJAAAAOAgICAgIBAAAAGAADQqKiIiAAABgAA8IiIiIgAAAYAAHCIiIhwAAAGAACwyIjwgIAABgAAaJiIeAgIAAYAALDIgICAAAAGAAB4gHAI8AAABEBA4EBAQCAAAAYAAIiIiIh4AAAGAACIiIhQIAAABgAAiIioqHgAAAYAAIhQIFCIAAAGAACIiIh4CPAABgAA+BAgQPgAAAUwQECAQEAwAAACgICAAICAgAAABcAgIBAgIMAAAAdkmAAAAAAAAAA="
+
+priv fn tooltip_fill(mut canvas: image.Image, x: u64, y: u64, w: u64, h: u64, rgb: u32) {
+    for row in y..y+h {
+        let start = (row*canvas.w.to_u64()+x)*4
+        for col in 0..w {
+            std.bytes.store_u32_be_slice(mut canvas.pixels,start+col*4,(rgb<<8)|255)
+        }
+    }
+}
+
+priv fn tooltip_label(mut canvas: image.Image, font: [u8], text: str, x: u64, y: u64, scale: u64, color: u32) -> u64 {
+    let at = x
+    for ch in text.chars() {
+        let n = if ch>=32 && ch<127 { ch.to_u64()-32 } else { 31u64 }
+        let width = font[n*10].to_u64()*scale
+        if at+width+scale>canvas.w.to_u64()-16 { break }
+        for row in 0..9 {
+            let bits = font[n*10+row+1]
+            for col in 0..7 {
+                if bits & (128u8>>col.to_u8()) == 0 { continue }
+                let left = at+col*scale
+                let top = y+row*scale
+                tooltip_fill(mut canvas,left+scale,top+scale,scale,scale,(color>>2)&0x3f3f3f)
+                tooltip_fill(mut canvas,left,top,scale,scale,color)
+            }
+        }
+        at += width
+    }
+    at
+}
+
+priv fn player_tooltip(p: std.json.Value, hint: u64, skin: Option<image.Image>) -> Option<Vec<u8>> {
+    let font = std.enc.base64_decode_vec(PLAYER_GLYPHS,.Standard) ?? return .None
+    let stats = player_stats(p)
+    let count = std.num.min(24,stats.len())
+    let height = 114+count*36
+    let left = 0u64
+    let portrait: Option<image.Image> = .None
+    if skin is .Some(pic) && pic.h>0 && pic.h<=2048 && pic.w>0 && pic.w<=pic.h {
+        let width = height*pic.w.to_u64()/pic.h.to_u64()
+        if width>0 && width<=height {
+            portrait = (try image.resize(pic,width.to_u32(),height.to_u32())).ok()
+            if portrait.is_some() { left = width+16 }
+        }
+    }
+    let width = left+692
+    let canvas = image.Image { w: width.to_u32(), h: height.to_u32(), pixels: Vec.zeroed_u8(width*height*4) }
+    if portrait is .Some(pic) {
+        let stride = pic.w.to_u64()*4
+        for row in 0..height { canvas.pixels.copy_from_slice(row*width*4,pic.pixels,row*stride,stride) }
+    }
+    tooltip_fill(mut canvas,left,4,692,height-8,0x100515)
+    tooltip_fill(mut canvas,left+4,0,684,height,0x100515)
+    for row in 4..height-4 {
+        let purple = ((82-42*row/height)<<16)|(184-90*row/height)
+        tooltip_fill(mut canvas,left+4,row,684,1,purple.to_u32())
+    }
+    tooltip_fill(mut canvas,left+8,8,676,height-16,0x160c20)
+    let _ = tooltip_label(mut canvas,font,string(p,"username"),left+28,24,6,0xffaa00)
+    for i in 0..count {
+        let (key,value) = stats[i]
+        let y = 90+i*36
+        let level = std.num.parse_u64(value) ?? 0
+        let color = match key {
+            "Combat" if value=="Hidden" => 0xaaaaaau32,
+            "Combat" if level<hint => 0xff5555,
+            "Combat" | "Online" => 0x55ff55,
+            "Guild" | "Rank" => 0x55ffff,
+            "Raids" => 0xff55ff,
+            _ => 0xffffff,
+        }
+        let end = tooltip_label(mut canvas,font,key,left+28,y,3,0xaaaaaa)
+        let _ = tooltip_label(mut canvas,font,value,end+18,y,3,color)
+    }
+    (try image.png_encode(canvas)).ok()
+}
+
+priv fn attachment_id(data: std.json.Value, filename: str) -> Option<str> {
+    for file in array(field(data,"attachments")) {
+        let id = string(file,"id")
+        if string(file,"filename")==filename && snowflake(id) { return .Some(id) }
+    }
+    for container in array(field(data,"components")) {
+        for part in array(field(container,"components")) {
+            if number(part,"type")!=12 { continue }
+            for item in array(field(part,"items")) {
+                let media = field(item,"media")
+                let id = string(media,"attachment_id")
+                if snowflake(id) && string(media,"url").split("?")[0].ends_with("/$filename") { return .Some(id) }
+            }
+        }
+    }
+    .None
+}
+
+priv fn attach_player(mut db: pg.Conn, rest: discord.Rest, a: GuildApplication, settings: std.json.Value, world: ApplicationWorld,
+        queue: bool, channel: str, message: str, lab: Option<u16>, mut card: ApplicationCard)
+    needs { std.sys.Net, std.sys.Poll, discord.Transport, std.sys.Clock, std.sys.Random, http.Client, tls.Tls } fails { pg.Error, discord.Error } {
+    let p = a.profile ?? return
+    let name = string(p,"username")
+    if !valid_ign(name) || !player_problem(p).is_empty() { return }
+    let hint = field(settings,"combat_level_hint").as_u64() ?? 80
+    let file = "player-${hash("$hint/${p.encode()}")}.png"
+    let path = "/channels/$channel/messages/$message"
+    if a.player_card_filename == .Some(file.clone()) && a.player_card_attachment.is_some() && a.staff_message_id == .Some(message.clone()) { return }
+    let found = attachment_id(thread_lookup(rest,path)?,file)
+    let copy = a.clone()
+    copy.staff_message_id = .Some(message.clone())
+    copy.player_card_filename = .Some(file.clone())
+    copy.player_card_attachment = .Some(found.clone() ?? "0")
+    let gallery = review_card(copy,settings,queue,world.emoji)
+    let files: Vec<discord.File> = []
+    if found.is_none() {
+        let origin = if lab is .Some(port) { "http://127.0.0.1:$port" } else { "https://nmsr.nickac.dev" }
+        let skin: Option<image.Image> = .None
+        if (try request("$origin/fullbodyiso/$name?width=420")).ok() is .Some(response) && response.status==200 {
+            skin = (try image.png_decode(response.body,image.Caps { max_pixels: 4194304 },.Libpng)).ok()
+        }
+        let bytes = player_tooltip(p,hint,skin) ?? return
+        files.push(discord.File { name: file.clone(), mime: "image/png", bytes })
+    }
+    let res = match try rest.call(discord.Request { method: .Patch, path, body: gallery.body.clone(), files, repeat: .Never }) {
+        .Ok(r) => r.clone(),
+        .Err(.Api { status: 403 | 413 | 400, .. }) => return,
+        .Err(e) => fail e,
+    }
+    card = gallery
+    let attachment = found ?? attachment_id(std.json.Value.parse(res.body) ?? fail discord.Error.Malformed,file) ?? fail discord.Error.Malformed
+    let _ = rows(mut db,"UPDATE applications SET player_card_filename=$2,player_card_attachment=$3 WHERE id=$1::uuid AND revision=$4::bigint",
+        [a.id.clone(),file,attachment,"${a.revision}"])?
+}

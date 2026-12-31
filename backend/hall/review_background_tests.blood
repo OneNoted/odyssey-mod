@@ -1,0 +1,62 @@
+namespace hall
+
+priv fn example_player() -> std.json.Value fails { std.json.Bad } {
+    std.json.Value.parse("""
+        {"username":"FrostBirch","rank":"Player","supportRank":"HERO","guild":{"name":"Silver Rain","prefix":"Rain","rank":"Captain"},
+         "playtime":361.5,"firstJoin":"2025-01-03T00:00:00Z","online":true,"server":"WC7",
+         "characters":{"one":{"type":"Archer","level":65},"two":{"type":"Mage","level":78}},
+         "globalData":{"wars":8,"totalLevel":229,"completedQuests":89,"dungeons":{"total":25},
+            "raids":{"total":14,"list":{"Ice Caves":5,"Moon Garden":9,"Hidden":null}}}}
+        """)?
+}
+
+@tag("postgres")
+test "background shows hidden fields, current and prior guilds and earlier decisions without changing a vote" {
+    provide { crypto.Unaudited, std.sys.Host, tls.Disabled } {
+        let (db, a) = test_database(review_fixture)?
+        defer { db.close() }
+        let settings = std.json.Value.parse(scalar(mut db,"SELECT document FROM application_settings")?)?
+        let _ = db.simple_query("""
+            INSERT INTO applications(track,form_version,discord_user_id,state,submitted_at)
+            VALUES ('community',1,'11','declined',now()-interval '10 days')
+            """)?
+        a.profile = .Some(example_player()?)
+        let body = staff_background(mut db,a,settings,test_tracks())?
+        assert body.contains("Mage 78") && body.contains("Archer 65") && body.contains("Below the combat level") && body.contains("Visitors")
+        assert body.contains("Declined before") && body.contains("Silver Rain") && body.contains("Moon Garden")
+        a.profile = .Some(std.json.Value.parse(r#"{"username":"FrostBirch","guildHistory":[{"name":"@everyone **bold**"}]}"#)?)
+        let hidden = staff_background(mut db,a,settings,test_tracks())?
+        assert !hidden.contains("@everyone") && !hidden.contains("**bold**") && hidden.contains("Stats hidden")
+        assert scalar(mut db,"SELECT count(*) FROM application_votes")? == "0"
+    }
+}
+
+@tag("postgres")
+test "review notes recover an edited answer and update an old background post only once" {
+    provide { crypto.Unaudited, std.sys.Host, tls.Disabled, discord.Offline } {
+        let db = local_database()?
+        defer { db.close() }
+        let rest = test_bot()?
+        defer rest.close()
+        let submitted = review_fixture(mut db)?
+        let settings = std.json.Value.parse(scalar(mut db,"SELECT document FROM application_settings")?)?
+        let _ = db.simple_query("""
+            UPDATE applications SET background_message_id='77',profile='{"unknown":true}';
+            INSERT INTO application_events(application_id,kind,data,created_at)
+            SELECT id,'page_saved','{"changes":{"ign":{"old":{"text":"Birch"},"new":{"text":"@everyone **Frost**"}}}}',
+                now()-interval '1 minute' FROM applications
+            """)?
+        let a = application(mut db,submitted.id,test_tracks())? ?? fail NotFound {}
+        discord.Fake.reply(200,"{}")
+        let event = scalar(mut db,"SELECT id FROM application_events WHERE kind='page_saved'")?
+        discord.Fake.reply(200,"""
+            [{"id":"81","nonce":"edit$event","channel_id":"56","author":{"id":"90"}}]
+            """)
+        discord.Fake.reply(200,"{}")
+        for _ in 0..2 { review_notes(mut db,rest,"90",a,"56",settings,test_tracks())? }
+        let calls = discord.Fake.requests()
+        assert calls.len() == 3 && calls[0].url.ends_with("/messages/77") && calls[2].url.ends_with("/messages/81")
+        assert calls[2].body is .Json { data } && data.contains("Minecraft username") && data.contains("Birch") && !data.contains("@everyone")
+        assert scalar(mut db,"SELECT last_staff_edit FROM applications")? == event
+    }
+}

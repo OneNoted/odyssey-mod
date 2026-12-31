@@ -1,0 +1,92 @@
+namespace hall
+
+priv fn reminder(a: GuildApplication, settings: std.json.Value, kind: str, since: str, text: str, covered: bool = false) -> Option<ApplicationNotice> {
+    if since.is_empty() { return .None }
+    let rule = field(field(settings,"reminders"),kind)
+    if !(field(rule,"enabled").as_bool() ?? true) { return .None }
+    let group = match kind {
+        "no_votes" => "voters", "queue_slot" | "ready_to_decide" => "managers", _ => "inviters",
+    }
+    let ping = field(rule,"ping")
+    let target = ping.as_str() ?? group
+    let ids = ping.get("roles") ?? field(field(settings,"staff_roles"),target)
+    let roles = std.json.decode<Vec<str>>(ids.encode()) ?? []
+    let intro = if roles.is_empty() { "" } else { "${role_list(roles)}\n" }
+    let day = kind == "no_votes" || kind == "accepted_not_joined"
+    let wait = duration_seconds(field(rule,"first_after"),if day { 86400 } else { 0 })
+    if covered && wait == 0 && target == "inviters" && field(ping,"roles").is_null() { return .None }
+    let default_repeat = if day { 86400u64 } else if kind == "ready_to_decide" { 43200 } else { 0 }
+    let repeat = if rule.is_null() { default_repeat } else { duration_seconds(field(rule,"repeat_every"),0) }
+    let body = notice_body("$intro$text",roles,[],if kind == "invite_handoff" { a.id.clone() } else { "" })
+    .Some(ApplicationNotice { kind: kind.clone(), since: since.clone(), channel: a.staff_thread_id.clone() ?? return .None, body, wait,
+        repeat: if kind == "accepted_online" { 0 } else { repeat } })
+}
+
+priv fn staff_reminders(mut db: pg.Conn, rest: discord.Rest, world: ApplicationWorld, a: GuildApplication, settings: std.json.Value, rev: str)
+    needs { std.sys.Net, std.sys.Poll, discord.Transport, std.sys.Clock, std.sys.Random, tls.Tls } fails { pg.Error } {
+    let notices: Vec<Option<ApplicationNotice>> = []
+    let name = a.minecraft_username ?? ""
+    let player = if valid_ign(name) { "$name" } else { "player" }
+    if a.state == "submitted" || a.state == "queued" {
+        let open: Vec<str> = []
+        let slot = a.state == "queued" && a.queue_position == .Some(1) && queue_open(mut db,settings,a.track,a.route.prefix,world.roster,true)?
+        if a.state == "submitted" {
+            let queue = queue_open(mut db,settings,a.track,a.route.prefix,world.roster)?
+            for op in review_options(a,queue) {
+                let rule = decision_rule(settings,a,op) ?? continue
+                if gate_text(review_gate(a,op,rule)).is_empty() { open.push(decision_name(op)) }
+            }
+        }
+        let _ = rows(mut db,"""
+            INSERT INTO application_outcomes AS saved(application_id,review_cycle,slot_open_since,ready_windows)
+            SELECT a.id,a.review_cycle,CASE WHEN $3::bool THEN coalesce(o.slot_open_since,now()) END,
+                coalesce((SELECT jsonb_object_agg(label,coalesce(o.ready_windows->label,to_jsonb(now())))
+                    FROM jsonb_array_elements_text($4::jsonb) label),'{}')
+            FROM applications a LEFT JOIN application_outcomes o ON (o.application_id,o.review_cycle)=(a.id,a.review_cycle)
+            WHERE a.id=$1::uuid AND a.revision=$2::bigint FOR UPDATE OF a
+            ON CONFLICT(application_id,review_cycle) DO UPDATE SET slot_open_since=excluded.slot_open_since,ready_windows=excluded.ready_windows
+            WHERE (saved.slot_open_since,saved.ready_windows) IS DISTINCT FROM (excluded.slot_open_since,excluded.ready_windows)
+            """,[a.id.clone(),"${a.revision}","$slot",std.json.encode(open)])?
+        let times = rows(mut db,"""
+            SELECT coalesce((SELECT max(created_at) FROM application_events WHERE application_id=a.id AND kind='reopened'),a.submitted_at),
+                o.slot_open_since,(SELECT coalesce(min(value::timestamptz) FILTER (WHERE value::timestamptz>last.sent),min(value::timestamptz))
+                    FROM jsonb_each_text(o.ready_windows))
+            FROM applications a JOIN application_outcomes o ON (o.application_id,o.review_cycle)=(a.id,a.review_cycle)
+                CROSS JOIN LATERAL (SELECT max(sent_at) AS sent FROM application_reminders WHERE application_id=a.id AND reminder='ready_to_decide') last
+            WHERE a.id=$1::uuid AND a.revision=$2::bigint
+            """,[a.id.clone(),"${a.revision}"])?
+        if times.is_empty() { return }
+        if slot { notices.push(reminder(a,settings,"queue_slot",times[0][1],"A spot opened in **${a.route.name}**. Next in line is `$player`.")) }
+        if a.state == "submitted" && a.up+a.down == 0 {
+            notices.push(reminder(a,settings,"no_votes",times[0][0],"No votes yet. Please read the application above and vote."))
+        }
+        if !open.is_empty() {
+            let tally = "${vote_glyph(settings,"up")} ${a.up}   ${vote_glyph(settings,"down")} ${a.down}"
+            notices.push(reminder(a,settings,"ready_to_decide",times[0][2],"**Ready for a decision**  $tally\n${std.text.join(open," · ")}"))
+        }
+    } else if (a.state == "accepted" || a.state == "invited") && !a.route.prefix.is_empty() && valid_ign(name) {
+        let times = rows(mut db,"""
+            SELECT a.decided_at,CASE WHEN presence_failures=0 AND presence_checked_at>now()-interval '2 minutes' THEN online_since END,
+                online_server,EXISTS(SELECT FROM application_reminders WHERE application_id=a.id AND reminder='invite_handoff'
+                    AND delivered AND sent_at>=online_since)
+            FROM applications a LEFT JOIN application_outcomes o ON (o.application_id,o.review_cycle)=(a.id,a.review_cycle)
+            WHERE a.id=$1::uuid AND a.revision=$2::bigint
+            """,[a.id.clone(),"${a.revision}"])?
+        if times.is_empty() { return }
+        let row = times[0]
+        let online = if row[1].is_empty() { "" } else { " · 🟢 Online ${literal_answer(bounded(row[2],32,1))}" }
+        let invite = "`/gu invite $name`"
+        let handoff: Option<ApplicationNotice> = if a.state == "accepted" && a.invite_message_id.is_none() {
+            reminder(a,settings,"invite_handoff",row[0],"**Approved for ${a.route.name}**$online\n$invite")
+        } else { .None }
+        let covered = (handoff is .Some(n) && n.wait<=a.now.saturating_sub(a.decided)) || row[3]=="t"
+        notices.push(handoff)
+        notices.push(reminder(a,settings,"accepted_not_joined",row[0],"`$name` hasn’t joined **${a.route.name}** yet."))
+        notices.push(reminder(a,settings,"accepted_online",row[1],"$invite$online",covered))
+    }
+    for n in notices {
+        if n is .Some(notice) {
+            provide { ApplicationQueue(a,rev,notice) } { let _ = deliver_bot(mut db,rest,world.bot)? }
+        }
+    }
+}

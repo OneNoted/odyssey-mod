@@ -1,0 +1,31 @@
+min_version = "2026.10.3"
+
+[settings]
+lockfile = true
+
+[tasks.backend]
+description = "Check, lint and test the backend"
+dir = "backend"
+run = ["blood check", "blood lint", "blood test"]
+
+[tasks.mod]
+description = "Build the mod for both Minecraft versions and run every test that needs no game"
+dir = "mod"
+tools = { java = "temurin-25.0.5+8.0.LTS" }
+run = "./gradlew build"
+
+[tasks.ui]
+description = "Draw a screen to pictures without the game, such as: mise run ui settings"
+dir = "mod"
+tools = { java = "temurin-25.0.5+8.0.LTS" }
+run = "./ui.sh"
+
+[tasks.play]
+description = "Play a script in the real game without a window or sound, such as: mise run play vulkan tour"
+dir = "mod"
+tools = { java = "temurin-25.0.5+8.0.LTS" }
+run = "./play.sh"
+
+[tasks.update-key]
+description = "Back up an Ed25519 key, install it in the mod-release environment and print its public key"
+run = "python3 ci/release.py key"

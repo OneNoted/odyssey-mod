@@ -1,0 +1,130 @@
+namespace hall
+
+priv fn setting_value(key: str) -> str needs { std.sys.Env } { std.sys.Env.var(key) ?? "" }
+
+priv fn role_ids(key: str, guild: str, mut issues: Vec<str>) -> Vec<str> needs { std.sys.Env } {
+    let .Some(raw) = std.sys.Env.var(key) else { return [] }
+    if key == "DISCORD_PRUNE_ROLE_IDS" && raw.trim().is_empty() { return [] }
+    let ids = tokens(raw)
+    let seen: Set<str> = Set.new()
+    for id in ids {
+        if !snowflake(id) || id == guild || !seen.insert(id.clone()) {
+            issues.push("$key needs distinct role IDs, separated by commas, without @everyone")
+            break
+        }
+    }
+    ids
+}
+
+priv fn config(local: bool, mut issues: Vec<str>) -> (Config,pg.Config,std.Redacted<str>)
+    needs { std.sys.Env, std.sys.Fs } fails { Malformed } {
+    let root = std.sys.Env.var("HALL_ROOT") ?? "."
+    let connection = (try pg.Config.from_url(setting_value("DATABASE_URL"))).ok()
+    if connection.is_none() { issues.push("DATABASE_URL needs a Postgres connection URL") }
+    let token = if local { "" } else { setting_value("HALL_TOKEN") }
+    if !local && token.trim().is_empty() { issues.push("HALL_TOKEN needs the Discord bot token") }
+    let application = setting_value("HALL_APPLICATION")
+    let guild = setting_value("HALL_GUILD")
+    if !snowflake(application) { issues.push("HALL_APPLICATION needs the Discord application ID") }
+    if !snowflake(guild) { issues.push("HALL_GUILD needs the Discord server ID") }
+    let channel = std.sys.Env.var("HALL_CHANNEL")
+    if channel == .Some("") { issues.push("HALL_CHANNEL needs the guild chat channel ID") }
+    let room = Room { guild: guild.clone(), channel: channel ?? "", roles: role_ids("HALL_ROLES",guild,mut issues) }
+    let bind = std.sys.SocketAddr.parse(std.sys.Env.var("HALL_BIND") ?? "127.0.0.1:8080")
+        ?? { issues.push("HALL_BIND needs an IP address and port"); std.sys.SocketAddr.localhost(0) }
+    let proxies: Vec<trie.IpNet> = []
+    if std.sys.Env.var("HALL_TRUSTED_PROXIES") is .Some(addresses) {
+        proxies = proxy_ranges(addresses) ?? { issues.push("HALL_TRUSTED_PROXIES needs IP addresses or CIDRs"); [] }
+    }
+    let enabled = configured_features(setting_value("HALL_FEATURES"),mut issues)
+    let brand = (try settings<Branding>("$root/branding.toml")).ok()
+    let transport = (try settings<Transport>("$root/protocol/transport.toml")).ok()
+    if transport.is_none() { issues.push("Check protocol/transport.toml and HALL_ROOT") }
+    let origin = audience(std.sys.Env.var("HALL_ORIGIN") ?? (if brand is .Some(b) { b.server.clone() } else { "" }))
+        ?? { issues.push("branding.toml server or HALL_ORIGIN needs an HTTPS address without a path"); "" }
+    let oauth = oauth_config(origin,enabled.contains(.Guests),mut issues)
+    let .Some(branding) = brand else {
+        issues.push("Check branding.toml and HALL_ROOT. Include name, server, [[home_guild]], [theme] and [link]")
+        fail Malformed { at: 0 }
+    }
+    let wire = transport ?? fail Malformed { at: 0 }
+    for t in branding.tracks.values_view() {
+        if (try accent_color(t.color)).is_err() || t.name.trim().is_empty() || t.name.char_count() > 33 || (!t.prefix.is_empty() && !valid_ign(t.prefix)) {
+            issues.push("Check track names, prefixes and colours in branding.toml")
+            break
+        }
+    }
+    let cfg = Config { bind, origin, wire, room, proxies, application, features: enabled, tree: std.sys.Env.var("HALL_TREE"),
+        eco: setting_value("HALL_ECO_CHANNEL"), check_channel: setting_value("HALL_CHECK_CHANNEL"),
+        audit_channel: setting_value("DISCORD_AUDIT_LOG_CHANNEL_ID"), territory_channel: setting_value("DISCORD_TERRITORY_CHANNEL_ID"),
+        terrain: setting_value("HALL_TERRAIN"), brand: branding.name.clone(), slug: branding.slug.clone(),
+        progression: branding.progression.clone(), application_emoji: branding.application_emoji.clone(), tracks: branding.tracks.clone(),
+        homes: home_list(branding) ?? { issues.push("Check branding.toml home guild names and distinct prefixes"); [] },
+        metric_prefix: metric_prefix(branding.slug) ?? { issues.push("Check branding.toml slug"); "" } }
+    channel_issues(cfg,mut issues)
+    if (try pages(branding,cfg.origin.starts_with("https://"))) is .Ok(page) {
+        cfg.accent = accent_color(branding.theme.main)?
+        if oauth is .Some(o) { cfg.links = .Some(Linking { oauth: o, pages: page }) }
+    } else { issues.push("Check branding.toml name, theme colours and link text") }
+    if owns(cfg,.Applications) {
+        cfg.vote_symbols = std.sys.Fs.read_text("$root/backend/hall/data/emoji.txt") ?? { issues.push("Check backend/hall/data/emoji.txt"); "" }
+    }
+    if owns(cfg,.Guests) && !branding.download.is_empty() {
+        cfg.download = branding.download.clone()
+        if !((try http.parse_url(cfg.download)) is .Ok(url) && url.scheme is .Https) || !safe_text(cfg.download,400)
+            || cfg.download.contains("<") || cfg.download.contains(">") || cfg.download.contains(" ") {
+            issues.push("Check branding.toml download for guests. Use an HTTPS link or omit it.")
+        }
+    }
+    let alert = setting_value("DISCORD_TERRITORY_ALERT_ROLE_ID")
+    if owns(cfg,.Territory) {
+        cfg.alert_role = alert.clone()
+        if !alert.is_empty() && (!snowflake(alert) || alert == guild) { issues.push("Check DISCORD_TERRITORY_ALERT_ROLE_ID") }
+    }
+    if owns(cfg,.Panel) {
+        if (try settings<PanelSpec>(setting_value("HALL_PANEL"))) is .Ok(spec) {
+            cfg.panel = (try panel_config(cfg,spec,alert)).ok()
+        }
+        if cfg.panel.is_none() { issues.push("HALL_PANEL needs a valid role panel file for this bot and guild") }
+    }
+    if owns(cfg,.Prune) {
+        cfg.prune_roles = role_ids("DISCORD_PRUNE_ROLE_IDS",guild,mut issues)
+        if cfg.prune_roles.len() > 32 { issues.push("DISCORD_PRUNE_ROLE_IDS accepts at most 32 roles") }
+    }
+    if owns(cfg,.Automation) {
+        cfg.automation = (try automation_config(setting_value("AUTOMATION_CONFIG"))).ok()
+        if cfg.automation.is_none() { issues.push("AUTOMATION_CONFIG needs a JSON client list and destinations") }
+    }
+    if !issues.is_empty() { fail Malformed { at: 0 } }
+    (cfg,connection ?? fail Malformed { at: 0 },std.Redacted.new(token))
+}
+
+priv fn database_reason(e: pg.Error) -> str {
+    match e {
+        .Io("gateway") => "gateway stopped",
+        .Io("standby") | .Io("loop") | .Io("drain") => "worker stopped",
+        .Io("random") => "random source unavailable",
+        .Io(_) => "database unreachable",
+        .Closed => "database connection closed",
+        .Auth(_) => "database authentication failed",
+        .Tls(_) => "database TLS failed",
+        .Config("schema") => "unknown database schema",
+        .Config(_) => "invalid database configuration",
+        .Server(s) => match s.code {
+            "28000" | "28P01" => "database authentication failed",
+            "3D000" => "database does not exist",
+            "53300" => "too many database connections",
+            _ => "database request rejected",
+        },
+        .Codec(_) | .Protocol(_) | .Unsupported(_) => "unexpected database response",
+    }
+}
+
+priv fn first_connection(connection: pg.Config, tries: u64 = 40) -> pg.Conn
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls, crypto.Crypto } fails { pg.Error } {
+    for _ in 1..tries {
+        if (try pg.connect(connection)) is .Ok(db) { return db }
+        std.sys.Clock.sleep(std.time.millis(250))
+    }
+    pg.connect(connection)?
+}

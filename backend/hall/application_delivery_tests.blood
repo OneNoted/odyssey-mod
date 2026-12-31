@@ -1,0 +1,308 @@
+namespace hall
+
+test "message and thread identifiers use the original wire format" {
+    let k = application_key("09123456-cdef-4041-a4c1-000000000001","staff",0)
+    let job = app_post_job(k,"13",0)
+    assert job.nonce == "18Xey8uAr5RJYjSr1Wj7ai1k" && job.marker == 1555619848
+    let body = application_card([discord.Component.text("Review")],0xed4245)
+    let marked = std.json.Value.parse(marked_card(body,job.marker))?
+    assert number(field(marked,"components").at(0) ?? fail NotFound {},"id") == job.marker
+}
+
+@tag("postgres")
+test "lost private thread receipt recovers only our archived thread and skips an existing member" {
+    provide { crypto.Unaudited, std.sys.Host, tls.Disabled, discord.Offline } {
+        let db = local_database()?
+        defer { db.close() }
+        let rest = test_bot()?
+        defer rest.close()
+        let a = review_fixture(mut db)?
+        let world = ApplicationWorld { guild: "60", bot: "90" }
+        discord.Fake.reply(502,"{}")
+        let attempt: Option<str> = try private_thread(mut db,rest,world,a,"12")
+        assert attempt.is_none()
+        let b = application(mut db,a.id,test_tracks())? ?? fail NotFound {}
+        let key = b.private_nonce ?? fail NotFound {}
+        assert b.private_parent == .Some("12") && b.applicant_thread_id.is_none()
+        discord.Fake.reply(200,"{\"threads\":[{\"id\":\"50\",\"name\":\"Application · $key\",\"parent_id\":\"12\",\"owner_id\":\"77\",\"type\":12}]}")
+        discord.Fake.reply(200,r#"{"threads":[{"thread_metadata":{"archive_timestamp":"2026-03-01T11:00:00Z"}}],"has_more":true}"#)
+        discord.Fake.reply(200,"{\"threads\":[{\"id\":\"51\",\"name\":\"Application · $key\",\"parent_id\":\"12\",\"owner_id\":\"90\",\"type\":12}]}")
+        discord.Fake.reply(200,"{}")
+        discord.Fake.reply(200,r#"{"user_id":"11"}"#)
+        assert private_thread(mut db,rest,world,b,"14")? == "51"
+        let c = application(mut db,a.id,test_tracks())? ?? fail NotFound {}
+        assert c.applicant_thread_id == .Some("51") && c.private_nonce.is_none()
+        assert private_thread(mut db,rest,world,c,"14")? == "51"
+        let calls = discord.Fake.requests()
+        assert calls.len() == 6 && calls[0].url.ends_with("/channels/12/threads")
+        assert calls[3].url.contains("archived/private?limit=100&before=")
+    }
+}
+
+@tag("postgres")
+test "an uncertain answer page is recovered before editing or deleting it" {
+    provide { crypto.Unaudited, std.sys.Host, tls.Disabled, discord.Offline } {
+        let db = local_database()?
+        defer { db.close() }
+        let rest = test_bot()?
+        defer rest.close()
+        let a = review_fixture(mut db)?
+        discord.Fake.push(.Accept)
+        answer_posts(mut db,rest,"90",a,"56",false,["Answer one"])?
+        let _ = db.simple_query("UPDATE applications SET answer_posts=jsonb_set(answer_posts,'{0,id}','null')")?
+        let b = application(mut db,a.id,test_tracks())? ?? fail NotFound {}
+        let marker = app_post_job(b.answer_posts[0].key,"56",0).marker
+        discord.Fake.reply(200,"[{\"id\":\"61\",\"author\":{\"id\":\"90\"},\"channel_id\":\"56\",\"components\":[{\"id\":$marker}]}]")
+        answer_posts(mut db,rest,"90",b,"56",false,["Answer one"])?
+        assert discord.Fake.accepted() == 1
+        let c = application(mut db,a.id,test_tracks())? ?? fail NotFound {}
+        assert c.answer_posts[0].id == .Some("61")
+        discord.Fake.reply(204,"")
+        answer_posts(mut db,rest,"90",c,"56",false,[])?
+        assert scalar(mut db,"SELECT answer_posts FROM applications")? == "[]"
+    }
+}
+
+@tag("postgres")
+test "a posted review survives a lost receipt and an already created discussion" {
+    provide { crypto.Unaudited, std.sys.Host, tls.Disabled, discord.Offline, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let db = local_database()?
+        defer { db.close() }
+        let rest = test_bot()?
+        defer rest.close()
+        let world = ApplicationWorld { guild: "60", bot: "90" }
+        let submitted = review_fixture(mut db)?
+        let settings = std.json.Value.parse(scalar(mut db,"SELECT document FROM application_settings")?)?
+        let _ = db.simple_query("UPDATE applications SET staff_message_id=NULL,staff_thread_id=NULL,staff_channel_id=NULL")?
+        let a = application(mut db,submitted.id,test_tracks())? ?? fail NotFound {}
+        discord.Fake.push(.Accept)
+        discord.Fake.reply(404,r#"{"code":10003}"#)
+        discord.Fake.reply(201,r#"{"id":"1"}"#)
+        sync_review(mut db,rest,world,a,settings)?
+        let calls = discord.Fake.requests()
+        assert calls[0].body is .Json { data } && data.contains("allowed_mentions") && data.contains("<@&34>")
+        let _ = db.simple_query("UPDATE applications SET staff_nonce='prior',staff_pending_since=now(),staff_message_id=NULL,staff_thread_id=NULL,staff_rendered_revision=0")?
+        let b = application(mut db,a.id,test_tracks())? ?? fail NotFound {}
+        let marker = app_post_job("prior","13",0).marker
+        discord.Fake.reply(200,"[{\"id\":\"1\",\"author\":{\"id\":\"90\"},\"channel_id\":\"13\",\"components\":[{\"id\":$marker}]}]")
+        discord.Fake.reply(200,"{}")
+        discord.Fake.reply(200,r#"{"id":"1","parent_id":"13","type":11}"#)
+        sync_review(mut db,rest,world,b,settings)?
+        let c = application(mut db,a.id,test_tracks())? ?? fail NotFound {}
+        assert c.staff_message_id == .Some("1") && c.staff_thread_id == .Some("1") && c.staff_rendered_revision == c.revision
+        assert discord.Fake.requests().len() == 6 && discord.Fake.accepted() == 1
+    }
+}
+
+@tag("postgres")
+test "application panel and private status reuse the original messages and honor track branding" {
+    provide { crypto.Unaudited, std.sys.Host, tls.Disabled, discord.Offline, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let db = local_database()?
+        defer { db.close() }
+        let rest = test_bot()?
+        defer rest.close()
+        let cfg = Config { lab: .Some(1), bind: std.sys.SocketAddr.localhost(0), wire: transport()?, homes: [], origin: "", room: room(), tracks: test_tracks(), brand: "Ridge" }
+        install_access(mut db,cfg)?
+        let a = review_fixture(mut db)?
+        let world = ApplicationWorld { guild: "60", bot: "90" }
+        let _ = db.simple_query("""
+            UPDATE applications SET applicant_thread_id='50',status_message_id='52',staff_rendered_revision=revision;
+            INSERT INTO application_panels VALUES ('12','54')
+            """)?
+        let panel = ""
+        discord.Fake.reply(200,"{}")
+        discord.Fake.reply(200,"{}")
+        deliver_applications(mut db,rest,cfg,world,mut panel)?
+        deliver_applications(mut db,rest,cfg,world,mut panel)?
+        let calls = discord.Fake.requests()
+        assert calls.len() == 2 && calls[0].url.ends_with("/channels/12/messages/54") && calls[1].url.ends_with("/channels/50/messages/52")
+        assert calls[0].body is .Json { data } && data.contains("Snowdrift") && data.contains("Visitors")
+        let b = application(mut db,a.id,test_tracks())? ?? fail NotFound {}
+        assert b.applicant_rendered_revision == a.revision
+        let card = status_card(a,Map.new())
+        assert card.body.contains("Edit answers") && card.body.contains("Withdraw")
+    }
+}
+
+@tag("postgres")
+test "permission loss cancels access and a lost role response is reconciled without toggling back" {
+    provide { crypto.Unaudited, std.sys.Host, tls.Disabled, discord.Offline } {
+        let db = local_database()?
+        defer { db.close() }
+        let rest = test_bot()?
+        defer rest.close()
+        let cfg = Config { lab: .Some(1), bind: std.sys.SocketAddr.localhost(0), wire: transport()?, homes: [], origin: "", room: room(), tracks: test_tracks() }
+        install_access(mut db,cfg)?
+        let a = review_fixture(mut db)?
+        let _ = db.simple_query("UPDATE applications SET applicant_thread_id='50'")?
+        let role = review_click(a,"bell",101)?
+        let _ = review_reply(mut db,role,["31"],cfg.tracks)?
+        discord.Fake.reply(200,r#"{"user":{"id":"22","username":"River"},"roles":["31"]}"#)
+        discord.Fake.push(.LostResponse)
+        apply_access(mut db,rest,cfg)?
+        assert scalar(mut db,"SELECT pending FROM application_access")? == "t"
+        let _ = db.simple_query("UPDATE application_access SET retry_at=now()")?
+        discord.Fake.reply(200,r#"{"user":{"id":"22","username":"River"},"roles":["31","34"]}"#)
+        apply_access(mut db,rest,cfg)?
+        let _ = review_reply(mut db,role,["31","34"],cfg.tracks)?
+        assert scalar(mut db,"SELECT enabled FROM application_access WHERE NOT pending")? == "t"
+        let _ = review_reply(mut db,review_click(a,"thread",102)?,["31"],cfg.tracks)?
+        discord.Fake.reply(200,r#"{"user":{"id":"22","username":"River"},"roles":[]}"#)
+        apply_access(mut db,rest,cfg)?
+        assert scalar(mut db,"SELECT count(*) FROM application_access WHERE pending")? == "0"
+        let calls = discord.Fake.requests()
+        assert calls.len() == 4 && calls[1].url.ends_with("/members/22/roles/34")
+    }
+}
+
+@tag("postgres")
+test "persistent 403s back off per application, wake for changes and expire old access requests" {
+    provide { crypto.Unaudited, std.sys.Host, tls.Disabled, discord.Offline, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let db = local_database()?
+        defer { db.close() }
+        let rest = test_bot()?
+        defer rest.close()
+        let cfg = Config { lab: .Some(1), bind: std.sys.SocketAddr.localhost(0), wire: transport()?, homes: [], origin: "", room: room(), tracks: test_tracks() }
+        install_access(mut db,cfg)?
+        let a = review_fixture(mut db)?
+        let _ = db.simple_query("""
+            UPDATE applications SET applicant_thread_id='50',status_message_id='52',staff_rendered_revision=revision;
+            INSERT INTO application_panels VALUES ('12','54')
+            """)?
+        let world = ApplicationWorld { guild: "60", bot: "90" }
+        let panel = ""
+        let _ = review_reply(mut db,review_click(a,"bell",101)?,["31"],cfg.tracks)?
+        let _ = db.simple_query("UPDATE application_access SET expires=now()")?
+        discord.Fake.reply(200,"{}")
+        for _ in 0..4 { discord.Fake.reply(403,r#"{"code":50013}"#) }
+        deliver_applications(mut db,rest,cfg,world,mut panel)?
+        deliver_applications(mut db,rest,cfg,world,mut panel)?
+        assert discord.Fake.requests().len() == 2 && scalar(mut db,"SELECT delay FROM application_retry")? == "10"
+        assert scalar(mut db,"SELECT pending FROM application_access")? == "f"
+        let due = application_wake(mut db,"pg_temp")?
+        assert due > tick() && due <= tick()+10000
+        let _ = db.simple_query("UPDATE application_retry SET wake=now()")?
+        deliver_applications(mut db,rest,cfg,world,mut panel)?
+        assert scalar(mut db,"SELECT delay FROM application_retry")? == "20"
+        let _ = db.simple_query("UPDATE application_settings SET revision=revision+1")?
+        deliver_applications(mut db,rest,cfg,world,mut panel)?
+        assert scalar(mut db,"SELECT delay FROM application_retry")? == "10"
+        let _ = db.simple_query("UPDATE applications SET revision=revision+1,staff_rendered_revision=revision+1")?
+        deliver_applications(mut db,rest,cfg,world,mut panel)?
+        assert discord.Fake.requests().len() == 5 && scalar(mut db,"SELECT delay FROM application_retry")? == "10"
+        for _ in 0..10 { application_retry(mut db,"pg_temp",a.id,"2","1",true)? }
+        assert scalar(mut db,"SELECT delay FROM application_retry")? == "900"
+    }
+}
+
+@tag("postgres")
+test "a first panel needs no history scan and the first review links the newly opened private thread" {
+    provide { crypto.Unaudited, std.sys.Host, tls.Disabled, discord.Offline, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let db = local_database()?
+        defer { db.close() }
+        let rest = test_bot()?
+        defer rest.close()
+        let cfg = Config { lab: .Some(1), bind: std.sys.SocketAddr.localhost(0), wire: transport()?, homes: [], origin: "", room: room(), tracks: test_tracks() }
+        install_access(mut db,cfg)?
+        let _ = review_fixture(mut db)?
+        let world = ApplicationWorld { guild: "60", bot: "90" }
+        let settings = std.json.Value.parse(scalar(mut db,"SELECT document FROM application_settings")?)?
+        let _ = db.simple_query("ALTER TABLE application_panels ADD CONSTRAINT stop_panel CHECK (false)")?
+        discord.Fake.push(.Accept)
+        let lost: Option<str> = try sync_panel(mut db,rest,cfg,settings,world,"")
+        assert lost.is_none() && discord.Fake.accepted() == 1
+        assert scalar(mut db,"SELECT channel FROM application_panel_attempts WHERE started>now()-interval '5 seconds'")? == "12"
+        let _ = db.simple_query("ALTER TABLE application_panels DROP CONSTRAINT stop_panel")?
+        discord.Fake.reply(200,r#"[{"id":"1","author":{"id":"90"},"channel_id":"12","nonce":"panel12"}]"#)
+        discord.Fake.reply(200,"{}")
+        discord.Fake.reply(201,r#"{"id":"50","type":12,"owner_id":"90","parent_id":"12"}"#)
+        discord.Fake.reply(200,"{}")
+        discord.Fake.reply(200,r#"{"user_id":"11"}"#)
+        discord.Fake.push(.Accept)
+        discord.Fake.reply(200,"{}")
+        let panel = ""
+        deliver_applications(mut db,rest,cfg,world,mut panel)?
+        let calls = discord.Fake.requests()
+        assert calls.len() == 8 && calls[7].body is .Json { data } && data.contains("odyssey_review:thread:")
+        assert discord.Fake.accepted() == 2 && scalar(mut db,"SELECT count(*) FROM application_panel_attempts")? == "0"
+    }
+}
+
+test "archived thread edits unarchive once and retry the original message" {
+    provide { std.sys.Host, tls.Disabled, discord.Offline } {
+        let rest = test_bot()?
+        defer rest.close()
+        discord.Fake.reply(403,r#"{"code":50083}"#)
+        discord.Fake.reply(200,"{}")
+        discord.Fake.reply(200,"{}")
+        let card = application_card([discord.Component.text("Decision")],0xed4245)
+        assert application_post(rest,"90",app_post_job("edit","50",0),.Some("51"),card)?=="51"
+        let calls = discord.Fake.requests()
+        assert calls.len()==3 && calls[0].body==calls[2].body && calls[1].url.ends_with("/channels/50")
+        assert calls[1].body is .Json { data } && data.contains("\"archived\":false") && !data.contains("locked")
+    }
+}
+
+@tag("postgres")
+test "a deleted applicant thread releases its receipts" {
+    provide { crypto.Unaudited, std.sys.Host, tls.Disabled, discord.Offline } {
+        let db = local_database()?
+        defer { db.close() }
+        let rest = test_bot()?
+        defer rest.close()
+        let submitted = review_fixture(mut db)?
+        let _ = db.simple_query("""
+            UPDATE applications SET applicant_thread_id='50',status_message_id='51',staff_thread_id=NULL,staff_rendered_revision=revision
+            """)?
+        let a = application(mut db,submitted.id,test_tracks())? ?? fail NotFound {}
+        let world = ApplicationWorld { guild: "60", bot: "90" }
+        let settings = std.json.Value.parse(scalar(mut db,"SELECT document FROM application_settings")?)?
+        discord.Fake.reply(404,r#"{"code":10003}"#)
+        let attempt: Option<()> = try sync_applicant(mut db,rest,world,a,settings)
+        let b = application(mut db,a.id,test_tracks())? ?? fail NotFound {}
+        assert attempt.is_none() && b.applicant_thread_id.is_none() && b.status_message_id.is_none() && b.staff_rendered_revision==0
+    }
+}
+
+@tag("postgres")
+test "a discussion created between lookup and creation is adopted" {
+    provide { crypto.Unaudited, std.sys.Host, tls.Disabled, discord.Offline } {
+        let db = local_database()?
+        defer { db.close() }
+        let rest = test_bot()?
+        defer rest.close()
+        let b = review_fixture(mut db)?
+        b.staff_thread_id = .None
+        discord.Fake.reply(404,r#"{"code":10003}"#)
+        discord.Fake.reply(400,r#"{"code":160004}"#)
+        assert staff_thread(mut db,rest,b,"13","55")? == "55"
+        assert scalar(mut db,"SELECT staff_thread_id FROM applications")? == "55"
+    }
+}
+
+@tag("postgres")
+test "a deleted review starts a fresh attempt and recovers a lost replacement" {
+    provide { crypto.Unaudited, std.sys.Host, tls.Disabled, discord.Offline, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let db = local_database()?
+        defer { db.close() }
+        let rest = test_bot()?
+        defer rest.close()
+        let submitted = review_fixture(mut db)?
+        let _ = db.simple_query("UPDATE applications SET created_at=now()-interval '30 days'")?
+        let a = application(mut db,submitted.id,test_tracks())? ?? fail NotFound {}
+        let world = ApplicationWorld { guild: "60", bot: "90" }
+        let settings = std.json.Value.parse(scalar(mut db,"SELECT document FROM application_settings")?)?
+        discord.Fake.reply(404,r#"{"code":10008}"#)
+        for _ in 0..3 { discord.Fake.push(.LostResponse) }
+        let lost: Option<()> = try sync_review(mut db,rest,world,a,settings)
+        let b = application(mut db,a.id,test_tracks())? ?? fail NotFound {}
+        assert lost.is_none() && b.staff_message_id.is_none() && b.pending_ms>a.created_ms && b.staff_nonce.is_some()
+        assert discord.Fake.requests()[1].method is .Post && discord.Fake.accepted()==1
+        let key = b.staff_nonce ?? fail NotFound {}
+        discord.Fake.reply(200,"[{\"id\":\"61\",\"author\":{\"id\":\"90\"},\"channel_id\":\"13\",\"nonce\":\"$key\"}]")
+        discord.Fake.reply(200,"{}")
+        sync_review(mut db,rest,world,b,settings)?
+        let c = application(mut db,a.id,test_tracks())? ?? fail NotFound {}
+        assert c.staff_message_id==.Some("61") && c.staff_nonce.is_none() && discord.Fake.accepted()==1
+    }
+}

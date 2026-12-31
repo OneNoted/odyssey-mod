@@ -1,0 +1,121 @@
+namespace hall
+
+priv struct EmbedProof { title: str, description: str, legacy: str }
+
+priv struct BotJob {
+    embed: Option<EmbedProof> = .None,
+    key: str, channel: str, nonce: str, attempt: u64, since_ms: i64,
+    once: bool = false, receipt_only: bool = false, data: str = "", marker: u64 = 0, proof: str = "", footer: str = "",
+}
+
+priv struct BotMessage {
+    body: str, files: Vec<discord.File> = [], without_files: str = "",
+}
+
+priv enum BotResult { Delivered(str), Retry(u64), Unknown(u64), Rejected }
+
+priv service BotQueue {
+    fn claim(mut db: pg.Conn, lease_seconds: u64) -> Option<BotJob> fails { pg.Error }
+    fn render(mut db: pg.Conn, job: BotJob) -> BotMessage fails { pg.Error }
+    fn record(mut db: pg.Conn, job: BotJob, result: BotResult) fails { pg.Error }
+}
+
+priv fn bot_receipt(job: BotJob, bot: str, m: std.json.Value) -> bool {
+    if string(m,"channel_id") != job.channel || string(field(m,"author"),"id") != bot ||
+        !field(m,"webhook_id").is_null() { return false }
+    if string(m,"nonce") == job.nonce { return true }
+    if job.marker > 0 {
+        let c = field(m,"components").at(0) ?? return false
+        return number(c,"id") == job.marker && (job.proof.is_empty() || c.encode().contains(job.proof))
+    }
+    if job.embed is .Some(proof) {
+        let first = field(m,"embeds").at(0) ?? return false
+        let text = string(first,"description")
+        return string(first,"title") == proof.title && (text == proof.description || text == proof.legacy)
+    }
+    if job.footer.is_empty() { return false }
+    let embeds = field(m,"embeds")
+    for i in 0..embeds.len() {
+        let e = embeds.at(i) ?? continue
+        if string(field(e,"footer"),"text") == job.footer { return true }
+    }
+    false
+}
+
+priv fn find_bot_post(rest: discord.Rest, bot: str, job: BotJob, until: u64) -> Receipt
+    needs { discord.Transport, std.sys.Clock, std.sys.Random } {
+    let lower = std.num.parse_u64(since_id(job.since_ms.saturating_sub(60000))) ?? return .Unknown
+    let before = ""
+    let cursor = std.u64.MAX
+    for _ in 0..10 {
+        if tick()+30000 > until { return .Unknown }
+        let page = get(rest,"/channels/${job.channel}/messages?limit=100$before") ?? return .Unknown
+        for m in page {
+            let id = string(m,"id")
+            let n = std.num.parse_u64(id) ?? return .Unknown
+            if !snowflake(id) || n >= cursor || string(m,"channel_id") != job.channel { return .Unknown }
+            cursor = n
+            if bot_receipt(job,bot,m) { return .Delivered(id) }
+        }
+        if page.len() < 100 || cursor < lower {
+            if std.sys.Clock.wall().ns/1000000 < job.since_ms.saturating_add(5000) { return .Unknown }
+            return .Absent
+        }
+        before = "&before=$cursor"
+    }
+    .Unknown
+}
+
+priv fn bot_write(rest: discord.Rest, job: BotJob, body: str, files: Vec<discord.File>, delay: u64) -> BotResult
+    needs { discord.Transport, std.sys.Clock, std.sys.Random } {
+    let data = std.json.decode<Map<str,std.json.Value>>(body) ?? return .Rejected
+    data.insert("nonce",.Str { value: job.nonce.clone() })
+    if job.once { data.insert("enforce_nonce",.Bool { value: true }) }
+    let request = discord.Request { method: .Post, repeat: if job.once { .Once } else { .Nonce }, path: "/channels/${job.channel}/messages",
+        body: std.json.encode(data), files: files.clone() }
+    match try rest.call(request) {
+        .Ok(response) => {
+            let id = string(std.json.Value.parse(response.body) ?? return .Unknown(delay),"id")
+            if snowflake(id) { .Delivered(id) } else { .Unknown(delay) }
+        },
+        .Err(.Api { status, code: .Some(_), .. }) if job.once && (status is 400 | 401 | 403 | 404 | 405 | 413 | 422) => .Rejected,
+        .Err(_) if job.once => .Unknown(delay),
+        .Err(.RateLimited { retry_ms }) => .Retry(std.num.max(delay,(retry_ms+999)/1000)),
+        .Err(.Network { sent: false }) | .Err(.TooLate { sent: false }) => .Retry(delay),
+        .Err(.Malformed) | .Err(.TooLong) | .Err(.Api { status: 400, .. }) |
+            .Err(.Api { status: 413, .. }) | .Err(.Api { status: 422, .. }) => .Rejected,
+        .Err(.Api { status, .. }) if status >= 400 && status < 500 && status != 408 => .Retry(delay),
+        _ => .Unknown(delay),
+    }
+}
+
+priv fn send_bot(rest: discord.Rest, bot: str, job: BotJob, message: BotMessage, until: u64 = std.u64.MAX) -> BotResult
+    needs { discord.Transport, std.sys.Clock, std.sys.Random } {
+    if !snowflake(job.channel) || !snowflake(bot) || job.nonce.is_empty() || job.nonce.len() > 25 { return .Rejected }
+    let deadline = std.num.min(until,tick()+110000)
+    let delay = 5u64 << std.num.min(job.attempt.saturating_sub(1),6)
+    if job.since_ms > 0 {
+        match find_bot_post(rest,bot,job,deadline.saturating_sub(30000)) {
+            .Delivered(id) => return .Delivered(id.clone()),
+            .Absent => (),
+            _ => return .Unknown(delay),
+        }
+    }
+    if job.receipt_only { return .Rejected }
+    if tick()+30000 > deadline { return .Retry(delay) }
+    let result = bot_write(rest,job,message.body,message.files,delay)
+    if !job.once && result is .Rejected && !message.files.is_empty() && !message.without_files.is_empty() {
+        if tick()+30000 > deadline { return .Retry(delay) }
+        return bot_write(rest,job,message.without_files,[],delay)
+    }
+    result
+}
+
+priv fn deliver_bot(mut db: pg.Conn, rest: discord.Rest, bot: str) -> bool
+    needs { BotQueue, discord.Transport, std.sys.Clock, std.sys.Random } fails { pg.Error } {
+    let deadline = tick()+110000
+    let .Some(job) = BotQueue.claim(mut db,120)? else { return false }
+    let message = BotQueue.render(mut db,job)?
+    BotQueue.record(mut db,job,send_bot(rest,bot,job,message,deadline))?
+    true
+}

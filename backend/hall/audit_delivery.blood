@@ -1,0 +1,120 @@
+namespace hall
+
+priv fn audit_part(v: std.json.Value, key: str, alias: str) -> std.json.Value {
+    v.get(key) ?? field(v,alias)
+}
+
+priv fn audit_footer(card: std.json.Value, key: str) -> str {
+    let extra = string(card,"footer")
+    if extra.is_empty() { "Event #$key" } else { "$extra · #$key" }
+}
+
+priv fn audit_files(mut db: pg.Conn, payload: std.json.Value) -> Vec<discord.File>
+    needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+    let files: Vec<discord.File> = []
+    let text = audit_part(payload,"text_file","attachment")
+    if text.is_object() {
+        files.push(discord.File { name: string(text,"filename"), mime: "text/plain", bytes: std.bytes.of_str(string(text,"content")) })
+    }
+    let ids = audit_part(payload,"archived_files","preserved_attachment_ids")
+    if !ids.is_array() { return files }
+    let total: u64 = 0
+    for i in 0..std.num.min(ids.len(),10) {
+        if files.len() == 10 { break }
+        let id = (ids.at(i) ?? continue).as_str() ?? continue
+        let rows = rows(mut db,"""
+            SELECT filename,encode(data,'hex') FROM audit_attachment_cache
+            WHERE attachment_id=$1 AND data IS NOT NULL AND octet_length(data)<=8388608
+            """,[id.clone()])?
+        if rows.is_empty() { continue }
+        let bytes = std.text.from_hex(rows[0][1]) ?? fail .Codec("attachment")
+        if total+bytes.len() > 20971520 { continue }
+        total += bytes.len()
+        let name = rows[0][0].clone()
+        if files.find_index({ f => f.name == name }).is_some() { name = "$id-$name" }
+        files.push(discord.File { name, mime: "application/octet-stream", bytes })
+    }
+    files
+}
+
+priv fn audit_embeds(card: std.json.Value, footer: str, files: Vec<discord.File>, omitted: bool) -> str {
+    let embed = Map.new<str,std.json.Value>()
+    for key in ["author","title","description","fields","color","timestamp"] {
+        let v = field(card,key)
+        if !v.is_null() { embed.insert(key.clone(),v) }
+    }
+    for key in ["thumbnail","image"] {
+        let url = string(card,"${key}_url")
+        if url.is_empty() { continue }
+        if url.starts_with("attachment://") && files.find_index({ f => url == "attachment://${f.name}" }).is_none() { continue }
+        let media = std.json.Value.parse("{\"url\":${std.json.encode(url)}}") ?? continue
+        embed.insert(key.clone(),media)
+    }
+    let end = std.json.encode(footer)
+    embed.insert("footer",std.json.Value.parse("{\"text\":$end}") ?? return "")
+    let note = if omitted { "\"content\":\"Discord refused the files for this event.\"," } else { "" }
+    "{${note}\"embeds\":[${std.json.encode(embed)}],\"allowed_mentions\":{\"parse\":[]}}"
+}
+
+priv layer AuditQueue(channel: str, ns: str): BotQueue needs { std.sys.Net, std.sys.Poll, tls.Tls } {
+    fn claim(mut db: pg.Conn, lease_seconds: u64) -> Option<BotJob> fails { pg.Error } {
+        let claimed = rows(mut db,"""
+            WITH head AS (
+                SELECT event_id FROM audit_log_events WHERE delivery_state='pending'
+                ORDER BY event_id LIMIT 1 FOR UPDATE
+            )
+            UPDATE audit_log_events e SET delivery_attempts=e.delivery_attempts+1,
+              lease_until=now()+make_interval(secs=>$1::int)
+            FROM head h WHERE e.event_id=h.event_id AND e.delivery_state='pending'
+              AND e.next_attempt_at<=now() AND (e.lease_until IS NULL OR e.lease_until<=now())
+            RETURNING e.event_id,e.payload,e.delivery_attempts,(extract(epoch FROM e.occurred_at)*1000)::bigint,
+              e.occurred_at<=now()-interval '24 hours'
+            """,["$lease_seconds"])?
+        if claimed.is_empty() { return .None }
+        let row = claimed[0]
+        let attempt = std.num.parse_u64(row[2]) ?? fail .Codec("attempt")
+        let digest = audit_digest(mut db,ns,row[0],attempt,row[3])?
+        let data = if digest.is_empty() { row[1].clone() } else { digest }
+        let payload = std.json.Value.parse(data) ?? fail .Codec("audit payload")
+        let since_ms = if attempt == 1 { 0i64 } else { std.num.parse_i64(row[3]) ?? fail .Codec("time") }
+        .Some(BotJob { key: row[0].clone(), channel: channel.clone(), nonce: "audit-${row[0]}", attempt, since_ms,
+            data, receipt_only: row[4]=="t", footer: audit_footer(audit_part(payload,"card","embed"),row[0]) })
+    }
+
+    fn render(mut db: pg.Conn, job: BotJob) -> BotMessage fails { pg.Error } {
+        let payload = std.json.Value.parse(job.data) ?? fail .Codec("audit payload")
+        let card = audit_part(payload,"card","embed")
+        let files = audit_files(mut db,payload)?
+        let body = audit_embeds(card,job.footer,files,false)
+        let fallback = if field(payload,"text_file").is_object() { "" } else { audit_embeds(card,job.footer,[],true) }
+        BotMessage { body, files, without_files: fallback }
+    }
+
+    fn record(mut db: pg.Conn, job: BotJob, result: BotResult) fails { pg.Error } {
+        let (state,id,delay) = match result {
+            .Delivered(id) => ("delivered",id.clone(),0u64),
+            .Rejected => ("rejected","",0u64),
+            .Unknown(wait) | .Retry(wait) => ("pending","",wait),
+        }
+        let _ = rows(mut db,"""
+            WITH settled AS (
+                UPDATE audit_log_events SET lease_until=NULL,delivery_state=$3,discord_message_id=nullif($4,''),
+                  terminal_at=CASE WHEN $3='pending' THEN NULL ELSE now() END,
+                  next_attempt_at=now()+make_interval(secs=>$5::int)
+                WHERE event_id=$1 AND delivery_attempts=$2 AND delivery_state='pending' AND lease_until IS NOT NULL
+                RETURNING payload
+            ), finished AS (
+                DELETE FROM $ns.audit_groups WHERE head=$1 AND $3<>'pending' AND EXISTS (SELECT 1 FROM settled)
+                RETURNING members
+            ), siblings AS (
+                UPDATE audit_log_events SET delivery_state=$3,discord_message_id=nullif($4,''),terminal_at=now()
+                WHERE event_id<>$1 AND event_id IN (SELECT unnest(members) FROM finished)
+                  AND delivery_state='pending' AND delivery_attempts=0
+            )
+            DELETE FROM audit_attachment_cache WHERE $3<>'pending' AND attachment_id IN (
+                SELECT jsonb_array_elements_text(coalesce(payload->'archived_files',payload->'preserved_attachment_ids'))
+                FROM settled
+            )
+            """,[job.key.clone(),"${job.attempt}",state,id,"$delay"])?
+    }
+}

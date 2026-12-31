@@ -1,0 +1,114 @@
+namespace hall
+
+priv fn paint(mut img: image.Image, x: i64, y: i64, w: i64, h: i64, rgb: u32, tint: bool = false) {
+    let x0 = std.num.max(0i64,x)
+    let x1 = std.num.min(960i64,x+w)
+    let y0 = std.num.max(0i64,y)
+    let y1 = std.num.min(480i64,y+h)
+    if x0 >= x1 || y0 >= y1 { return }
+    for line in y0..y1 {
+        let i = (line*960+x0).to_u64()*4
+        for _ in x0..x1 {
+            for c in 0..3 {
+                let value = ((rgb>>((2-c)*8).to_u32())&255).to_u8()
+                let old = img.pixels[i+c]
+                img.pixels[i+c] = if tint { old-(old>>2)+(value>>2) } else { value }
+            }
+            img.pixels[i+3] = 255
+            i += 4
+        }
+    }
+}
+
+priv fn plot_label(mut img: image.Image, text: str, x: i64, y: i64, size: i64, color: u32) {
+    let alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
+    let glyphs: Vec<u64> = [
+        0x7e1111117e,0x7f49494936,0x3e41414122,0x7f4141221c,0x7f49494941,0x7f09090901,
+        0x3e41495132,0x7f0808087f,0x00417f4100,0x2040403f00,0x7f08142241,0x7f40404040,
+        0x7f020c027f,0x7f0408107f,0x3e4141413e,0x7f09090906,0x3e4151215e,0x7f09192946,
+        0x2649494932,0x01017f0101,0x3f4040403f,0x1f2040201f,0x7f2018207f,0x6314081463,
+        0x0304780403,0x6151494543,0x3e5149453e,0x00427f4000,0x6251494946,0x2241494936,
+        0x1814127f10,0x2745454539,0x3e49494932,0x0171090503,0x3649494936,0x264949493e,
+    ]
+    let label = std.text.ascii_upper_str(text)
+    if label.is_empty() || label.len() > 5 { return }
+    for n in 0..label.len() { if !std.text.is_ascii_alnum(label.byte(n)) { return } }
+    let left = x-(label.len().to_i64()*6-1)*size/2
+    for border in [2i64,0i64] {
+        let ink = if border > 0 { 0x09121du32 } else { 0x808080+((color&0xfefefe)>>1) }
+        for n in 0..label.len() {
+            let index = alphabet.find(label[n..n+1]) ?? continue
+            let bits = glyphs[index]
+            for col in 0..5 {
+                for row in 0..7 {
+                    if bits & (1u64<<((4-col)*8+row)) != 0 {
+                        paint(mut img,left+(n*6+col).to_i64()*size-border,y+row.to_i64()*size-border,
+                            size+2*border,size+2*border,ink)
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn marker_top(b: Bounds) -> i64 { std.num.min(229i64,272-span(b,1)*240/scale(b))-110 }
+
+priv fn draw_plot(mut img: image.Image, center: Bounds, plot: Plot, focus: bool) {
+    let b = plot.bounds
+    if !valid_bounds(b) || plot.color.len() != 3 { return }
+    let radius = scale(center)
+    let w = span(b,0)*480/radius
+    let h = span(b,1)*480/radius
+    let x = 480+(middle(b,0)-middle(center,0))*480/radius-w/2
+    let y = 272+(middle(b,1)-middle(center,1))*480/radius-h/2
+    let hue = plot.color[0].to_u32()<<16 | plot.color[1].to_u32()<<8 | plot.color[2].to_u32()
+    let inset = if focus { 7i64 } else { 4i64 }
+    paint(mut img,x,y,w,h,hue,true)
+    for edge in [0i64,1i64] {
+        paint(mut img,x,y+(h-inset)*edge,w,inset,hue)
+        paint(mut img,x+(w-inset)*edge,y,inset,h,hue)
+    }
+    let label = plot.prefix ?? return
+    let size = if focus { 6i64 } else { 4i64 }
+    let width = label.len().to_i64()*6*size
+    let cx = (std.num.max(x,0i64)+std.num.min(960i64,x+w))/2
+    if !focus && (cx < width/2 || cx > 960-width/2) { return }
+    let cy = (std.num.max(y,0i64)+std.num.min(480i64,y+h))/2
+    if !focus && (cy < 18 || cy > 462) { return }
+    if !focus && (cx-width/2 < x || cx+width/2 > x+w || cy-18 < y || cy+18 > y+h) { return }
+    if !focus && (cx-480).abs() < width/2+86 {
+        let top = marker_top(center)
+        if cy >= top-20 && cy <= top+120 {
+            if top-42 < std.num.max(0i64,y) { return }
+            cy = top-23
+        }
+    }
+    plot_label(mut img,label,cx,cy-7*size/2,size,hue)
+}
+
+priv fn territory_png(viewport: Section, accent: u32, hq: bool, dir: str = "") -> Option<discord.File> needs { std.sys.Fs } {
+    let b = viewport.focus.bounds
+    if !valid_bounds(b) || viewport.neighbours.len() > 512 { return .None }
+    let img = image.Image { w: 960, h: 480, pixels: Vec.filled(960*480*4,0u8) }
+    paint(mut img,0,0,960,480,0x0b1422)
+    for n in 0i64..20 {
+        paint(mut img,n*48,0,1,480,0x16263a)
+        if n < 10 { paint(mut img,0,n*48,960,1,0x16263a) }
+    }
+    terrain(mut img,b,dir)
+    for plot in viewport.neighbours { draw_plot(mut img,b,plot,false) }
+    draw_plot(mut img,b,viewport.focus,true)
+    for side in [-1i64,1i64] {
+        for corner in [-1i64,1i64] {
+            let x = 480+side*std.num.max(20i64,span(b,0)*240/scale(b))
+            let y = 272+corner*std.num.max(20i64,span(b,1)*240/scale(b))
+            for pad in [3i64,0i64] {
+                let color = if pad == 0 { 0xfff6d1u32 } else { 0x0d1018u32 }
+                paint(mut img,x-5-pad-12*(side+1),y-5-pad,34+2*pad,10+2*pad,color)
+                paint(mut img,x-5-pad,y-5-pad-12*(corner+1),10+2*pad,34+2*pad,color)
+            }
+        }
+    }
+    territory_heart(mut img,marker_top(b),accent,hq)
+    .Some(discord.File { name: "territory.png", mime: "image/png", bytes: image.png_encode(img) ?? return .None })
+}

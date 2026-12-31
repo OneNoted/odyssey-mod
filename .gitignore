@@ -1,0 +1,13 @@
+.build/
+build/
+dist/
+.gradle/
+.env
+.env.*
+!.env.example
+mise.local.toml
+mod/run/
+.lwjgl/
+__pycache__/
+*.pyc
+*.pyo

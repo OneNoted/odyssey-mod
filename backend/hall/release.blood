@@ -1,0 +1,142 @@
+namespace hall
+
+priv const API_MAX: u64 = 8470528
+priv const NO_PINGS: str = r#"{"parse":[],"roles":[],"users":[]}"#
+
+priv struct Release { body: str, digest: str, files: Vec<discord.File> }
+priv struct Upload { payload: std.json.Value, files: Vec<discord.File> = [] }
+
+priv fn upload(mime: str, data: [u8]) -> Upload fails { Malformed } {
+    let bad = Malformed { at: 0 }
+    let parts = mime.split(";")
+    if parts[0] == "application/json" && data.len() <= 65536 {
+        if !json_input(data) { fail bad }
+        return Upload { payload: std.json.Value.parse_bytes(data) ?? fail bad }
+    }
+    if data.len() > API_MAX || parts.len() != 2 || parts[0] != "multipart/form-data" { fail bad }
+    let tag = parts[1].trim().strip_prefix("boundary=") ?? fail bad
+    let boundary = tag.trim_matches("\"")
+    if !safe_text(boundary,70) || boundary.contains(" ") { fail bad }
+    let sep = "--$boundary"
+    let out = Upload { payload: .Null }
+    let pos: u64 = 0
+    for _ in 0..2 {
+        if pos+sep.len()+2 > data.len() || !std.bytes.eq(data[pos..pos+sep.len()+2],"$sep\r\n") { fail bad }
+        pos += sep.len()+2
+        let start = std.bytes.find(data,pos,data.len(),"\r\n\r\n")
+        if start-pos > 4096 || start == data.len() { fail bad }
+        if std.bytes.find(data,pos,start,"\0") < start { fail bad }
+        let headers = http.text(data,pos,start)?.split("\r\n")
+        let disposition = headers[0].strip_prefix("Content-Disposition: form-data; ") ?? fail bad
+        if headers.len() > 2 || (headers.len() == 2 && !headers[1].starts_with("Content-Type: ")) { fail bad }
+        pos = start+4
+        let end = std.bytes.find(data,pos,data.len(),"\r\n$sep")
+        if end == data.len() { fail bad }
+        if disposition == "name=\"payload_json\"" {
+            if !out.payload.is_null() || end-pos > 65536 || !json_input(data[pos..end]) { fail bad }
+            out.payload = std.json.Value.parse_bytes(data[pos..end]) ?? fail bad
+        } else {
+            let quoted = disposition.strip_prefix("name=\"files[0]\"; filename=\"") ?? fail bad
+            let name = quoted.strip_suffix("\"") ?? fail bad
+            if !out.files.is_empty() || !automation_name(name) || name.contains(":") || name.starts_with("SPOILER_")
+                || end == pos || end-pos > 8388608 { fail bad }
+            out.files.push(discord.File { name, mime: "application/octet-stream", bytes: std.slice.to_vec(data[pos..end]) })
+        }
+        pos = end+2
+    }
+    if !std.bytes.eq(data[pos..],"$sep--\r\n") || out.files.len() != 1 || !out.payload.is_object() { fail bad }
+    out
+}
+
+priv fn message_length(value: str) -> u64 fails { Malformed } {
+    let total: u64 = 0
+    if value.trim().is_empty() { fail Malformed { at: 0 } }
+    for c in value.chars() {
+        if (c < 32 && c != 9 && c != 10 && c != 13) || (c >= 127 && c <= 159) || c & 65535 >= 65534
+            || (c >= 64976 && c <= 65007) { fail Malformed { at: 0 } }
+        total += if c > 65535 { 2u64 } else { 1u64 }
+    }
+    total
+}
+
+priv fn only_keys(obj: std.json.Value, allowed: Vec<str>) -> bool {
+    let .Object { keys, .. } = obj else { return false }
+    let seen: Set<str> = Set.new()
+    for i in 0..keys.len() { if !allowed.contains(keys[i]) || !seen.insert(keys[i].clone()) { return false } }
+    true
+}
+
+priv fn release_card(payload: std.json.Value, filename: str) -> str fails { Malformed } {
+    let bad = Malformed { at: 0 }
+    let cards = field(payload,"components")
+    let card = cards.at(0) ?? fail bad
+    if number(payload,"flags") != 32768 || cards.len() != 1 || number(card,"type") != 17
+        || !only_keys(payload,["components","allowed_mentions","flags","attachments"])
+        || !only_keys(card,["type","accent_color","components"]) { fail bad }
+    let color = field(card,"accent_color").as_u64() ?? fail bad
+    let nodes = array(field(card,"components"))
+    if nodes.is_empty() || nodes.len() > 39 || color > 16777215 { fail bad }
+    let rows: Vec<discord.Component> = []
+    let sorted: Vec<str> = []
+    let attached = false
+    let length: u64 = 0
+    for node in nodes {
+        match number(node,"type") {
+            10 => {
+                if !only_keys(node,["type","content"]) { fail bad }
+                let text = string(node,"content")
+                length += message_length(text)?
+                sorted.push("{\"content\":${std.json.encode(text)},\"type\":10}")
+                rows.push(discord.Component.text(text))
+            },
+            14 => {
+                if !only_keys(node,["type","spacing","divider"]) || field(node,"divider").as_bool() != .Some(true)
+                    || number(node,"spacing") != 1 { fail bad }
+                rows.push(discord.Component.separator(true))
+                sorted.push(r#"{"divider":true,"spacing":1,"type":14}"#)
+            },
+            13 => {
+                let file = field(node,"file")
+                if attached || filename.is_empty() || string(file,"url") != "attachment://$filename"
+                    || !only_keys(node,["type","file"]) || !only_keys(file,["url"]) { fail bad }
+                attached = true
+                rows.push(discord.Component.file(filename))
+                sorted.push("{\"file\":{\"url\":\"attachment://$filename\"},\"type\":13}")
+            },
+            _ => fail bad,
+        }
+    }
+    if attached != !filename.is_empty() || length > 4000 || length == 0 { fail bad }
+    let _ = discord.components([discord.Component.container(rows,.Some(color.to_u32()))]) ?? fail bad
+    "[{\"accent_color\":$color,\"components\":[${std.text.join(sorted,",")}],\"type\":17}]"
+}
+
+priv fn release(move input: Upload) -> Release fails { Malformed } {
+    let bad = Malformed { at: 0 }
+    let payload = input.payload
+    let files = input.files
+    let attachments = field(payload,"attachments")
+    if !attachments.is_null() && (!attachments.is_array() || attachments.len() != files.len()) { fail bad }
+    let name = ""
+    let metadata = "[]"
+    if !files.is_empty() {
+        let item = attachments.at(0) ?? fail bad
+        name = files[0].name.clone()
+        if !only_keys(item,["filename","id"]) || string(item,"filename") != name || field(item,"id").as_u64() != .Some(0) { fail bad }
+        metadata = "[{\"id\":0,\"filename\":\"$name\"}]"
+    }
+    let fields = ""
+    if payload.get_view("components").is_some() {
+        fields = "\"flags\":32768,\"components\":${release_card(payload,name)?}"
+    } else {
+        let text = string(payload,"content").trim()
+        if !files.is_empty() || !only_keys(payload,["content","flags","allowed_mentions"])
+            || !(number(payload,"flags") is 0 | 4) || message_length(text)? > 2000 { fail bad }
+        fields = "\"content\":${std.json.encode(text)},\"flags\":4"
+    }
+    let body = "{$fields,\"attachments\":$metadata,\"allowed_mentions\":$NO_PINGS}"
+    let sha = std.crypto.Sha256.new()
+    sha.update(body)
+    for file in files { sha.update(std.crypto.sha256(file.bytes)) }
+    Release { body, digest: std.enc.hex_32(sha.finish()), files }
+}

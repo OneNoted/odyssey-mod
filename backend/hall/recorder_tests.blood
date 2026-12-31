@@ -1,0 +1,63 @@
+namespace hall
+
+priv fn sample_roster(minute: str, raids: i64, joined: str = "01", hidden: bool = false) -> Roster fails { Malformed } {
+    let json = """
+        {"total":1,"chief":{"$FIRST":{"username":"Quartz","joined":"2026-01-${joined}T00:00:00Z",
+        "contributed":10000000000,"restrictions":{"mainAccess":$hidden},
+        "globalData":{"currentGuildRaids":{"total":$raids},"wars":null,"caves":-1,"dungeons":{"total":2}}}}}
+        """
+    let r = Roster { refreshed_at: "2026-12-01T20:${minute}:00Z" }
+    add_guild(mut r,Home { name: "Rock", prefix: "R" },GuildData { name: "Rock", prefix: "R", uuid: HOME,
+        members: std.json.Value.parse(json) ?? fail Malformed { at: 0 } })?
+    r
+}
+
+@tag("postgres")
+test "A reset and replay pay nothing until the counter beats its best this stay" {
+    provide { crypto.Unaudited, std.sys.Host, tls.Disabled } {
+        let (db, _) = test_database(fixture)?
+        defer { db.close() }
+        let cfg = sandbox_service()?.config
+        cfg.lab = .Some(1)
+        cfg.features = features("progression")?
+        let b = install_book(mut db,cfg)?
+        let _ = record_roster(mut db,b,sample_roster("00",48)?)?
+        assert scalar(mut db,"SELECT count(*) FROM counter")? == "0"
+        b.doc.root.fields.insert("record",["on"])
+        let _ = rows(mut db,"INSERT INTO identity_links VALUES ('11',$1,'Quartz','2025-01-01')",[FIRST])?
+        for (minute,n) in [("02",50i64),("04",0),("06",50),("08",51),("08",51),("06",99)] {
+            let _ = record_roster(mut db,b,sample_roster(minute,n)?)?
+        }
+        assert rows(mut db,"SELECT person,kind,amount,seen-since FROM gain")? == [["11","raid","1","00:02:00"]]
+        assert scalar(mut db,"SELECT count(*) FROM counter")? == "3"
+        let _ = record_roster(mut db,b,sample_roster("10",3,"02")?)?
+        let _ = record_roster(mut db,b,sample_roster("12",4,"02")?)?
+        assert scalar(mut db,"SELECT sum(amount) FROM gain")? == "2"
+        let _ = record_roster(mut db,b,sample_roster("14",100,"02",true)?)?
+        assert scalar(mut db,"SELECT count(*) FROM gain")? == "0"
+        assert scalar(mut db,"SELECT min(high) FROM counter")? == "10000000000"
+        let _ = record_roster(mut db,b,sample_roster("16",100,"02")?)?
+        assert scalar(mut db,"SELECT count(*) FROM gain")? == "0"
+    }
+}
+
+@tag("postgres")
+test "Only a manager can start recording and undo the switch" {
+    provide { crypto.Unaudited, std.sys.Host, tls.Disabled } {
+        let (db, svc) = test_database(configured)?
+        defer { db.close() }
+        assert !press(mut db,mut svc)?.contains("Record play")
+        svc.config.features = features("progression")?
+        let book = install_book(mut db,svc.config)?
+        apply_book(mut svc,move book)
+        assert press(mut db,mut svc)?.contains("Record play")
+        let toggle = signed(svc,"set","record")
+        let _ = press(mut db,mut svc,toggle,[],"","1","0")?
+        assert one(svc.hall.book.doc.root,"record") == "off"
+        assert press(mut db,mut svc,toggle)?.contains("Turn off")
+        assert one(load_book(mut db,svc.config)?.doc.root,"record") == "on"
+        let undo = signed(svc,"undo")
+        let _ = press(mut db,mut svc,undo)?
+        assert one(svc.hall.book.doc.root,"record") == "off"
+    }
+}

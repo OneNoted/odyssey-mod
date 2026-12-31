@@ -1,0 +1,112 @@
+namespace hall
+
+priv fn audit_distance(a: i64, b: i64) -> i64 {
+    std.num.max(a,b).saturating_sub(std.num.min(a,b))
+}
+
+priv fn audit_compatible(fact: AuditFact, entry: AuditFact) -> bool {
+    if audit_distance(fact.at,entry.at) > 4000 || fact.claim.is_empty() || entry.entry.is_empty() { return false }
+    if fact.claim != entry.claim && !(fact.claim == "departure" && (entry.claim == "20" || entry.claim == "22")) { return false }
+    if !entry.target.is_empty() && entry.target != fact.target { return false }
+    match entry.claim {
+        "26" | "27" => {
+            if entry.target.is_empty() && entry.actor == fact.target { return false }
+            if entry.claim == "27" { return entry.channel.is_empty() || entry.channel == fact.channel }
+            return entry.channel == fact.channel || (entry.channel.is_empty() && !entry.target.is_empty())
+        },
+        "72" => return !fact.target.is_empty() && fact.target == entry.target && fact.channel == entry.channel,
+        "74" | "75" => return !fact.message.is_empty() && fact.message == entry.message && fact.channel == entry.channel,
+        "73" => return fact.count == entry.count && fact.channel == entry.channel,
+        "24" | "25" => {
+            if fact.changes.is_empty() || fact.target != entry.target { return false }
+            let change = fact.changes[0]
+            for f in entry.changes {
+                if f.name == change.name && (f.value == change.value || (entry.claim == "25" && f.value.contains(change.value))) { return true }
+            }
+            return false
+        },
+        _ => !fact.target.is_empty() && fact.target == entry.target && (entry.channel.is_empty() || entry.channel == fact.channel),
+    }
+}
+
+priv fn same_candidates(facts: Vec<AuditFact>, a: AuditFact, b: AuditFact) -> bool {
+    let found = false
+    for fact in facts {
+        let eligible = audit_compatible(fact,a)
+        if eligible != audit_compatible(fact,b) { return false }
+        if eligible { found = true }
+    }
+    found
+}
+
+priv fn match_audit(facts: Vec<AuditFact>, entries: Vec<AuditFact>, following: Map<u64,str> = Map.new()) -> Vec<AuditFact> {
+    let choices: Vec<Vec<u64>> = []
+    let counts = Vec.filled<u64>(entries.len(),0)
+    let contested = Vec.filled<bool>(entries.len(),false)
+    let hidden: Set<str> = Set.new()
+    let claimed: Set<str> = Set.new()
+    for fact in facts {
+        let options: Vec<u64> = []
+        for i in 0..entries.len() {
+            if audit_compatible(fact,entries[i]) { options.push(i) }
+        }
+        if options.find_index({ i => !entries[i].target.is_empty() }).is_some() {
+            options.retain { i => !entries[i].target.is_empty() }
+        }
+        for i in options {
+            counts[i] += 1
+            if fact.hidden && fact.claim == "24" { let _ = hidden.insert("$i/${fact.changes[0].name}") }
+            if (fact.claim == "24" || fact.claim == "25") && !claimed.insert("$i/${std.json.encode(fact.changes[0])}") {
+                contested[i] = true
+            }
+            if options.len() != 1 { contested[i] = true }
+        }
+        choices.push(options)
+    }
+    let used = Vec.filled<bool>(entries.len(),false)
+    let emitted = Vec.filled<bool>(entries.len(),false)
+    let result: Vec<AuditFact> = []
+    for i in 0..facts.len() {
+        let e = facts[i].clone()
+        if choices[i].len() == 1 {
+            let j = choices[i][0]
+            let a = entries[j]
+            let split = a.claim == "24" || a.claim == "25"
+            let batch = a.claim == "26" || a.claim == "27" || a.claim == "72"
+            let exact = if batch { counts[j] == a.count } else { counts[j] == 1 }
+            if !contested[j] && (exact || split) {
+                if split {
+                    if !emitted[j] && !e.hidden {
+                        emitted[j] = true
+                        let edit = a.clone()
+                        edit.changes.retain { f => !hidden.contains("$j/${f.name}") }
+                        edit.name = e.name.clone()
+                        edit.avatar = e.avatar.clone()
+                        edit.channel = e.channel.clone()
+                        edit.source = e.source.clone()
+                        result.push(edit)
+                    }
+                    used[j] = true
+                    continue
+                }
+                e.entry = a.entry.clone()
+                if used[j] && (try following.get(j)) is .Ok(actor) { e.actor = actor.clone() }
+                else { e.reason = a.reason.clone(); e.actor = a.actor.clone() }
+                used[j] = true
+                e.inferred = !e.actor.is_empty() && ((batch && a.target.is_empty()) || a.claim == "72")
+                if e.claim == "departure" || e.claim == "26" || e.claim == "27" { e.source = a.source.clone() }
+            }
+        }
+        if !e.hidden { result.push(e) }
+    }
+    for i in 0..entries.len() {
+        if used[i] || entries[i].hidden { continue }
+        let entry = entries[i].clone()
+        if entry.claim == "24" && !entry.changes.is_empty() {
+            entry.changes.retain { f => !hidden.contains("$i/${f.name}") }
+            if entry.changes.is_empty() { continue }
+        }
+        result.push(entry)
+    }
+    result
+}

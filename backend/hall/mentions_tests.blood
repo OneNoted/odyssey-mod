@@ -1,0 +1,119 @@
+namespace hall;
+
+priv fn mention_targets() -> Map<str,str> {
+    let targets: Map<str,str> = Map.new()
+    targets.insert("bob","123456789012345678")
+    targets.insert("qu4rt","123456789012345678")
+    targets.insert("everyone","222222222222222222")
+    targets.insert("here","333333333333333333")
+    targets
+}
+
+test "mention table matches rendered boundaries, code, mailboxes, links and item labels" {
+    let cases: Vec<(str,str)> = [
+        ("@Bob\n@Bob","@Bob\n@Bob"),
+        ("@Bob\r@Bob","@Bob\r@Bob"),
+        ("```\n@Bob\n````\n@Bob","```\n@Bob\n````\n@Bob"),
+        ("   ```text\n@Bob\n   `````\n@Bob","   ```text\n@Bob\n   `````\n@Bob"),
+        ("> ```\n> @Bob\n> `````","> ```\n> @Bob\n> `````"),
+        ("- ```\n  @Bob\n  ```","- ```\n  @Bob\n  ```"),
+        ("```\n@Bob\n``\n@Bob","```\n@Bob\n``\n@Bob"),
+        ("``x\n```\n`` @Bob\n```","``x\n```\n`` @Bob\n```"),
+        ("\\@Bob","\\@Bob"),
+        ("\\`` @Bob `","\\`` @Bob `"),
+        ("\\``` @Bob ``","\\``` @Bob ``"),
+        ("[@Bob]","[@Bob]"),
+        ("[please @Bob]","[please @Bob]"),
+        ("[Sword [@Bob] @Bob]","[Sword [@Bob] @Bob]"),
+        ("[Sword @Bob","[Sword @Bob"),
+        ("[item \\] @Bob](https://example.test)","[item \\] @Bob](https://example.test)"),
+        ("[item `]` @Bob]","[item `]` @Bob]"),
+        ("https://example.test/?@Bob","https://example.test/?@Bob"),
+        ("example.com/path?@Bob","example.com/path?@Bob"),
+        ("example.com/path?@Bobλ","example.com/path?@Bobλ"),
+        ("verylongarbitraryschemefortestreasons://example.com/?@Bob","verylongarbitraryschemefortestreasons://example.com/?@Bob"),
+        ("user@Bob.example.com","user@Bob.example.com"),
+        ("\"@Bob\"@example.com","\"@Bob\"@example.com"),
+        ("\"a @Bob\"@example.com","\"a @Bob\"@example.com"),
+        ("\"@Bob suffix\"@example.com","\"@Bob suffix\"@example.com"),
+        ("\"hello\"@Bob","\"hello\"@Bob"),
+        ("\"@Bob\"@[192.0.2.1]","\"@Bob\"@[192.0.2.1]"),
+        ("HTTPS://example.test/?@Bob","HTTPS://example.test/?@Bob"),
+        ("hTtPs://example.test/?@Bob","hTtPs://example.test/?@Bob"),
+        ("<https://example.test/?x=(@Bob)>","<https://example.test/?x=(@Bob)>"),
+        ("www.example.test/?@Bob","www.example.test/?@Bob"),
+        ("mailto:?@Bob","mailto:?@Bob"),
+        ("MAILTO:?@Bob","MAILTO:?@Bob"),
+        ("ftp://example.test/?@Bob","ftp://example.test/?@Bob"),
+        ("//example.com/?@Bob","//example.com/?@Bob"),
+        ("[read](?@Bob)","[read](?@Bob)"),
+        ("[read](/?@Bob)","[read](/?@Bob)"),
+        ("[read](//example.test/?@Bob)","[read](//example.test/?@Bob)"),
+        ("[read](https\\://example.test/?@Bob)","[read](https\\://example.test/?@Bob)"),
+        ("[read](/path?arg=(@Bob))","[read](/path?arg=(@Bob))"),
+        ("\\\\@Bob","\\\\<@123456789012345678>"),
+        ("`@Bob \\` @Bob","`@Bob \\` <@123456789012345678>"),
+        ("``@Bob \\`` @Bob","``@Bob \\`` <@123456789012345678>"),
+        ("`@Bob \\`` outside @Bob` @Bob","`@Bob \\`` outside @Bob` <@123456789012345678>"),
+        ("[Sword [@Bob] @Bob] @Bob","[Sword [@Bob] @Bob] <@123456789012345678>"),
+        ("\\[literal @Bob","\\[literal <@123456789012345678>"),
+        ("https://example.test/?@Bob then @Bob","https://example.test/?@Bob then <@123456789012345678>"),
+        ("[https://example.test/] @Bob","[https://example.test/] <@123456789012345678>"),
+        ("[see https://[::1]/] @Bob","[see https://[::1]/] <@123456789012345678>"),
+        ("[example.com/path?@Bob] @Bob","[example.com/path?@Bob] <@123456789012345678>"),
+        ("[\"@Bob\"@example.com] @Bob","[\"@Bob\"@example.com] <@123456789012345678>"),
+        ("\"@Bob\"@example.com @Bob","\"@Bob\"@example.com <@123456789012345678>"),
+        ("[read](/?@Bob) @Bob","[read](/?@Bob) <@123456789012345678>"),
+        ("`https://example.test/` @Bob","`https://example.test/` <@123456789012345678>"),
+        ("`https://example.test/`@Bob","`https://example.test/`<@123456789012345678>"),
+        ("󰀁 \"Sword https://example.test/\" @Bob","[Shared item] \"Sword https://example.test/\" <@123456789012345678>"),
+        ("\\\" @Bob \"@example.com","\\\" <@123456789012345678> \"@example.com"),
+        ("\"@Bob\"@[ text ] @Bob","\"<@123456789012345678>\"@[ text ] <@123456789012345678>"),
+        ("[item 󰀁 \"Sword]\" @Bob]","[item [Shared item] \"Sword]\" @Bob]"),
+        ("buy 󰀁 \"Sword @Bob\" then **@Bob**","buy [Shared item] \"Sword @Bob\" then **<@123456789012345678>**"),
+        ("buy 󰀁 \"Sword @Bob\"","buy [Shared item] \"Sword @Bob\""),
+        ("literal ` text @Bob and \"@Bob\"; @Bob́","literal ` text <@123456789012345678> and \"<@123456789012345678>\"; @Bob́"),
+        ("hi (@Qu4rt), @quart @qu4rt_more @qu4rtλ a@qu4rt \\@qu4rt <@222222222222222222> <@&333333333333333333> @everyone @here","hi (<@123456789012345678>), @quart @qu4rt_more @qu4rtλ a@qu4rt \\@qu4rt <@222222222222222222> <@&333333333333333333> @everyone @here"),
+        ("@qu4rt @Qu4rt @QU4RT @quart","<@123456789012345678> <@123456789012345678> <@123456789012345678> @quart"),
+    ]
+    for row in cases {
+        let got = annotate(row.0,[],mention_targets())
+        assert got.text == row.1
+        let expected: Vec<str> = if row.1.contains("<@123456789012345678>") { ["123456789012345678"] } else { [] }
+        assert got.users == expected
+    }
+}
+
+test "native and removed delimiters cannot authorize copied mentions" {
+    let targets = mention_targets()
+    for part in ["@Bob","hello @Bob","hello @Bob buy [Sword @Bob]","[Sword @Bob]"] {
+        let item = Item { kind: "wynncraft", encoded: part.clone(), name: "Sword", color: 0 }
+        let got = annotate("hello @Bob buy [Sword @Bob]",[item],targets)
+        assert got.text == "hello <@123456789012345678> buy [Sword @Bob]"
+        assert got.users == ["123456789012345678"]
+    }
+    let item = Item { kind: "wynntils", encoded: "󰀁", name: "@Bob", color: 0 }
+    let native = Item { kind: "wynncraft", encoded: "[Sword @Bob]", name: "@Bob", color: 0 }
+    let code = annotate("`@Bob` ``word @Bob``\n```\n@Bob\n```\nbuy 󰀁 [Sword @Bob]",[item.clone(),native],targets)
+    assert code.text == "`@Bob` ``word @Bob``\n```\n@Bob\n```\nbuy [@Bob] [Sword @Bob]"
+    assert code.users.is_empty()
+    item.encoded = "󰀁 \"Sword`\""
+    item.name = "Sword`"
+    let got = annotate("<@123456789012345678> `󰀁 \"Sword`\" @Bob`",[item],targets)
+    assert got.text == "<@123456789012345678> `[Sword] @Bob`" && got.users.is_empty()
+    for row in [("[Sword`]","<@123456789012345678> [Sword`] @Bob`"),("`","<@123456789012345678> `@Bob`")] {
+        let share = Item { kind: "wynncraft", encoded: row.0.clone(), name: "Sword", color: 0 }
+        let result = annotate(row.1,[share],targets)
+        assert result.text == row.1 && result.users.is_empty()
+    }
+    let missing = annotate("<@123456789012345678> 󰀁 \"Sword`\" @Bob`",[],targets)
+    assert missing.text == "<@123456789012345678> [Shared item] \"Sword`\" @Bob`" && missing.users.is_empty()
+    let many = ""
+    for _ in 0..100 { many.push("@Bob ") }
+    let repeated = annotate(many,[],targets)
+    assert repeated.text.len() == 2002 && repeated.users == ["123456789012345678"]
+    let long = ""
+    for _ in 0..995 { long.push("😀") }
+    let clipped = annotate("$long @Bob",[],targets)
+    assert clipped.text.ends_with("…") && clipped.users.is_empty()
+}

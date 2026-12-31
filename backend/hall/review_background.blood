@@ -1,0 +1,139 @@
+namespace hall
+
+priv fn player_problem(p: std.json.Value) -> str {
+    if field(p,"ambiguous").as_bool() ?? false { return "Several players have used this name. Ask which one is current." }
+    if field(p,"unknown").as_bool() ?? false { return "No matching player on Wynncraft. Check the spelling with the applicant." }
+    ""
+}
+
+priv fn profile_date(p: std.json.Value, key: str) -> str {
+    let date = string(p,key)
+    if date.len() >= 10 { date[..date.floor_char_boundary(10)].clone() } else { "" }
+}
+
+priv fn player_stats(p: std.json.Value) -> Vec<(str,str)> {
+    let lines: Vec<(str,str)> = []
+    let rank = "${string(p,"rank")} ${string(p,"supportRank")}"
+    if !rank.trim().is_empty() { lines.push(("Rank",rank.trim())) }
+    let g = field(p,"guild")
+    let guild = if g.is_null() { "None" } else { "${string(g,"name")} [${string(g,"prefix")}] ${string(g,"rank")}" }
+    lines.push(("Guild",guild))
+    let characters = std.json.decode<Map<str,std.json.Value>>(field(p,"characters").encode()) ?? Map.new()
+    let levels: Vec<std.json.Value> = []
+    for c in characters.values_view() { if number(c,"level")>0 { levels.push(c.clone()) } }
+    levels.sort_by_key { c => std.u64.MAX-number(c,"level") }
+    if !levels.is_empty() {
+        lines.push(("Combat","${number(levels[0],"level")}"))
+        let top: Vec<str> = []
+        for i in 0..std.num.min(3,levels.len()) { top.push("${string(levels[i],"type")} ${number(levels[i],"level")}") }
+        lines.push(("Top classes",std.text.join(top,", ")))
+    } else { lines.push(("Combat","Hidden")) }
+    let data = field(p,"globalData")
+    if field(p,"playtime").as_f64() is .Some(hours) && hours >= 0.0 && hours < 1000000.0 { lines.push(("Playtime","${hours.round().to_u64()} hours")) }
+    for (label,v) in [("Total level",field(data,"totalLevel")),("Wars",field(data,"wars")),("Quests",field(data,"completedQuests")),
+            ("Dungeons",field(field(data,"dungeons"),"total")),("Raids",field(field(data,"raids"),"total"))] {
+        if v.as_u64() is .Some(n) { lines.push((label.clone(),"$n")) }
+    }
+    let raids = std.json.decode<Map<str,std.json.Value>>(field(field(data,"raids"),"list").encode()) ?? Map.new()
+    let names: Vec<str> = []
+    for name in raids.keys_view() { if ((raids.get(name) ?? continue).as_u64() ?? 0) > 0 { names.push(name.clone()) } }
+    names.sort()
+    for name in names { lines.push((name.clone(),"${(raids.get(name) ?? continue).encode()}")) }
+    let first = profile_date(p,"firstJoin")
+    if !first.is_empty() { lines.push(("First joined",first)) }
+    let last = profile_date(p,"lastJoin")
+    if field(p,"online").as_bool() ?? false { lines.push(("Online",string(p,"server"))) }
+    else if !last.is_empty() { lines.push(("Last seen",last)) }
+    lines
+}
+
+priv fn staff_background(mut db: pg.Conn, a: GuildApplication, settings: std.json.Value, tracks: Map<str,Track>) -> str
+    needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+    let text = "## Wynncraft"
+    let flags: Vec<str> = []
+    if a.profile is .Some(p) {
+        let problem = player_problem(p)
+        if !problem.is_empty() { text.push("\n⚠️ $problem") }
+        else {
+            for (key,value) in player_stats(p) {
+                text.push("\n**${literal_answer(bounded(key,48,1))}**  ${literal_answer(bounded(value,96,1))}")
+                if key == "Combat" {
+                    if value == "Hidden" { flags.push("Stats hidden") }
+                    else if (std.num.parse_u64(value) ?? 0)<(field(settings,"combat_level_hint").as_u64() ?? 80) { flags.push("Below the combat level hint") }
+                }
+            }
+            if !a.route.prefix.is_empty() && field(p,"guild").is_object() && string(field(p,"guild"),"prefix") != a.route.prefix {
+                flags.push("Must leave their current guild first")
+            }
+            for past in array(field(p,"guildHistory")) {
+                let left = string(past,"left")
+                if left.is_empty() { left = string(past,"leftAt") }
+                if left.is_empty() { left = string(past,"leaveDate") }
+                let line = literal_answer(bounded(string(past,"name"),56,1))
+                if (try std.time.parse_rfc3339(left)).ok() is .Some(t) {
+                    let at = t.ns/1000000000
+                    line.push(" · left <t:$at:R>")
+                    if at>0 && at.to_u64()+1209600>a.now { flags.push("Recently left a guild") }
+                }
+                text.push("\n**Past guild**  $line")
+                if text.len()>2200 { break }
+            }
+        }
+    } else { text.push("\nProfile unavailable") }
+    let created = ((std.num.parse_u64(a.discord_user_id) ?? 0)>>22)/1000+1420070400
+    let history = "## Discord\n**Account created**  <t:$created:R>"
+    if created+2592000>a.now { flags.push("Discord account under 30 days old") }
+    if a.member_joined_at is .Some(at) { history.push("\n**Joined server**  <t:$at:R>") }
+    if a.member_left { flags.push("Left this server") }
+    if a.answers.get_view("account") is .Some(answer) && answer.choice == .Some("alt") { flags.push("Alt account") }
+    history.push("\n\n### Earlier applications")
+    let prior = rows(mut db,"""
+        SELECT track,state,extract(epoch FROM submitted_at)::bigint FROM applications WHERE discord_user_id=$1
+            AND submitted_at<(SELECT submitted_at FROM applications WHERE id=$2::uuid) ORDER BY submitted_at DESC
+        """,[a.discord_user_id.clone(),a.id.clone()])?
+    if prior.is_empty() { history.push("\nNo earlier applications") }
+    for row in prior {
+        let name = if tracks.get_view(row[0]) is .Some(t) { t.name.clone() } else { row[0].clone() }
+        history.push("\n**$name**  ${row[1]} · <t:${row[2]}:f>")
+        if row[1]=="declined" && !flags.contains("Declined before") { flags.push("Declined before") }
+    }
+    if !flags.is_empty() { history.push("\n\n⚠️ ${std.text.join(flags,"\n⚠️ ")}") }
+    application_card([discord.Component.text(text[..answer_break(text,2450)]),discord.Component.separator(true),
+        discord.Component.text(history[..answer_break(history,1400)])],application_color(a))
+}
+
+priv fn change_text(q: Question, v: std.json.Value) -> str {
+    let answer = std.json.decode<FormAnswer>(v.encode()) ?? return "—"
+    if answer.text is .Some(text) { return literal_answer(bounded(text,90,1)) }
+    bounded(displayed_answer(q,answer),90,1)
+}
+
+priv fn review_notes(mut db: pg.Conn, rest: discord.Rest, bot: str, a: GuildApplication, thread: str, settings: std.json.Value, tracks: Map<str,Track>)
+    needs { std.sys.Net, std.sys.Poll, discord.Transport, std.sys.Clock, std.sys.Random, tls.Tls } fails { pg.Error, discord.Error } {
+    if a.profile.is_some() || a.minecraft_username.is_none() || a.background_message_id.is_some() {
+        let body = staff_background(mut db,a,settings,tracks)?
+        if a.background_message_id.is_none() || scalar(mut db,"SELECT 1 FROM applications WHERE id=$1::uuid AND background_content=$2::jsonb",
+            [a.id.clone(),body.clone()])?.is_empty() {
+            let job = app_post_job("bg${a.id.replace("-","")}",thread,a.created_ms)
+            let id = application_post(rest,bot,job,a.background_message_id,body)?
+            let _ = rows(mut db,"UPDATE applications SET background_message_id=$2,background_content=$3::jsonb WHERE id=$1::uuid",[a.id.clone(),id,body])?
+        }
+    }
+    for row in rows(mut db,"""
+        SELECT e.id,data->'changes',floor(extract(epoch FROM e.created_at)*1000)::bigint FROM application_events e
+        JOIN applications a ON a.id=e.application_id WHERE a.id=$1::uuid AND e.id>a.last_staff_edit AND e.kind='page_saved' AND data?'changes'
+        ORDER BY e.id
+        """,[a.id.clone()])? {
+        let changes = std.json.Value.parse(row[1]) ?? continue
+        let text = "## Edited answers"
+        for page in a.form.pages {
+            for q in page.questions {
+                let entry = changes.get_view(q.key) ?? continue
+                text.push("\n**${q.label}**\n${change_text(q,field(entry,"old"))} → ${change_text(q,field(entry,"new"))}")
+            }
+        }
+        let job = app_post_job("edit${row[0]}",thread,std.num.parse_i64(row[2]) ?? fail discord.Error.Malformed)
+        let _ = application_post(rest,bot,job,.None,notice_body(text[..answer_break(text,3950)],[],[]))?
+        let _ = rows(mut db,"UPDATE applications SET last_staff_edit=greatest(last_staff_edit,$2::bigint) WHERE id=$1::uuid",[a.id.clone(),row[0].clone()])?
+    }
+}

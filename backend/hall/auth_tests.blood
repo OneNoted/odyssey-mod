@@ -1,0 +1,169 @@
+namespace hall;
+
+priv const FIRST: str = "11111111-2222-4333-8444-555555555555"
+priv const HOME: str = "aaaaaaaa-2222-4333-8444-555555555555"
+priv const NONCE: str = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8"
+
+priv fn transport() -> Transport needs { std.sys.Fs } fails { Malformed } {
+    let path = if std.sys.Fs.exists("../../protocol") ?? false { "../../protocol" } else { "../protocol" }
+    settings<Transport>("$path/transport.toml")?
+}
+
+priv fn mock_roster() -> Roster needs { http.Client, http.ClientStubCtrl, std.sys.Clock } fails { Malformed } {
+    let body = """
+        {"name":"Rock House","prefix":"Rock","uuid":"aaaaaaaa-2222-4333-8444-555555555555",
+        "members":{"total":1,"chief":{"11111111-2222-4333-8444-555555555555":{"username":"Quartz"}}}}
+        """
+    http.ClientStubCtrl.on(.Get,.Url { url: "https://api.wynncraft.com/v3/guild/Rock%20House?identifier=uuid" },200,body)
+    fetch_roster([Home { name: "Rock House", prefix: "Rock" }])?
+}
+
+test "proof v2 matches the released client and rejects ambiguous nonces" {
+    provide { std.sys.Host, tls.Disabled } {
+        let wire = transport()?
+        let id = "ICEiIyQlJicoKSorLC0uLzAxMjM0NTY3ODk6Ozw9Pj8"
+        let seed = "0123456789abcdef0123456789abcdef01234567"
+        assert proof(wire.proof_domain,"https://staging.example",Challenge { challenge_id: id.clone(), server_id: seed.clone() },nonce(NONCE)?)? == "7bff08c9b1e4e2183edd67d0c6b70f66058c0235"
+        assert proof(wire.proof_domain,"http://127.0.0.1:8080",Challenge { challenge_id: id.clone(), server_id: seed.clone() },nonce(NONCE)?)? == "f5eaa98b29fb98a935bacdf75949b73c68b40b74"
+        assert (try nonce("$NONCE=")).is_err()
+        assert (try nonce("AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh9")).is_err()
+    }
+}
+
+test "fresh complete rosters reject duplicate members and incomplete counts" {
+    provide { std.sys.Host, tls.Disabled, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let r = mock_roster()?
+        assert r.players.len() == 1
+        let home = Home { name: "Rock House", prefix: "Rock" }
+        let data = GuildData { name: home.name.clone(), prefix: home.prefix.clone(), uuid: HOME,
+            members: std.json.Value.parse("{\"total\":2}")? }
+        let empty = Roster {}
+        assert (try add_guild(mut empty,home,data)).is_err()
+        assert (try add_guild(mut r,home,data)).is_err()
+    }
+}
+
+@tag("postgres")
+test "Postgres binds challenges to one IP and issues revocable linked sessions only" {
+    provide { crypto.Unaudited, std.sys.Host, tls.Disabled, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let (db, _) = test_database(fixture)?
+        defer { db.close() }
+        let wire = transport()?
+        let roster = mock_roster()?
+        let ip = "127.0.0.1"
+        let origin = "https://staging.example"
+        let c = challenge(mut db,ip)?
+        let body = std.json.encode(Complete { challenge_id: c.challenge_id.clone(), username: "Quartz", client_nonce: .Some(NONCE) })
+        assert consume(mut db,"127.0.0.2",c.challenge_id)?.is_empty()
+        let proof_id = proof(wire.proof_domain,origin,c,nonce(NONCE)?)?
+        http.ClientStubCtrl.on(.Get,.Target { target: "/session/minecraft/hasJoined?username=Quartz&serverId=$proof_id" },
+            200,std.json.encode(Joined { name: "Quartz", id: FIRST }))
+        let _ = rows(mut db,"INSERT INTO identity_links VALUES ('123',$1,'Old')",[FIRST])?
+        let result = complete(mut db,ip,origin,wire,roster,body)?
+        assert result.status == 200
+        assert complete(mut db,ip,origin,wire,roster,body)?.status == 401
+        let s = std.json.decode<Session>(result.body)?
+        assert std.time.parse_rfc3339(s.expires_at)?.ns > std.sys.Clock.wall().ns
+        let digest = hash(s.token)
+        assert session(mut db,digest)?.is_some()
+        let _ = rows(mut db,"UPDATE minecraft_sessions SET revoked_at=now()")?
+        assert session(mut db,digest)?.is_none()
+        let _ = rows(mut db,"UPDATE minecraft_sessions SET revoked_at=NULL,created_at=now()-interval '2 days',expires_at=now()-interval '1 second'")?
+        assert session(mut db,digest)?.is_none()
+    }
+}
+
+test "the proof origin matches default ports and only configured proxy hops are trusted" {
+    assert audience("https://Stage.example:443/")? == "https://stage.example"
+    assert audience("http://127.0.0.1:8080")? == "http://127.0.0.1:8080"
+    assert (try audience("http://staging.example")).is_err()
+    assert (try audience("https://staging.example/path")).is_err()
+    assert (try audience("https://user@staging.example")).is_err()
+    let proxies = proxy_ranges("127.0.0.1,127.0.0.2")?
+    assert client_ip("192.0.2.5",proxies,"192.0.2.9") == "192.0.2.5"
+    assert client_ip("127.0.0.1",proxies,"192.0.2.9,192.0.2.5, 127.0.0.2") == "192.0.2.5"
+    assert client_ip("127.0.0.1",proxies,"192.0.2.9,malformed") == "127.0.0.1"
+}
+
+@tag("postgres")
+test "expired challenges, unlinked accounts and proof downgrade cannot create sessions" {
+    provide { crypto.Unaudited, std.sys.Host, tls.Disabled, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let (db, _) = test_database(fixture)?
+        defer { db.close() }
+        let wire = transport()?
+        let roster = mock_roster()?
+        let ip = "127.0.0.1"
+        let origin = "https://staging.example"
+        let expired = challenge(mut db,ip)?
+        let _ = rows(mut db,"UPDATE minecraft_auth_challenges SET created_at=now()-interval '2 minutes',expires_at=now()-interval '1 minute'")?
+        assert consume(mut db,ip,expired.challenge_id)?.is_empty()
+        let c = challenge(mut db,ip)?
+        let form = Complete { challenge_id: c.challenge_id.clone(), username: "Quartz", client_nonce: .None }
+        assert complete(mut db,ip,origin,wire,roster,std.json.encode(form))?.status == 426
+        for bad in ["","short","$NONCE=","AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh9"] {
+            form.client_nonce = .Some(bad.clone())
+            assert complete(mut db,ip,origin,wire,roster,std.json.encode(form))?.status == 426
+        }
+        assert http.ClientStubCtrl.request_count() == 1
+        form.client_nonce = .Some(NONCE)
+        http.ClientStubCtrl.on(.Get,.Exact { path: "/session/minecraft/hasJoined" },
+            200,std.json.encode(Joined { name: "Quartz", id: FIRST }))
+        assert complete(mut db,ip,origin,wire,roster,std.json.encode(form))?.body.contains("identity_not_linked")
+        let other = challenge(mut db,ip)?
+        form.challenge_id = other.challenge_id.clone()
+        let _ = rows(mut db,"INSERT INTO identity_links VALUES ('123',$1,'Old')",[FIRST])?
+        let pending = begin_login(mut db,ip,origin,wire,std.json.encode(form),7)?
+        let .Some(.Minecraft { username, server, .. }) = pending.proof else { fail NotFound {} }
+        let stale = roster.clone()
+        stale.until = tick()
+        assert finish_login(mut db,wire,stale,try verify(username,server))?.status == 503
+        form.challenge_id = challenge(mut db,ip)?.challenge_id.clone()
+        let _ = roster.players.remove(FIRST)
+        assert complete(mut db,ip,origin,wire,roster,std.json.encode(form))?.body.contains(wire.outside)
+        assert scalar(mut db,"SELECT count(*) FROM minecraft_sessions")? == "0"
+    }
+}
+
+priv fn complete(mut db: pg.Conn, ip: str, origin: str, wire: Transport, roster: Roster, body: str) -> Response
+    needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, http.Client, tls.Tls } fails { pg.Error } {
+    let start = begin_login(mut db,ip,origin,wire,body,1)?
+    let .Some(.Minecraft { username, server, .. }) = start.proof else { return start }
+    finish_login(mut db,wire,roster,try verify(username,server))?
+}
+
+test "proxy trust stays inside IPv4 and IPv6 prefixes and validates the whole chain" {
+    let nets = proxy_ranges("192.0.2.128/25, 2001:db8:0:1:8000::/65, 198.51.100.2, ::1")?
+    for peer in ["192.0.2.128","192.0.2.255","2001:db8:0:1:8000::","2001:db8:0:1:ffff:ffff:ffff:ffff","198.51.100.2","::1"] {
+        assert client_ip(peer,nets,"203.0.113.8, 2001:db8::4, 192.0.2.131, ::1") == "2001:db8::4"
+    }
+    for peer in ["192.0.2.127","192.0.3.0","2001:db8:0:1:7fff:ffff:ffff:ffff","2001:db8:0:2::","198.51.100.3","::2"] {
+        assert client_ip(peer,nets,"203.0.113.8") == peer
+    }
+    for header in ["","unknown","203.0.113.8, bad","bad, 203.0.113.8","::1, 192.0.2.129",",203.0.113.8","203.0.113.8,"] {
+        assert client_ip("192.0.2.129",nets,header) == "192.0.2.129"
+    }
+    for invalid in ["0.0.0.0/0","::/0","192.0.2.1/0","::1/0","::/129","192.0.2.0/33","::1,","invalid","192.0.2.2/"] {
+        assert (try proxy_ranges(invalid)).is_err()
+    }
+    for headers in ["","X-Forwarded-For: 192.0.2.4\r\nx-forwarded-for: 192.0.2.5\r\n"] {
+        let raw = "GET / HTTP/1.1\r\nHost: local\r\n$headers\r\n"
+        let offset: u64 = 0
+        let .Whole { req } = http.next_request(raw,mut offset,8192) else { fail NotFound {} }
+        assert forwarded_for(req,raw).is_empty()
+    }
+}
+
+test "socket peers keep their address family" {
+    provide { std.sys.Host, tls.Disabled, std.os.Libc } {
+        for host in ["127.0.0.1","::1"] {
+            let ip = std.sys.IpAddr.parse(host)?
+            let server = std.sys.Net.listen(std.sys.SocketAddr.from_ip(ip,0),std.sys.ListenOptions {})?
+            defer std.sys.Net.close_quiet(move server)
+            let client = std.sys.Net.connect(std.sys.SocketAddr.from_ip(ip,std.sys.Net.local_port(server)?),.None)?
+            defer std.sys.Net.close_quiet(move client)
+            let fd = std.sys.Net.accept_nonblocking(server)?
+            defer std.sys.Net.close_quiet(move fd)
+            assert peer_address(fd)? == host
+        }
+    }
+}

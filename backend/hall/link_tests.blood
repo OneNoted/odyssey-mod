@@ -1,0 +1,408 @@
+namespace hall
+
+priv const PORTAL: str = "https://stage.example"
+priv const GENERATED: str = "https://login.example/authorize?client_id=client&scope=identify&redirect_uri=https%3A%2F%2Fstage.example%2Fauth%2Fwynn%2Fcallback"
+priv const GRANTED: str = r#"{"access_token":"fake-access","token_type":"Bearer","scope":"identify"}"#
+priv const ACCOUNT: str = r#"{"application":{"client_id":"client","scopes":["identify"]},"profiles":{"33333333-2222-4333-8444-555555555555":{"username":"Zinc"},"11111111-2222-4333-8444-555555555555":{"username":"Ash & <Co>"}}}"#
+
+priv fn sandbox_links() -> Linking fails { Malformed } {
+    let brand = Branding { server: PORTAL, home_guild: [], name: "Ridge & Co", theme: Theme { main: "#3565FF", accent: "#45BBFF" },
+        link: LinkText { choose: "Choose an account", linked: "Account linked", role: "A guild role is required.",
+            recipient: "For {name} on Discord", missing: "Discord name unavailable", private: "This link is only for you." } }
+    Linking { oauth: oauth(PORTAL,"client",std.Redacted.new("made+up&private"),"$GENERATED&code_challenge_type=old&code_challenge=old&state=old")?,
+        pages: pages(brand,true)? }
+}
+
+priv fn visit(mut db: pg.Conn, cfg: Linking, target: str, cookie: str = "", method: str = "GET", body: str = "") -> Response
+    needs { std.sys.Net, std.sys.Poll, std.sys.Random, tls.Tls } fails { pg.Error } {
+    let raw = "$method $target HTTP/1.1\r\nHost: stage.example\r\nCookie: __Host-hall_link=$cookie\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: ${body.len()}\r\n\r\n$body"
+    let scan: u64 = 0
+    let .Whole { req } = http.next_request(raw,mut scan,8192) else { fail .Codec("request") }
+    let res = link_request(mut db,cfg,req,raw,7,sample_directory())?
+    if res.status != 0 { assert_browser(res) }
+    res
+}
+
+priv fn assert_browser(res: Response) {
+    let wire = response(res)
+    for header in ["Cache-Control: no-store","Referrer-Policy: no-referrer","X-Frame-Options: DENY",
+        "Content-Type: text/html; charset=utf-8","X-Content-Type-Options: nosniff","Content-Security-Policy: default-src 'none'",
+        "frame-ancestors 'none'","form-action 'self'","base-uri 'none'","style-src 'sha256-"] { assert wire.contains(header) }
+    for marker in ["made+up","fake-access","fake-code","<script","<img","https://","internal_error"] { assert !res.body.contains(marker) }
+}
+
+priv fn between(s: str, left: str, right: str) -> str {
+    let start = (s.find(left) ?? return "") + left.len()
+    let end = s.find_from(right,start) ?? return ""
+    s[start..end].clone()
+}
+
+priv fn stub_wynn(token: str = GRANTED, identity: str = ACCOUNT) needs { http.ClientStubCtrl } {
+    http.ClientStubCtrl.on_post("/v3/oauth/token",200,token)
+    http.ClientStubCtrl.on_get("/v3/oauth/me",200,identity)
+}
+
+test "the generated URL binds the redirect, client and scope and replaces stale PKCE" {
+    let cfg = sandbox_links()?
+    let url = authorize_url(cfg.oauth,"sample","fresh")
+    assert url.contains("code_challenge_method=S256") && url.contains("state=fresh")
+    assert !url.contains("old") && !url.contains("sample") && !url.contains("made")
+    assert verifier(cfg.oauth,"sample","fresh") != verifier(cfg.oauth,"other","fresh")
+    assert verifier(cfg.oauth,"sample","fresh") != verifier(cfg.oauth,"sample","other")
+    for bad in ["$GENERATED&scope=identify","$GENERATED&client_id=client","$GENERATED&redirect_uri=x",
+        GENERATED.replace("identify","online"),GENERATED.replace("stage","wrong"),GENERATED.replace("https:","http:")] {
+        assert (try oauth(PORTAL,"client",std.Redacted.new("fake"),bad)).is_err()
+    }
+    let local = cfg.pages.clone()
+    local.secure = false
+    assert set_cookie(local,"demo",600) == "Set-Cookie: hall_link=demo; Path=/; HttpOnly; SameSite=Lax; Max-Age=600\r\n"
+}
+
+@tag("postgres")
+test "one browser exchanges one code with S256 and chooses only a returned account" {
+    provide { crypto.Unaudited, std.sys.Host, tls.Disabled, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let cfg = sandbox_links()?
+        let (db, _) = test_database(fixture)?
+        defer { db.close() }
+        let token = issue_link(mut db,"1")?
+        let path = "/link/$token"
+        assert visit(mut db,cfg,path,"","HEAD")?.status == 405
+        let start = visit(mut db,cfg,path)?
+        assert start.status == 307 && start.body.is_empty()
+        assert start.headers.contains("; Path=/; HttpOnly; SameSite=Lax; Max-Age=600; Secure")
+        assert visit(mut db,cfg,path)?.status == 401
+        let cookie = between(start.headers,"__Host-hall_link=",";")
+        let state = between(start.headers,"&state=","&")
+        assert nonce(cookie)?.len() == 32 && nonce(state)?.len() == 32
+        let callback = "$CALLBACK?code=fake-code&state=$state"
+        assert visit(mut db,cfg,callback,cookie,"HEAD")?.status == 405
+        for wrong in ["$callback&state=other","$callback&code=other","$callback&error=denied",callback.replace(state,NONCE)] {
+            assert visit(mut db,cfg,wrong,cookie)?.status == 400
+        }
+        assert visit(mut db,cfg,callback,NONCE)?.status == 400
+        assert visit(mut db,cfg,"$CALLBACK?state=$state&code=%FF",cookie)?.status == 400
+        assert visit(mut db,cfg,callback)?.status == 400
+        let task = visit(mut db,cfg,callback,cookie)?
+        let .Some(.Link { number: 7, task: .Exchange { attempt, code, key } }) = task.proof else { fail NotFound {} }
+        assert visit(mut db,cfg,callback,cookie)?.status == 400
+        assert http.ClientStubCtrl.request_count() == 0
+        stub_wynn()
+        let accounts = exchange(cfg.oauth,code.expose().to_owned(),key.expose().to_owned())?
+        let requests = http.ClientStubCtrl.requests()
+        assert requests.len() == 2 && requests[0].url == "$WYNN/token" && requests[1].url == "$WYNN/me"
+        assert requests[0].headers.get("content-type") == .Some("application/x-www-form-urlencoded")
+        let .Text { data } = requests[0].body else { fail NotFound {} }
+        let grant = http.parse_query<Grant>(data)?
+        assert grant.client_secret == "made+up&private" && grant.code == "fake-code" && grant.grant_type == "authorization_code"
+        assert grant.redirect_uri == "$PORTAL$CALLBACK" && grant.client_id == "client"
+        assert grant.code_verifier.len() == 43 && !start.headers.contains(grant.code_verifier)
+        assert start.headers.contains("code_challenge=${std.enc.base64_str(std.crypto.sha256(grant.code_verifier),.UrlNoPad)}")
+        assert requests[1].headers.get("authorization") == .Some("Bearer fake-access")
+        let redirect = finish_link(mut db,cfg.pages,.Profiles { attempt: attempt.clone(), profiles: accounts })?
+        assert_browser(redirect)
+        assert redirect.status == 303 && redirect.body.is_empty() && redirect.headers.contains("Location: $PICKER\r\n")
+        let post = "profile_uuid=$FIRST&csrf="
+        assert visit(mut db,cfg,PICKER,cookie,"POST","${post}early")?.status == 400
+        let page = visit(mut db,cfg,PICKER,cookie)?
+        assert page.body.contains("@tansy")
+        assert page.status == 200 && page.body.find("Ash &amp; &lt;Co&gt;")? < page.body.find("Zinc")?
+        assert page.body.contains("Ridge &amp; Co") && !page.body.contains(state) && !page.body.contains(cookie)
+        let mark = "name=\"csrf\" value=\""
+        let first = between(page.body,mark,"\"")
+        let fresh = visit(mut db,cfg,PICKER,cookie)?
+        let csrf = between(fresh.body,mark,"\"")
+        assert first != csrf && nonce(csrf)?.len() == 32
+        assert visit(mut db,cfg,PICKER,cookie,"HEAD")?.status == 405
+        assert visit(mut db,cfg,PICKER,NONCE,"POST","$post$csrf")?.status == 400
+        for invalid in ["csrf=$csrf","${post}bad","$post$first","$post$csrf&csrf=$csrf","profile_uuid=$HOME&csrf=$csrf"] {
+            assert visit(mut db,cfg,PICKER,cookie,"POST",invalid)?.status == 400
+        }
+        assert scalar(mut db,"""
+            SELECT count(*) FROM link_attempts WHERE link_token_hash=decode($1,'hex') AND browser_session_hash=decode($2,'hex')
+              AND oauth_state_hash=decode($3,'hex') AND oauth_code_hash=decode($4,'hex') AND csrf_token_hash=decode($5,'hex')
+              AND pkce_verifier IS NULL
+            """,[hash(token),hash(cookie),hash(state),hash("fake-code"),hash(csrf)])? == "1"
+        let submit = visit(mut db,cfg,PICKER,cookie,"POST","$post$csrf")?
+        let .Some(.Link { number: 7, task: .Check(pick) }) = submit.proof else { fail NotFound {} }
+        assert visit(mut db,cfg,PICKER,cookie,"POST","$post$csrf")?.status == 400
+        let done = finish_link(mut db,cfg.pages,.Eligible { pick: pick.clone(), allowed: true, username: "tansy" })?
+        assert_browser(done)
+        assert done.body.contains("@tansy")
+        assert done.status == 200 && done.body.contains("Ash &amp; &lt;Co&gt;") && done.headers.contains("Max-Age=0; Secure")
+        assert scalar(mut db,"SELECT minecraft_username FROM identity_links WHERE discord_user_id='1'")? == "Ash & <Co>"
+        assert scalar(mut db,"SELECT count(*) FROM pg_temp.accounts WHERE discord_user_id='1'")? == "2"
+        assert scalar(mut db,"SELECT count(*) FROM link_attempts WHERE completed_at IS NOT NULL AND oauth_profiles IS NULL AND browser_session_hash IS NULL AND csrf_token_hash IS NULL")? == "1"
+        assert link_account(mut db,pick)? == 400
+    }
+}
+
+priv fn test_bot() -> discord.Rest fails { discord.Error } {
+    discord.Rest.new(discord.Config { guild: discord.Id.from_str("60")?, application: discord.Id.from_str("90")?,
+        token: std.Redacted.new("fake-bot"), intents: discord.Intents.for_bot(false) })
+}
+
+test "wrong grants, clients, scopes and malformed profiles fail closed" {
+    let cfg = sandbox_links()?
+    for token in [GRANTED.replace("Bearer","Basic"),GRANTED.replace("identify","identify online"),GRANTED.replace("fake-access","")] {
+        provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+            stub_wynn(token)
+            assert (try exchange(cfg.oauth,"sample","key")).is_err()
+            assert http.ClientStubCtrl.request_count() == 1
+        }
+    }
+    for me in [ACCOUNT.replace("client\"","another\""),ACCOUNT.replace("identify","online"),ACCOUNT.replace(FIRST,"unknown"),
+        ACCOUNT.replace("Zinc",""),ACCOUNT.replace("Zinc","seventeen-letters")] {
+        provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+            stub_wynn(GRANTED,me)
+            assert (try exchange(cfg.oauth,"sample","key")).is_err()
+        }
+    }
+    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        stub_wynn(GRANTED,r#"{"application":{"client_id":"client","scopes":["identify"]},"profiles":{}}"#)
+        assert exchange(cfg.oauth,"sample","key")?.is_empty()
+    }
+}
+
+priv fn selection(mut db: pg.Conn, person: str, uuid: str) -> Selection
+    needs { std.sys.Random, std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+    let cookie = random_token()?
+    let token = issue_link(mut db,person)?
+    assert open_link(mut db,token,cookie,"state-$token")?
+    let id = consume_code(mut db,cookie,"state-$token","code-$token")?
+    assert save_profiles(mut db,id,[Owned { uuid: uuid.clone(), username: "Quartz" }])?
+    let _ = choices(mut db,cookie,"csrf")?
+    claim_profile(mut db,cookie,"csrf",uuid)? ?? fail .Codec("selection")
+}
+
+@tag("postgres")
+test "interleaved claims cannot steal a profile or change the account and unlink cancels pending work" {
+    provide { crypto.Unaudited, std.sys.Host, tls.Disabled } {
+        let (db, _) = test_database(fixture)?
+        defer { db.close() }
+        let a = selection(mut db,"1",FIRST)?
+        let b = selection(mut db,"1",SECOND)?
+        let c = selection(mut db,"2",FIRST)?
+        assert link_account(mut db,a)? == 200
+        let conflict = finish_link(mut db,(sandbox_links()?).pages,.Eligible { pick: b.clone(), allowed: true, username: "tansy" })?
+        assert_browser(conflict)
+        assert conflict.status == 409
+        assert link_account(mut db,c)? == 409
+        assert scalar(mut db,"SELECT count(*) FROM identity_links")? == "1"
+        let stale = selection(mut db,"1",FIRST)?
+        let new_link = issue_link(mut db,"1")?
+        let pending = issue_link(mut db,"1")?
+        assert open_link(mut db,pending,"browser","state")?
+        let id = consume_code(mut db,"browser","state","code")?
+        let _ = rows(mut db,"INSERT INTO minecraft_sessions(token_hash,minecraft_uuid,expires_at) VALUES(decode($1,'hex'),$2,now()+interval '1 hour')",[hash("fake-session"),FIRST])?
+        assert unlink(mut db,"1")?
+        assert !unlink(mut db,"1")?
+        assert !open_link(mut db,new_link,"another","another")?
+        assert !save_profiles(mut db,id,[a.profile.clone()])?
+        assert link_account(mut db,stale)? == 400
+        assert scalar(mut db,"SELECT count(*) FROM identity_links")? == "0"
+        assert scalar(mut db,"SELECT count(*) FROM minecraft_sessions")? == "0"
+    }
+}
+
+@tag("postgres")
+test "expiry applies at every handoff and a code cannot move between attempts" {
+    provide { crypto.Unaudited, std.sys.Host, tls.Disabled } {
+        let (db, _) = test_database(fixture)?
+        defer { db.close() }
+        let a = issue_link(mut db,"1")?
+        let b = issue_link(mut db,"2")?
+        let c = issue_link(mut db,"3")?
+        let stale = selection(mut db,"4",FIRST)?
+        assert open_link(mut db,a,"cookie-a","state-a")?
+        assert open_link(mut db,b,"cookie-b","state-b")?
+        let id = consume_code(mut db,"cookie-a","state-a","code")?
+        assert !id.is_empty()
+        assert consume_code(mut db,"cookie-b","state-b","code")? == ""
+        let _ = rows(mut db,"UPDATE link_attempts SET created_at=now()-interval '11 minutes',expires_at=now()-interval '1 minute'")?
+        assert !open_link(mut db,c,"cookie-c","state-c")?
+        assert consume_code(mut db,"cookie-b","state-b","different")? == ""
+        assert !save_profiles(mut db,id,[stale.profile.clone()])?
+        assert link_account(mut db,stale)? == 400
+        assert scalar(mut db,"SELECT count(*) FROM identity_links")? == "0"
+    }
+}
+
+@tag("postgres")
+test "a fresh Discord member check after selection denies a lost role and a different user" {
+    provide { crypto.Unaudited, std.sys.Host, tls.Disabled, discord.Offline, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let cfg = sandbox_links()?
+        let rest = test_bot()?
+        defer rest.close()
+        let (db, _) = test_database(fixture)?
+        defer { db.close() }
+        let task = LinkTask.Check(selection(mut db,"1",FIRST)?)
+        discord.Fake.reply(200,r#"{"user":{"id":"1","username":"tansy"},"roles":["17"]}"#)
+        let lost = perform_link(rest,cfg.oauth,room(),task)
+        let denied = finish_link(mut db,cfg.pages,lost)?
+        assert_browser(denied)
+        assert denied.status == 403
+        discord.Fake.reply(404,r#"{"code":10007}"#)
+        assert perform_link(rest,cfg.oauth,room(),task) is .Eligible { allowed: false, .. }
+        discord.Fake.reply(404,"{}")
+        assert perform_link(rest,cfg.oauth,room(),task) is .Unavailable
+        discord.Fake.reply(200,r#"{"user":{"id":"2","username":"other"},"roles":["42"]}"#)
+        assert perform_link(rest,cfg.oauth,room(),task) is .Unavailable
+        assert scalar(mut db,"SELECT count(*) FROM identity_links")? == "0"
+        discord.Fake.reply(200,r#"{"user":{"id":"1","username":"tansy"},"roles":["42"]}"#)
+        let current = perform_link(rest,cfg.oauth,room(),.Check(selection(mut db,"1",FIRST)?))
+        assert finish_link(mut db,cfg.pages,current)?.status == 200
+        for req in discord.Fake.requests() { assert req.url.ends_with("/guilds/60/members/1") }
+    }
+}
+
+test "the configured theme is constrained and only its exact inline CSS is allowed" {
+    provide { std.sys.Host, tls.Disabled } {
+        let path = if std.sys.Fs.exists("../../branding.toml")? { "../../branding.toml" } else { "../branding.toml" }
+        let brand = settings<Branding>(path)?
+        let p = pages(brand,true)?
+        let res = link_error(p,400)
+        let style = between(res.body,"<style>","</style>")
+        assert style.contains(brand.theme.main) && style.contains(brand.theme.accent)
+        assert res.headers.contains("style-src 'sha256-${std.enc.base64_str(std.crypto.sha256(style),.Standard)}'")
+        assert res.body.contains(html.escape_text(brand.name))
+        brand.theme.main = "#12345<"
+        assert (try pages(brand,true)).is_err()
+    }
+}
+
+@tag("postgres")
+test "a rejected upstream consumes the code without showing or persisting its response" {
+    provide { crypto.Unaudited, std.sys.Host, tls.Disabled, discord.Offline, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let (db, _) = test_database(fixture)?
+        defer { db.close() }
+        let cfg = sandbox_links()?
+        let rest = test_bot()?
+        defer rest.close()
+        let token = issue_link(mut db,"1")?
+        let start = visit(mut db,cfg,"/link/$token")?
+        let cookie = between(start.headers,"__Host-hall_link=",";")
+        let state = between(start.headers,"&state=","&")
+        let target = "$CALLBACK?state=$state&code=fake-code"
+        let callback = visit(mut db,cfg,target,cookie)?
+        let .Some(.Link { task, .. }) = callback.proof else { fail NotFound {} }
+        http.ClientStubCtrl.on_post("/v3/oauth/token",302,"fake-access")
+        let failed = finish_link(mut db,cfg.pages,perform_link(rest,cfg.oauth,room(),task))?
+        assert_browser(failed)
+        assert failed.status == 502 && http.ClientStubCtrl.request_count() == 1
+        assert visit(mut db,cfg,target,cookie)?.status == 400
+        let empty = finish_link(mut db,cfg.pages,.Profiles { attempt: FIRST, profiles: [] })?
+        assert_browser(empty)
+        assert empty.status == 403
+        assert scalar(mut db,"SELECT count(*) FROM link_attempts WHERE oauth_profiles IS NOT NULL")? == "0"
+    }
+}
+
+@tag("postgres")
+test "a queued role check can be retried and an older reply cannot commit the selection" {
+    provide { crypto.Unaudited, std.sys.Host, tls.Disabled, discord.Offline, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let (db, _) = test_database(fixture)?
+        defer { db.close() }
+        let svc = sandbox_service()?
+        let cfg = svc.config.links ?? fail NotFound {}
+        let rest = test_bot()?
+        defer rest.close()
+        let cookie = random_token()?
+        let token = issue_link(mut db,"1")?
+        assert open_link(mut db,token,cookie,"state")?
+        let id = consume_code(mut db,cookie,"state","code")?
+        assert save_profiles(mut db,id,[Owned { uuid: FIRST, username: "Quartz" }])?
+        let _ = choices(mut db,cookie,"first")?
+        let first = claim_profile(mut db,cookie,"first",FIRST)? ?? fail NotFound {}
+        let proof = Proof.Link { number: 7, task: .Check(first.clone()) }
+        let .Link { result, .. } = verify_identity(rest,svc.config,proof,tick()+29000) else { fail NotFound {} }
+        assert result is .RetrySelection && discord.Fake.requests().is_empty()
+        assert finish_link(mut db,cfg.pages,result)?.body.contains("Choose again")
+        assert claim_profile(mut db,cookie,"first",FIRST)?.is_none()
+        assert choices(mut db,cookie,"second")?.is_some()
+        let second = claim_profile(mut db,cookie,"second",FIRST)? ?? fail NotFound {}
+        assert link_account(mut db,first)? == 400
+        discord.Fake.reply(200,r#"{"user":{"id":"1","username":"tansy"},"roles":["42"]}"#)
+        let retry = Proof.Link { number: 8, task: .Check(second) }
+        let .Link { result: done, .. } = verify_identity(rest,svc.config,retry,tick()+35000) else { fail NotFound {} }
+        assert finish_link(mut db,cfg.pages,done)?.status == 200
+        assert choices(mut db,cookie,"third")?.is_none()
+    }
+}
+
+@tag("postgres")
+test "the browser stays connected through a twenty second Discord member lookup" {
+    provide { crypto.Unaudited, std.sys.Host, tls.Disabled, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let (db, _) = test_database(fixture)?
+        defer { db.close() }
+        let svc = sandbox_service()?
+        let rest = test_bot()?
+        defer rest.close()
+        let cookie = random_token()?
+        let token = issue_link(mut db,"1")?
+        assert open_link(mut db,token,cookie,"state")?
+        let id = consume_code(mut db,cookie,"state","code")?
+        assert save_profiles(mut db,id,[Owned { uuid: FIRST, username: "Quartz" }])?
+        let _ = choices(mut db,cookie,"proof")?
+        let server = std.sys.Net.listen(svc.config.bind,std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move server)
+        let client = std.sys.Net.connect(std.sys.SocketAddr.localhost(std.sys.Net.local_port(server)?),.None)?
+        defer std.sys.Net.close_quiet(move client)
+        let fd = std.sys.Net.accept_nonblocking(server)?
+        defer std.sys.Net.close_quiet(move fd)
+        let body = "profile_uuid=$FIRST&csrf=proof"
+        std.sys.Net.send(client,"POST $PICKER HTTP/1.1\r\nHost: stage.example\r\nCookie: __Host-hall_link=$cookie\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: ${body.len()}\r\n\r\n$body")?
+        provide { std.sim.SimClockStore, std.sim.SimClock, discord.Offline } {
+            let socket = Socket { number: 7, ip: "127.0.0.1", active_at: tick(), ping_at: tick() }
+            assert step(mut db,mut svc,mut socket,fd)? && socket.waiting
+            discord.Fake.push(.RateLimited { retry_after_ms: 20000, global: true })
+            discord.Fake.reply(200,r#"{"user":{"id":"1","username":"tansy"},"roles":["42"]}"#)
+            let .Link { result, .. } = verify_identity(rest,svc.config,socket.proof ?? fail NotFound {},socket.wait_until) else { fail NotFound {} }
+            assert tick() >= socket.active_at+20000 && discord.Fake.requests().len() == 2
+            assert step(mut db,mut svc,mut socket,fd)?
+            let cfg = svc.config.links ?? fail NotFound {}
+            finish_request(mut socket,finish_link(mut db,cfg.pages,result)?)
+            assert !step(mut db,mut svc,mut socket,fd)?
+            let received = std.bytes.Bytes.new()
+            let _ = std.sys.Net.recv(client,mut received)?
+            assert received.to_str()?.starts_with("HTTP/1.1 200")
+            assert scalar(mut db,"SELECT minecraft_uuid FROM identity_links")? == FIRST
+        }
+    }
+}
+
+@tag("postgres")
+test "the picker identifies the Discord recipient and never offers profiles without a visible name" {
+    provide { crypto.Unaudited, std.sys.Host, tls.Disabled, discord.Offline, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let (db, _) = test_database(fixture)?
+        defer { db.close() }
+        let svc = sandbox_service()?
+        let cfg = svc.config.links ?? fail NotFound {}
+        let rest = test_bot()?
+        defer rest.close()
+        let cookie = random_token()?
+        let token = issue_link(mut db,"1")?
+        assert open_link(mut db,token,cookie,"state")?
+        let id = consume_code(mut db,cookie,"state","code")?
+        assert save_profiles(mut db,id,[Owned { uuid: FIRST, username: "Quartz" }])?
+        svc.hall.directory.members.clear()
+        let request = routed(mut db,mut svc,PICKER,cookie)?
+        discord.Fake.reply(200,r#"{"user":{"id":"1","username":"\u202e\u200b"},"roles":["42"]}"#)
+        let .Link { result, .. } = verify_identity(rest,svc.config,request.proof ?? fail NotFound {}) else { fail NotFound {} }
+        let missing = finish_link(mut db,cfg.pages,result)?
+        assert missing.status == 503 && missing.body.contains("Discord name unavailable") && !missing.body.contains("Quartz")
+        assert missing.body.contains("Choose again") && !missing.body.contains("csrf")
+        let hostile = r#"{"user":{"id":"1","username":"T\u202ean\u200bsy<&>"},"roles":["42"]}"#
+        discord.Fake.reply(200,hostile)
+        let retry = routed(mut db,mut svc,PICKER,cookie)?
+        let .Link { result: named, .. } = verify_identity(rest,svc.config,retry.proof ?? fail NotFound {}) else { fail NotFound {} }
+        let page = finish_link(mut db,cfg.pages,named)?
+        assert page.status == 200 && page.body.contains("@Tansy&lt;&amp;&gt;") && page.body.contains("Quartz")
+        assert handle("abcdefghijklmnopqrstuvwxyz123456789").len() == 32
+        let csrf = between(page.body,"name=\"csrf\" value=\"","\"")
+        let selected = visit(mut db,cfg,PICKER,cookie,"POST","profile_uuid=$FIRST&csrf=$csrf")?
+        discord.Fake.reply(200,hostile)
+        let .Link { result: checked, .. } = verify_identity(rest,svc.config,selected.proof ?? fail NotFound {}) else { fail NotFound {} }
+        let done = finish_link(mut db,cfg.pages,checked)?
+        assert done.status == 200 && done.body.contains("@Tansy&lt;&amp;&gt;")
+    }
+}

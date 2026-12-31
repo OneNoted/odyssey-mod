@@ -1,0 +1,98 @@
+package odyssey.ui;
+
+import java.util.List;
+import java.util.function.Consumer;
+import java.util.function.Function;
+
+public final class Edit {
+    public record Span(int from, int to) {}
+
+    private final int limit;
+    private final Consumer<String> changed;
+    private String text = "", draft = "";
+    private int caret, anchor, draftCaret;
+    private Function<String, List<Span>> known = text -> List.of();
+
+    public Edit(int limit, Consumer<String> changed) {
+        this.limit = limit;
+        this.changed = changed;
+    }
+
+    public Edit known(Function<String, List<Span>> known) { this.known = known; return this; }
+    List<Span> known() { return known.apply(shown()); }
+    public String text() { return text; }
+    public String shown() { return draft.isEmpty() ? text : text.substring(0, from()) + draft + text.substring(to()); }
+    public int from() { return Math.min(caret, anchor); }
+    public int to() { return Math.max(caret, anchor); }
+    public int caret() { return draft.isEmpty() ? caret : from() + draftCaret; }
+    public int draft() { return draft.length(); }
+
+    public void set(String value) {
+        text = value;
+        caret = anchor = value.length();
+        draft = "";
+    }
+
+    void draft(String value, int caret) {
+        draft = value;
+        draftCaret = Math.clamp(caret, 0, value.length());
+    }
+
+    void insert(String typed) {
+        draft = "";
+        String clean = typed.codePoints().filter(c -> c >= ' ' && c != 127 && c != 167).collect(StringBuilder::new, StringBuilder::appendCodePoint, StringBuilder::append).toString();
+        int room = limit - text.length() + to() - from();
+        if (clean.length() > room) clean = clean.substring(0, room > 0 && Character.isHighSurrogate(clean.charAt(room - 1)) ? room - 1 : Math.max(0, room));
+        String next = text.substring(0, from()) + clean + text.substring(to());
+        caret = anchor = from() + clean.length();
+        apply(next);
+    }
+
+    boolean key(Key key, boolean shift, boolean word, Host host) {
+        if (!draft.isEmpty()) return true;
+        switch (key) {
+            case LEFT -> move(!shift && caret != anchor ? from() : step(-1, word), shift);
+            case RIGHT -> move(!shift && caret != anchor ? to() : step(1, word), shift);
+            case HOME -> move(0, shift);
+            case END -> move(text.length(), shift);
+            case ALL -> {
+                anchor = 0;
+                caret = text.length();
+            }
+            case COPY, CUT -> {
+                if (caret == anchor) return true;
+                host.clipboard(text.substring(from(), to()));
+                if (key == Key.CUT) insert("");
+            }
+            case PASTE -> insert(host.clipboard());
+            case BACKSPACE, DELETE -> {
+                if (caret == anchor) caret = step(key == Key.DELETE ? 1 : -1, word);
+                if (caret != anchor) insert("");
+            }
+            default -> {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private void move(int to, boolean select) {
+        caret = to;
+        if (!select) anchor = to;
+    }
+
+    private int step(int way, boolean word) {
+        int at = caret;
+        do {
+            if (way < 0 ? at == 0 : at == text.length()) return at;
+            at = text.offsetByCodePoints(at, way);
+        } while (word && at > 0 && at < text.length() && !(text.charAt(at - 1) == ' ' && text.charAt(at) != ' '));
+        return at;
+    }
+
+    private void apply(String next) {
+        if (next.equals(text)) return;
+        text = next;
+        changed.accept(next);
+    }
+}

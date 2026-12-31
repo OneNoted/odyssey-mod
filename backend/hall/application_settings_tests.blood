@@ -1,0 +1,156 @@
+namespace hall
+
+priv fn application_admin(mut db: pg.Conn) -> Service
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error, std.sys.IoError, Malformed } {
+    let svc = configured(mut db)?
+    application_fixture(mut db)?
+    svc.config.tracks = test_tracks()
+    svc.config.features.push(.Applications)
+    let _ = db.simple_query("""
+        UPDATE application_settings SET document=document || '{"queue":{"mode":"auto","capacity_override":null},"combat_level_hint":80,
+            "staff_roles":{"voters":["42"],"managers":["43"],"inviters":["45"],"new_application_ping":null},
+            "role_sets":[{"id":"northbound","name":"Snow","add":["42"],"remove":[]}],"draft_expiry":[604800,0],"accepted_expiry":[1209600,0]}'
+        """)?
+    let book = install_book(mut db,svc.config)?
+    apply_book(mut svc,move book)
+    svc
+}
+
+priv fn app_submit(mut db: pg.Conn, mut svc: Service, group: str, data: str) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } fails { pg.Error } {
+    let id = signed(svc,"write",group)
+    press(mut db,mut svc,id,[],data,"1","8")?
+}
+
+@tag("postgres")
+test "old application buttons open the shared hub, with manager checks, original rollback and undo" {
+    provide { crypto.Unaudited, std.sys.Host, tls.Disabled } {
+        let (db, svc) = test_database(application_admin)?
+        defer { db.close() }
+        let home = press(mut db,mut svc,"odyssey_settings:0:home")?
+        assert home.contains("Snowdrift") && home.contains("Staff roles") && home.contains("Jump to")
+        let modal = press(mut db,mut svc,"odyssey_settings:0:staff")?
+        assert modal.contains("Voters") && modal.contains("Inviters")
+        let id = signed(svc,"write","staff")
+        let data = """
+            [{"component":{"type":6,"custom_id":"voters","values":["45"]}},{"component":{"type":6,"custom_id":"managers","values":["43"]}},
+             {"component":{"type":6,"custom_id":"inviters","values":[]}},{"component":{"type":6,"custom_id":"new_ping","values":["42"]}}]
+            """
+        let _ = press(mut db,mut svc,id,[],data,"1","0")?
+        assert scalar(mut db,"SELECT revision FROM application_settings")? == "0"
+        let saved = press(mut db,mut svc,id,[],data,"1","8")?
+        assert saved.contains("Undo") && saved.contains("<@&45>")
+        assert scalar(mut db,"SELECT document#>>'{staff_roles,voters,0}' FROM application_settings")? == "45"
+        assert press(mut db,mut svc,id,[],data,"1","8")?.contains("Settings changed")
+        let history = signed(svc,"view","history")
+        assert press(mut db,mut svc,history)?.contains("Staff roles updated")
+        let undo = signed(svc,"undo")
+        let _ = press(mut db,mut svc,undo,[],"","1","8")?
+        assert scalar(mut db,"SELECT document#>>'{staff_roles,voters,0}' FROM application_settings WHERE revision=2")? == "42"
+        assert scalar(mut db,"SELECT count(*) FROM history WHERE key='applications/0'")? == "2"
+    }
+}
+
+@tag("postgres")
+test "application channels, track switches, expiry, queue and role sets keep their original shape" {
+    provide { crypto.Unaudited, std.sys.Host, tls.Disabled } {
+        let (db, svc) = test_database(application_admin)?
+        defer { db.close() }
+        let _ = app_submit(mut db,mut svc,"channels","""
+            [{"component":{"custom_id":"apply","values":["80"]}},{"component":{"custom_id":"review","values":["82"]}}]
+            """)?
+        let _ = app_submit(mut db,mut svc,"tracks","""
+            [{"component":{"custom_id":"open","values":["community"]}},{"component":{"custom_id":"level","value":"90"}},
+            {"component":{"custom_id":"expiry","value":"10"}},{"component":{"custom_id":"draft","value":"5"}}]
+            """)?
+        let _ = app_submit(mut db,mut svc,"queue",r#"[{"component":{"custom_id":"mode","value":"on"}},{"component":{"custom_id":"capacity","value":"90"}}]"#)?
+        let invalid = app_submit(mut db,mut svc,"roles:community",r#"[{"component":{"custom_id":"add","values":["43"]}},{"component":{"custom_id":"remove","values":["43"]}}]"#)?
+        assert invalid.contains("Try again")
+        let _ = app_submit(mut db,mut svc,"roles:community",r#"[{"component":{"custom_id":"add","values":["45"]}},{"component":{"custom_id":"remove","values":["42"]}}]"#)?
+        let s = std.json.Value.parse(scalar(mut db,"SELECT document FROM application_settings")?)?
+        assert !accepting(s,"northbound") && accepting(s,"community") && string(field(s,"channels"),"review_channel")=="82"
+        assert number(s,"combat_level_hint")==90 && duration_seconds(field(s,"draft_expiry"),0)==432000
+        assert number(field(s,"queue"),"capacity_override")==90 && duration_seconds(field(s,"accepted_expiry"),0)==864000
+        assert scalar(mut db,"SELECT document#>>'{role_sets,1,remove,0}' FROM application_settings")? == "42"
+    }
+}
+
+@tag("postgres")
+test "an earlier modal is accepted once and cannot overwrite a concurrent original edit" {
+    provide { crypto.Unaudited, std.sys.Host, tls.Disabled } {
+        let (db, svc) = test_database(application_admin)?
+        defer { db.close() }
+        let id = "odyssey_settings:_KHjz_2FTc5nXku76vDiUpGA65I0R9M6:staff"
+        let data = """
+            [{"component":{"custom_id":"voters","values":["45"]}},{"component":{"custom_id":"managers","values":["43"]}},
+             {"component":{"custom_id":"inviters","values":[]}},{"component":{"custom_id":"new_ping","values":[]}}]
+            """
+        assert press(mut db,mut svc,id,[],data,"1","8")?.contains("Undo")
+        assert press(mut db,mut svc,id,[],data,"1","8")?.contains("Settings changed")
+        let _ = db.simple_query("UPDATE application_settings SET document=jsonb_set(document,'{combat_level_hint}','97'),revision=revision+1")?
+        let form = r#"[{"component":{"custom_id":"mode","value":"on"}},{"component":{"custom_id":"capacity","value":"90"}}]"#
+        assert app_submit(mut db,mut svc,"queue",form)?.contains("Another edit")
+        assert scalar(mut db,"SELECT document->>'combat_level_hint' FROM application_settings WHERE revision=2")? == "97"
+        assert number(svc.hall.book.doc.applications ?? fail NotFound {},"combat_level_hint")==97
+    }
+}
+
+@tag("postgres")
+test "only admins or role managers above the changed grants can assign, revoke or undo them" {
+    provide { crypto.Unaudited, std.sys.Host, tls.Disabled } {
+        let (db, svc) = test_database(application_admin)?
+        defer { db.close() }
+        let deny = "You can only pick roles below your own."
+        let form = r#"[{"component":{"custom_id":"add","values":["42"]}},{"component":{"custom_id":"remove","values":[]}}]"#
+        let high = form.replace("42","45")
+        let i = apply_click("settings",31,[],form,"1")?
+        i.custom_id = signed(svc,"write","roles:community")
+        i.roles = [discord.Id.from_str("43")?]
+        let roles = std.json.decode<Vec<std.json.Value>>(r#"[{"id":"43","position":3},{"id":"42","position":2},{"id":"45","position":5}]"#)?
+        let lower = lower_roles(i,roles)
+        let manage = 268435488u64
+        assert needs_role_check(svc,i,manage) && !needs_role_check(svc,i,32) && !needs_role_check(svc,i,8)
+        assert press(mut db,mut svc,i.custom_id,[],form)?.contains(deny)
+        assert reply_text(settings_action(mut db,mut svc,i,manage,lower)?).contains("Undo")
+        i.custom_id = signed(svc,"write","roles:community")
+        i.components = high.clone()
+        assert reply_text(settings_action(mut db,mut svc,i,manage,lower)?).contains(deny)
+        assert press(mut db,mut svc,i.custom_id,[],high,"1","8")?.contains("Undo")
+        i.custom_id = signed(svc,"undo")
+        i.kind=3
+        assert needs_role_check(svc,i,manage)
+        assert reply_text(settings_action(mut db,mut svc,i,manage,lower)?).contains(deny)
+        assert scalar(mut db,"SELECT document#>>'{role_sets,1,add,0}' FROM application_settings")? == "45"
+        i.custom_id = signed(svc,"write","roles:community")
+        i.kind=5
+        i.components = high.replace(r#""remove","values":[]"#,r#""remove","values":["42"]"#)
+        assert reply_text(settings_action(mut db,mut svc,i,manage,lower)?).contains("Undo")
+        let legacy = "odyssey_settings:_KHjz_2FTc5nXku76vDiUpGA65I0R9M6:staff"
+        let ping = """
+            [{"component":{"custom_id":"voters","values":["42"]}},{"component":{"custom_id":"managers","values":["43"]}},
+             {"component":{"custom_id":"inviters","values":["45"]}},{"component":{"custom_id":"new_ping","values":["44"]}}]
+            """
+        assert press(mut db,mut svc,legacy,[],ping)?.contains(deny)
+        assert scalar(mut db,"SELECT revision FROM application_settings")? == "3"
+    }
+}
+
+@tag("postgres")
+test "moving role grants to approval queues fully delivered invites without repeating completed grants" {
+    provide { crypto.Unaudited, std.sys.Host, tls.Disabled } {
+        let (db, svc) = test_database(application_admin)?
+        defer { db.close() }
+        let _ = db.simple_query("""
+            INSERT INTO applications(track,form_version,discord_user_id,state,submitted_at,decided_at,staff_thread_id,applicant_thread_id,roles_applied_at)
+            SELECT 'northbound',2,id,state,now(),now(),'55','54',applied FROM
+                (VALUES ('11','accepted',NULL),('12','invited',NULL),('13','invited',now())) v(id,state,applied);
+            UPDATE applications SET staff_rendered_revision=revision,applicant_rendered_revision=revision,delivered_revision=revision
+            """)?
+        let data = """
+            [{"component":{"custom_id":"add","values":["42"]}},{"component":{"custom_id":"remove","values":[]}},
+            {"component":{"custom_id":"when","value":"accepted"}}]
+            """
+        assert app_submit(mut db,mut svc,"roles:northbound",data)?.contains("Undo")
+        assert scalar(mut db,"SELECT string_agg(discord_user_id,',' ORDER BY discord_user_id) FROM applications WHERE staff_rendered_revision<revision")? == "11,12"
+    }
+}

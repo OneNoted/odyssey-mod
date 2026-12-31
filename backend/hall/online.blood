@@ -1,0 +1,122 @@
+namespace hall;
+
+@derive(std.Json)
+priv struct OnlineMember { username: str, guild: Guild, online: Option<bool>, server: Option<str>, mod_versions: Vec<str> }
+
+@derive(std.Json)
+priv struct Snapshot { refreshed_at: str, members: Vec<OnlineMember> }
+
+priv fn snapshot(h: Hall) -> Snapshot {
+    let members: Vec<OnlineMember> = []
+    for p in h.roster.players.values_view() {
+        let versions: Vec<str> = []
+        for peer in h.peers {
+            if peer.close == 0 && peer.account.uuid == p.uuid && peer.guild == p.guild.uuid && !versions.contains(peer.version) {
+                versions.push(peer.version.clone())
+            }
+        }
+        if p.online != .Some(true) && versions.is_empty() { continue }
+        versions.sort()
+        members.push(OnlineMember { username: p.username.clone(), guild: p.guild.clone(),
+            online: p.online, server: p.server.clone(), mod_versions: versions })
+    }
+    members.sort_by_key { m => std.text.ascii_lower_str("${m.guild.prefix}/${m.username}") }
+    Snapshot { refreshed_at: h.roster.refreshed_at.clone(), members }
+}
+
+priv fn status(mut db: pg.Conn, svc: Service, bearer: str) -> Response needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+    if !bearer.starts_with("Bearer ") { return denied() }
+    let .Some(account) = session(mut db,hash(bearer[7..]))? else { return denied() }
+    if !svc.hall.directory.connected { return unavailable() }
+    let role_error = problem(403,"role_required","A configured role is required")
+    let .Some(member) = member(svc.hall.directory,account.person) else { return role_error }
+    if !ranked(svc.config.room,member.roles) { return role_error }
+    if !svc.hall.roster.players.contains(account.uuid) { return outside(svc.config.wire) }
+    Response { status: 200, body: std.json.encode(snapshot(svc.hall)) }
+}
+
+priv fn content(text: str) -> str { "{\"content\":${std.json.encode(text)}}" }
+
+priv fn online(h: Hall, page: u64, brand: str) -> str {
+    let data = snapshot(h)
+    let pages = std.num.max(1u64,(data.members.len()+9)/10)
+    if page == 0 || page > pages { return content("That page does not exist. Use /online page:1.") }
+    let total: u64 = 0
+    let mods: u64 = 0
+    let tally: Map<str,(u64,u64)> = Map.new()
+    for m in data.members {
+        let (a,b) = tally.get(m.guild.uuid) ?? (0u64,0u64)
+        let active = if m.online == .Some(true) { 1u64 } else { 0u64 }
+        let connected = if m.mod_versions.is_empty() { 0u64 } else { 1u64 }
+        total += active
+        mods += connected
+        tally.insert(m.guild.uuid.clone(),(a+active,b+connected))
+    }
+    let text = "**$total online · $mods with $brand**"
+    let last = ""
+    for i in (page-1)*10..std.num.min(data.members.len(),page*10) {
+        let m = data.members[i]
+        if last != m.guild.uuid {
+            last = m.guild.uuid.clone()
+            let (a,b) = tally.get(last) ?? (0u64,0u64)
+            text.push("\n\n**${m.guild.prefix}** · $a online · $b with $brand")
+        }
+        let world = if m.online == .Some(true) { m.server.clone() ?? "world unknown" } else { "world unknown" }
+        text.push("\n${m.username} · ${bounded(world,24,1)}")
+        let versions = m.mod_versions.clone()
+        if !versions.is_empty() {
+            let count = versions.len()
+            versions.truncate(std.num.min(count,3))
+            text.push(" · $brand ${std.text.join(versions,", ")}")
+            if count > 3 { text.push(" (+${count-3} more)") }
+        }
+    }
+    let title = std.json.encode("$brand · Online")
+    "{\"embeds\":[{\"title\":$title,\"description\":${std.json.encode(text)},\"footer\":{\"text\":\"Page $page/$pages\"}}]}"
+}
+
+priv fn online_reply(svc: Service, eligible: bool, raw: std.json.Value) -> str needs { std.sys.Clock } {
+    if !eligible { return content("A configured rank role is required.") }
+    if tick() >= svc.hall.roster.until { return content("Guild roster unavailable. Try again shortly.") }
+    let page: u64 = 1
+    for option in array(field(field(raw,"data"),"options")) {
+        if string(option,"name") == "page" { page = number(option,"value") }
+    }
+    online(svc.hall,page,svc.config.brand)
+}
+
+priv fn item_reply(mut db: pg.Conn, svc: Service, i: discord.Interaction, raw: std.json.Value) -> Option<ResponseJob>
+    needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+    let cfg = svc.config
+    let job = ResponseJob { interaction: i.clone(), body: content("This item code is no longer available. Ask for it to be shared again.") }
+    let parts = i.custom_id[cfg.wire.item_prefix.len()..].clone().split(":")
+    let id = string(field(raw,"message"),"id")
+    if parts.len() != 2 || !valid_id(parts[0]) || !snowflake(id) || string(raw,"channel_id") != cfg.room.channel { return .Some(job) }
+    let index = std.num.parse_u64(parts[1]) ?? return .Some(job)
+    if index >= 3 { return .Some(job) }
+    let code = scalar(mut db,"""
+        SELECT item_shares->$2::int->>'encoded' FROM bridge_events
+        WHERE event_id=$1::uuid AND source='wynn' AND delivery_state='delivered' AND discord_webhook_message_id=$3
+          AND redacted_at IS NULL AND terminal_at>now()-interval '24 hours' AND accepted_at>now()-interval '24 hours'
+          AND item_shares->$2::int->>'kind'='wynntils'
+        """,[parts[0].clone(),"$index",id])?
+    if code.contains("```") {
+        job.body = content("Your original item code is attached.")
+        job.attachment = code
+    } else if !code.is_empty() { job.body = content("```\n$code\n```") }
+    .Some(job)
+}
+
+priv fn acknowledge(rest: discord.Rest, mut job: ResponseJob)
+    needs { discord.Transport, std.sys.Clock, std.sys.Random } fails { discord.Error } {
+    let reply: discord.Reply = if job.reply is .Some(r) { r.clone() }
+        else if job.attachment.is_empty() { .Message { body: job.body.clone(), ephemeral: true } }
+        else { .Defer { ephemeral: true } }
+    job.interaction.answer(rest,reply)?
+}
+
+priv fn attach(rest: discord.Rest, job: ResponseJob)
+    needs { discord.Transport, std.sys.Clock, std.sys.Random } fails { discord.Error } {
+    let file = discord.File { name: "item-code.txt", mime: "text/plain", bytes: std.bytes.of_str(job.attachment) }
+    job.interaction.edit_original(rest,job.body,[file])?
+}

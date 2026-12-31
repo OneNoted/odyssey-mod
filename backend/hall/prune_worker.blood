@@ -1,0 +1,22 @@
+namespace hall
+
+priv fn prune_result(text: str) -> str {
+    "{\"content\":${std.json.encode(text)},\"allowed_mentions\":{\"parse\":[]},\"components\":[]}"
+}
+
+priv fn prune_command(mut db: pg.Conn, rest: discord.Rest, config: Config, i: discord.Interaction) -> str
+    needs { std.sys.Net, std.sys.Poll, discord.Transport, std.sys.Clock, std.sys.Random, tls.Tls } fails { pg.Error, discord.Error } {
+    let .Some(channel) = i.channel else { return prune_result("Use this in a channel.") }
+    let scope = Moderator { user: i.user.text(), channel: channel.text() }
+    let cfg = config.clone()
+    let book = load_book(mut db,cfg)?
+    cfg.room.channel = one(book.doc.root,"bridge")
+    cfg.eco = one(book.doc.root,"eco")
+    if i.kind == 3 { return prune_result(finish_prune(mut db,rest,cfg,scope,i.custom_id)?) }
+    let options = command_options(i) ?? return prune_result("Check the command options.")
+    if i.name == "prune-access" { return prune_result(prune_access(mut db,rest,cfg,scope,options)?) }
+    let filters = prune_filters(options) ?? return prune_result("Choose a count or date range. Oldest first needs a start date. Use either a Discord user or a bridge player.")
+    if !can_prune(mut db,rest,cfg,scope)? { return prune_result("Check your prune access and the bot’s channel permissions.") }
+    let plan = scan_prune(mut db,rest,cfg,scope,filters)?
+    preview_prune(mut db,cfg,scope,plan)?
+}

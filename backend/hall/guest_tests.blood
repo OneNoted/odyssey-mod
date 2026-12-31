@@ -1,0 +1,390 @@
+namespace hall
+
+priv fn guest_setup(mut db: pg.Conn) -> Service
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, tls.Tls } fails { pg.Error, std.sys.IoError, Malformed } {
+    let svc = configured(mut db)?
+    svc.config.features = [.Guests]
+    svc.config.download = "https://ridge.example/mod"
+    let book = install_book(mut db,svc.config)?
+    apply_book(mut svc,move book)
+    assert values(svc.hall.book.doc.root,"hosts").is_empty() && one(svc.hall.book.doc.root,"stay") == "7"
+    let roles = signed(svc,"set","hosts")
+    let screen = press(mut db,mut svc,roles,["42"])?
+    assert screen.contains("Who can invite") && values(svc.hall.book.doc.root,"hosts") == ["42"]
+    svc.hall.directory.members.insert("2",Member { name: "Oak", roles: [] })
+    svc
+}
+
+priv fn guest_request(options: str = "[]", control: str = "", actor: str = "1") -> discord.Interaction
+    needs { std.sys.Clock } fails { discord.Error } {
+    let kind = if control.is_empty() { 2u64 } else { 3u64 }
+    discord.parse_interaction("""
+        {"type":$kind,"id":"12","token":"fake","application_id":"90","guild_id":"60","channel_id":"80",
+         "member":{"user":{"id":"$actor"},"roles":["42"]},
+         "data":{"name":"guest","custom_id":"$control","options":$options}}
+        """,std.sys.Clock.now())?
+}
+
+priv fn officer(id: str = "1", role: str = "42") needs { discord.Fake } {
+    discord.Fake.reply(200,"{\"user\":{\"id\":\"$id\",\"username\":\"Oak\"},\"roles\":[\"$role\"]}")
+}
+
+@tag("postgres")
+test "inviters must hold a live role and pass controls belong to an officer and a single revision" {
+    provide { crypto.Unaudited, std.sys.Host, tls.Disabled, discord.Offline } {
+        let (db, svc) = test_database(guest_setup)?
+        defer { db.close() }
+        let rest = test_bot()?
+        defer rest.close()
+        let opts = r#"[{"name":"member","value":"2"},{"name":"days","value":7},{"name":"reason","value":"Summer visit"}]"#
+        let invite = guest_request(opts)?
+        let .Some(job) = interaction(mut db,mut svc,invite,.Null)? else { fail NotFound {} }
+        assert job.feature == .Some(.Guests) && job.reply is .Some(.Defer { ephemeral: true })
+        officer("1","45")
+        assert guest_action(mut db,rest,svc.config,invite)?.contains("inviter role")
+        officer()
+        assert guest_action(mut db,rest,svc.config,guest_request(opts.replace(":7",":30"))?)?.contains("at most 7")
+        officer()
+        discord.Fake.reply(404,r#"{"code":10007}"#)
+        assert guest_action(mut db,rest,svc.config,invite)?.contains("another member")
+        officer()
+        officer("2")
+        discord.Fake.reply(403,r#"{"code":50007}"#)
+        let forward = guest_action(mut db,rest,svc.config,invite)?
+        assert forward.contains("Forward") && forward.contains(svc.config.download) && forward.contains("/link") && !forward.contains("Summer visit")
+        officer()
+        let list = guest_action(mut db,rest,svc.config,guest_request()?)?
+        assert list.contains("End now") && list.contains("Summer visit") && list.contains("Guild chat off (default)")
+        let extend = between(list,"\"custom_id\":\"","\"")
+        let click = guest_request("[]",extend)?
+        officer("2")
+        assert guest_action(mut db,rest,svc.config,guest_request("[]",extend,"2")?)?.contains("Run /guest")
+        officer()
+        assert guest_action(mut db,rest,svc.config,click)?.contains("Extended")
+        officer()
+        assert guest_action(mut db,rest,svc.config,click)?.contains("changed")
+        let cid = private_controls(svc.config,"1") ?? fail NotFound {}
+        let rev = scalar(mut db,"SELECT rev FROM guest_passes")?
+        let end = guest_request("[]",cid.seal(1,"guest","0/$rev")?)?
+        officer()
+        assert guest_action(mut db,rest,svc.config,end)?.contains("Ended")
+        assert guest_until(mut db,"pg_temp","2")?.is_empty()
+        svc.config.download = ""
+        officer()
+        officer("2")
+        discord.Fake.reply(403,r#"{"code":50007}"#)
+        let plain = guest_action(mut db,rest,svc.config,invite)?
+        assert plain.contains("/link") && !plain.contains("Download") && !plain.contains("<>")
+    }
+}
+
+@tag("postgres")
+test "an inviter can share guild chat for one pass and withhold it on the next visit" {
+    provide { crypto.Unaudited, std.sys.Host, tls.Disabled, discord.Offline } {
+        let (db, svc) = test_database(guest_setup)?
+        defer { db.close() }
+        let rest = test_bot()?
+        defer rest.close()
+        let _ = svc.hall.roster.players.remove(THIRD)
+        let pick = selection(mut db,"2",THIRD)?
+        assert link_account(mut db,pick)? == 200
+        let opts = """
+            [{"name":"member","value":"2"},{"name":"days","value":1},{"name":"reason","value":"Visit"},{"name":"guild-chat","value":true}]
+            """
+        officer()
+        assert guest_action(mut db,rest,svc.config,guest_request(opts.replace("true","1"))?)?.contains("Run /guest")
+        officer()
+        officer("2")
+        discord.Fake.reply(403,r#"{"code":50007}"#)
+        assert guest_action(mut db,rest,svc.config,guest_request(opts)?)?.contains("Forward")
+        officer()
+        let list = guest_action(mut db,rest,svc.config,guest_request()?)?
+        assert list.contains("Guild chat on") && !list.contains("(default)")
+        let rev = scalar(mut db,"SELECT rev FROM guest_passes")?
+        assert change_pass(mut db,svc.hall.book,rev,"1",1)?.contains("Extended")
+        svc.hall.peers[2].v3 = true
+        let grant = v3_welcome(mut db,mut svc,2)?[0]
+        assert string(grant,"state") == "guest" && field(grant,"guild_chat").as_bool() == .Some(true) && field(grant,"relay").is_null()
+        let peer = svc.hall.peers[2].clone()
+        let sent = std.time.format_rfc3339(std.sys.Clock.wall())
+        let line = RoomMessage { chat: RoomChat { id: FIRST, source: "guild", guild: .Some(HOME), text: "shared", sent_at: sent } }
+        line.chat.seq = save_message(mut db,"pg_temp",line)?
+        let toggle = signed(svc,"set","guest_chat")
+        let _ = press(mut db,mut svc,toggle)?
+        guest_visit(mut db,mut peer,"pg_temp")?
+        assert can_read_chat(peer,line)
+        svc.config.room.guest_roles = ["45"]
+        svc.hall.directory.members.insert("2",Member { name: "Oak", roles: ["45"] })
+        let role = room_access(mut db,svc,THIRD)?
+        assert role.by_role && !role.guild_chat
+        svc.hall.directory.members.insert("2",Member { name: "Oak", roles: [] })
+        let _ = db.simple_query("UPDATE guest_passes SET expires=now()")?
+        assert !in_room(room_access(mut db,svc,THIRD)?)
+        officer()
+        officer("2")
+        discord.Fake.reply(403,r#"{"code":50007}"#)
+        assert guest_action(mut db,rest,svc.config,guest_request(opts.replace("true","false"))?)?.contains("Forward")
+        let pass = room_access(mut db,svc,THIRD)?
+        assert pass.state == "guest" && !pass.guild_chat && one(svc.hall.book.doc.root,"guest_chat") == "on"
+        let _ = db.simple_query("UPDATE guest_passes SET expires=now()")?
+        let _ = issue_pass(mut db,svc.hall.book,"1","2",1,"Return")?
+        assert room_access(mut db,svc,THIRD)?.guild_chat
+    }
+}
+
+@tag("postgres")
+test "guest sign-in rechecks the pass and Discord membership and guild chat is off until enabled" {
+    provide { crypto.Unaudited, std.sys.Host, tls.Disabled } {
+        let (db, svc) = test_database(guest_setup)?
+        defer { db.close() }
+        let _ = svc.hall.roster.players.remove(THIRD)
+        let denied = command(mut db,mut svc,"link","2","","45")? ?? fail NotFound {}
+        assert denied.body.contains("role")
+        let _ = issue_pass(mut db,svc.hall.book,"1","2",1,"Visit")?
+        let link = command(mut db,mut svc,"link","2","","45")? ?? fail NotFound {}
+        assert link.body.contains("Link Wynncraft")
+        let pick = selection(mut db,"2",THIRD)?
+        let p = sandbox_links()?.pages
+        assert finish_link(mut db,p,.Eligible { pick: pick.clone(), allowed: false, username: "" },"pg_temp",true)?.status == 403
+        let _ = db.simple_query("UPDATE guest_passes SET expires=now()")?
+        assert finish_link(mut db,p,.Eligible { pick: pick.clone(), allowed: false, username: "oak" },"pg_temp",true)?.status == 403
+        let _ = issue_pass(mut db,svc.hall.book,"1","2",7,"New visit")?
+        assert finish_link(mut db,p,.Eligible { pick, allowed: false, username: "oak" },"pg_temp",true)?.status == 200
+        let _ = db.simple_query("ALTER TABLE pg_temp.guest_passes DROP COLUMN guild_chat")?
+        install_guests(mut db,"pg_temp")?
+        let pass = room_access(mut db,svc,THIRD)?
+        assert pass.state == "guest" && !pass.guild_chat && in_room(pass)
+        let toggle = signed(svc,"set","guest_chat")
+        let _ = press(mut db,mut svc,toggle)?
+        assert room_access(mut db,svc,THIRD)?.guild_chat
+        svc.hall.directory.connected = false
+        assert !in_room(room_access(mut db,svc,THIRD)?)
+        svc.hall.directory.connected = true
+        let _ = svc.hall.directory.members.remove("2")
+        assert !in_room(room_access(mut db,svc,THIRD)?)
+        let extra = selection(mut db,"2",FIRST)?
+        assert link_account(mut db,extra)? == 200
+        retire_guests(mut db,svc)?
+        assert room_access(mut db,svc,THIRD)?.state == "member" && guest_until(mut db,"pg_temp","2")?.is_empty()
+        let invite = guest_request(r#"[{"name":"member","value":"2"}]"#)?
+        let job = interaction(mut db,mut svc,invite,.Null)? ?? fail NotFound {}
+        assert job.body.contains("already belongs")
+    }
+}
+
+@tag("postgres")
+test "the day before expiry both sides get one reminder and a closed inbox retries independently" {
+    provide { crypto.Unaudited, std.sys.Host, tls.Disabled, discord.Offline } {
+        let (db, svc) = test_database(guest_setup)?
+        defer { db.close() }
+        let rest = test_bot()?
+        defer rest.close()
+        let alarm = AuditAlarm {}
+        defer release_alarm(move alarm)
+        let _ = issue_pass(mut db,svc.hall.book,"1","2",7,"Visit")?
+        let _ = alarm.at.swap(std.u64.MAX,.AcqRel)
+        guest_reminders(mut db,rest,svc.config,alarm)?
+        assert discord.Fake.requests().is_empty() && alarm.at.load(.Acquire)>tick()+500000000
+        let _ = db.simple_query("UPDATE guest_passes SET remind=now(),expires=now()+interval '1 day'")?
+        discord.Fake.reply(403,r#"{"code":50007}"#)
+        discord.Fake.reply(200,r#"{"type":1,"id":"81","recipients":[{"id":"1"}]}"#)
+        discord.Fake.reply(200,r#"{"id":"65"}"#)
+        guest_reminders(mut db,rest,svc.config,alarm)?
+        let .Json { data } = discord.Fake.requests()[2].body else { fail NotFound {} }
+        assert data.contains("Extend 7d") && data.contains("Let it end")
+        let extend = between(data,"\"custom_id\":\"","\"")
+        let dm = discord.parse_interaction("""
+            {"type":3,"id":"12","token":"fake","application_id":"90","user":{"id":"1"},"message":{"id":"65"},
+             "data":{"custom_id":"$extend"}}
+            """,std.sys.Clock.now())?
+        let job = interaction(mut db,mut svc,dm,.Null)? ?? fail NotFound {}
+        assert job.feature == .Some(.Guests) && job.reply is .Some(.DeferUpdate)
+        let _ = db.simple_query("UPDATE guest_passes SET remind=now()")?
+        discord.Fake.reply(200,r#"{"type":1,"id":"82","recipients":[{"id":"2"}]}"#)
+        discord.Fake.reply(200,r#"{"id":"66"}"#)
+        guest_reminders(mut db,rest,svc.config,alarm)?
+        guest_reminders(mut db,rest,svc.config,alarm)?
+        assert discord.Fake.requests().len() == 5
+        assert scalar(mut db,"SELECT remind IS NULL AND officer_sent AND guest_sent FROM guest_passes")? == "t"
+        officer("1","45")
+        assert guest_action(mut db,rest,svc.config,dm)?.contains("inviter role")
+        officer()
+        assert guest_action(mut db,rest,svc.config,dm)?.contains("Extended")
+        assert scalar(mut db,"SELECT expires BETWEEN now()+interval '6 days' AND now()+interval '7 days' FROM guest_passes")? == "t"
+    }
+}
+@tag("postgres")
+test "only managers set the limit and a new pass cannot be changed by earlier controls" {
+    provide { crypto.Unaudited, std.sys.Host, tls.Disabled, discord.Offline } {
+        let (db, svc) = test_database(guest_setup)?
+        defer { db.close() }
+        let rest = test_bot()?
+        defer rest.close()
+        let id = signed(svc,"set","stay")
+        let modal = press(mut db,mut svc,id)?
+        let submit = string(std.json.Value.parse(modal)?,"custom_id")
+        let form = r#"[{"type":18,"component":{"type":4,"custom_id":"stay","value":"30"}}]"#
+        let _ = press(mut db,mut svc,submit,[],form,"1","0")?
+        let _ = press(mut db,mut svc,submit,[],form.replace("30","3"))?
+        assert one(svc.hall.book.doc.root,"stay") == "7"
+        let _ = press(mut db,mut svc,submit,[],form)?
+        assert one(svc.hall.book.doc.root,"stay") == "30"
+        let opts = r#"[{"name":"member","value":"2"},{"name":"days","value":30},{"name":"reason","value":"Visit"}]"#
+        let invite = guest_request(opts)?
+        officer()
+        discord.Fake.reply(200,r#"{"user":{"id":"2","username":"Oak","bot":true},"roles":[]}"#)
+        assert guest_action(mut db,rest,svc.config,invite)?.contains("another member")
+        officer()
+        officer("2")
+        discord.Fake.reply(200,r#"{"type":1,"id":"82","recipients":[{"id":"2"}]}"#)
+        discord.Fake.reply(200,r#"{"id":"66"}"#)
+        assert guest_action(mut db,rest,svc.config,invite)?.contains("Invited")
+        let first = scalar(mut db,"SELECT rev FROM guest_passes")?
+        assert issue_pass(mut db,svc.hall.book,"1","2",1,"Duplicate")?.is_empty()
+        let _ = db.simple_query("UPDATE guest_passes SET expires=now()")?
+        assert !issue_pass(mut db,svc.hall.book,"1","2",1,"Another visit")?.is_empty()
+        assert change_pass(mut db,svc.hall.book,first,"1",0)?.contains("changed")
+        assert !guest_until(mut db,"pg_temp","2")?.is_empty()
+    }
+}
+
+@tag("postgres")
+test "always let in checks the role at linking and revokes queued room access on role loss" {
+    provide { crypto.Unaudited, std.sys.Host, tls.Disabled, discord.Offline, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let (db, svc) = test_database(guest_setup)?
+        defer { db.close() }
+        let rest = test_bot()?
+        defer rest.close()
+        let cfg = sandbox_links()?
+        let _ = svc.hall.roster.players.remove(SECOND)
+        let roles = signed(svc,"set","always")
+        let page = press(mut db,mut svc,roles,["45"])?
+        assert page.contains("Always let in") && page.contains("Guild chat for these roles")
+        assert !ranked(svc.config.room,["45"])
+        let button = command(mut db,mut svc,"link","2","","45")? ?? fail NotFound {}
+        assert button.body.contains("Link Wynncraft")
+        let task = LinkTask.Check(selection(mut db,"2",SECOND)?)
+        officer("2","43")
+        assert perform_link(rest,cfg.oauth,svc.config.room,task) is .Eligible { allowed: false, .. }
+        officer("2","45")
+        let ok = perform_link(rest,cfg.oauth,svc.config.room,task)
+        assert finish_link(mut db,cfg.pages,ok,"pg_temp",true)?.status == 200
+        assert !in_room(room_access(mut db,svc,SECOND)?)
+        let update = r#"{"guild_id":"60","user":{"id":"2","username":"Oak"},"roles":["45"]}"#
+        amend(mut svc.hall.directory,svc.config.room,"GUILD_MEMBER_UPDATE",std.json.Value.parse(update)?)
+        let toggle = signed(svc,"set","guest_chat")
+        let _ = press(mut db,mut svc,toggle)?
+        svc.hall.peers[1].v3 = true
+        let welcome = v3_welcome(mut db,mut svc,1)?
+        assert welcome.len()==3 && string(welcome[0],"state")=="guest"
+        assert field(welcome[0],"until").is_null() && field(welcome[0],"relay").is_null()
+        assert field(welcome[0],"guild_chat").as_bool()==.Some(false)
+        assert scalar(mut db,"SELECT count(*) FROM guest_passes")?=="0"
+        let share = signed(svc,"set","role_chat")
+        let _ = press(mut db,mut svc,share)?
+        refresh_peer(mut db,mut svc,1)?
+        assert svc.hall.peers[1].access.guild_chat
+        svc.hall.directory.connected = false
+        assert !in_room(room_access(mut db,svc,SECOND)?)
+        svc.hall.directory.connected = true
+        let (poll, bus) = test_bus()?
+        defer close_test_bus(mut poll,move bus)?
+        svc.hall.revisit = false
+        dispatch(mut db,mut svc,bus,audit_event(1,"GUILD_MEMBER_UPDATE",update.replace("\"45\"","")))?
+        assert svc.hall.revisit
+        refresh_peer(mut db,mut svc,1)?
+        let revoked = v3_out(mut svc.hall.peers[1])?
+        assert revoked.len()==1 && string(revoked[0],"state")=="none"
+        amend(mut svc.hall.directory,svc.config.room,"GUILD_MEMBER_UPDATE",std.json.Value.parse(update)?)
+        assert in_room(room_access(mut db,svc,SECOND)?)
+        dispatch(mut db,mut svc,bus,audit_event(2,"GUILD_ROLE_DELETE",r#"{"guild_id":"60","role_id":"45"}"#))?
+        assert !in_room(room_access(mut db,svc,SECOND)?)
+    }
+}
+
+priv fn guest_presence(frame: std.json.Value, expected: Option<bool>) {
+    assert string(frame,"type") == "people" && field(frame,"full").as_bool() == .Some(true)
+    assert !frame.encode().contains("\"world\"")
+    let found = false
+    for user in array(field(frame,"set")) {
+        for a in array(field(user,"accounts")) {
+            let first = string(a,"uuid") == FIRST
+            if first { found = true }
+            if first && expected.is_some() { assert field(a,"online").as_bool() == expected }
+            else { assert a.get_view("online").is_none() }
+        }
+    }
+    assert found
+}
+
+@tag("postgres")
+test "guests see public online status without worlds until they lose the role or sharing is switched off" {
+    provide { crypto.Unaudited, std.sys.Host, tls.Disabled, discord.Offline, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let (db, svc) = test_database(guest_setup)?
+        defer { db.close() }
+        link_room_peers(mut db,svc.hall)?
+        let _ = svc.hall.roster.players.remove(SECOND)
+        let _ = svc.hall.roster.players.remove(THIRD)
+        let player = svc.hall.roster.players.remove(FIRST) ?? fail NotFound {}
+        player.server = .Some("WC1")
+        player.online = .Some(true)
+        svc.hall.roster.players.insert(FIRST.clone(),player.clone())
+        let always = signed(svc,"set","always")
+        let _ = press(mut db,mut svc,always,["45"])?
+        let share = signed(svc,"set","role_chat")
+        let _ = press(mut db,mut svc,share)?
+        svc.hall.directory.members.insert("2",Member { name: "Oak", roles: ["45"] })
+        svc.hall.directory.members.insert("3",Member { name: "Pine", roles: [] })
+        let _ = issue_pass(mut db,svc.hall.book,"1","2",1,"Visit")?
+        let _ = issue_pass(mut db,svc.hall.book,"1","3",1,"Visit",.Some(false))?
+        for i in 0..3 {
+            svc.hall.peers[i].v3 = true
+            room_frame(mut db,mut svc,i,HI3)?
+        }
+        let member = v3_out(mut svc.hall.peers[0])?[1].encode()
+        assert member.contains("WC1") && !member.contains("\"online\"")
+        guest_presence(v3_out(mut svc.hall.peers[1])?[1],.Some(true))
+        guest_presence(v3_out(mut svc.hall.peers[2])?[1],.None)
+        update_people(mut db,mut svc.hall,tick())?
+        let _ = v3_out(mut svc.hall.peers[0])?
+        guest_presence(v3_out(mut svc.hall.peers[1])?[0],.Some(true))
+
+        player.server = .Some("WC2")
+        svc.hall.roster.players.insert(FIRST.clone(),player.clone())
+        update_people(mut db,mut svc.hall,tick())?
+        assert v3_out(mut svc.hall.peers[0])?[0].encode().contains("WC2")
+        assert svc.hall.peers[1].tx.is_empty() && svc.hall.peers[2].tx.is_empty()
+        player.server = .None
+        player.online = .Some(false)
+        svc.hall.roster.players.insert(FIRST.clone(),player.clone())
+        update_people(mut db,mut svc.hall,tick())?
+        guest_presence(v3_out(mut svc.hall.peers[1])?[0],.Some(false))
+        assert svc.hall.peers[2].tx.is_empty()
+        player.online = .Some(true)
+        svc.hall.roster.players.insert(FIRST.clone(),move player)
+        update_people(mut db,mut svc.hall,tick())?
+        assert !svc.hall.peers[1].tx.is_empty()
+
+        let (poll, bus) = test_bus()?
+        defer close_test_bus(mut poll,move bus)?
+        svc.hall.revisit = false
+        let update = r#"{"guild_id":"60","user":{"id":"2","username":"Oak"},"roles":[]}"#
+        dispatch(mut db,mut svc,bus,audit_event(1,"GUILD_MEMBER_UPDATE",update))?
+        assert svc.hall.revisit
+        refresh_room(mut db,mut svc)?
+        let pass = v3_out(mut svc.hall.peers[1])?
+        assert pass.len()==3 && string(pass[0],"state")=="guest" && field(pass[0],"guild_chat").as_bool()==.Some(false)
+        guest_presence(pass[1],.None)
+
+        for enabled in [true,false] {
+            let toggle = signed(svc,"set","guest_chat")
+            let _ = press(mut db,mut svc,toggle)?
+            assert svc.hall.revisit
+            refresh_room(mut db,mut svc)?
+            let changed = v3_out(mut svc.hall.peers[1])?
+            assert field(changed[0],"guild_chat").as_bool() == .Some(enabled)
+            guest_presence(changed[1],if enabled { .Some(true) } else { .None })
+            assert svc.hall.peers[2].tx.is_empty()
+        }
+    }
+}

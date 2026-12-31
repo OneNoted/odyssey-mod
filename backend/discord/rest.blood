@@ -1,0 +1,183 @@
+namespace discord
+
+@derive(Copy, Eq, Show)
+pub enum Method { Get, Post, Put, Patch, Delete }
+
+@derive(Copy, Eq)
+pub enum Repeat { Never, Safe, Nonce, Once }
+
+pub struct File { pub name: str, pub mime: str, pub bytes: Vec<u8> }
+
+pub struct Request {
+    pub method: Method
+    pub path: str
+    pub body: str = ""
+    pub files: Vec<File> = []
+    pub reason: str = ""
+    pub repeat: Repeat = .Safe
+}
+
+pub struct Response { pub status: u16, pub body: str }
+
+pub struct Rest {
+    priv config: Config
+    priv loopback: Option<u16> = .None
+    priv limits: std.sync.Mutex<Limits>
+}
+
+pub fn Rest.new(config: Config) -> Rest {
+    Rest { config: config.clone(), limits: std.sync.Mutex.new(Limits {}) }
+}
+
+pub fn Rest.loopback(guild: Id, application: Id, port: u16) -> Rest {
+    let config = Config {
+        guild, application, intents: Intents.for_bot(false), token: std.Redacted.new("local")
+    }
+    Rest { config, limits: std.sync.Mutex.new(Limits {}), loopback: .Some(port) }
+}
+
+pub service Transport {
+    fn send(req: http.ClientRequest) -> http.ClientResponse fails { http.ClientError }
+}
+
+pub layer Online: Transport needs { http.Client } {
+    fn send(req: http.ClientRequest) -> http.ClientResponse fails { http.ClientError } {
+        http.Client.execute(req)?
+    }
+}
+
+priv fn before_write(e: http.ClientError) -> bool {
+    if e is .Request { kind, .. } {
+        return kind is .Dns { .. } || kind is .Connect { .. } || kind is .Timeout { phase: .Connect }
+    }
+    false
+}
+
+priv fn repeatable(req: Request) -> bool {
+    req.repeat == .Nonce || (req.repeat == .Safe &&
+        (req.method == .Get || req.method == .Put || req.method == .Delete))
+}
+
+priv fn retry_pause(attempt: u64, deadline: u64, sent: bool)
+    needs { std.sys.Clock, std.sys.Random } fails { Error }
+{
+    let wait = (250 + (random_unit() * 250.0).to_u64()) * attempt * MS
+    if std.sys.Clock.now() + wait >= deadline { fail .TooLate { sent } }
+    std.sys.Clock.sleep(std.time.nanos(wait))
+}
+
+priv enum Permit {
+    Wait(u64)
+    Send { bucket: str, ms: u64 }
+}
+
+priv fn acquire(mut limits: Limits, target: Route, bot: bool, deadline: u64, sent: bool)
+    -> Permit needs { std.sys.Clock } fails { Error }
+{
+    if bot && limits.unauthorized { fail .Api { status: 401, code: .None, sent } }
+    if limits.dead.contains(target.major) { fail .Api { status: 404, code: .Some(10015), sent } }
+    let now = std.sys.Clock.now()
+    let ms = deadline.saturating_sub(now) / MS
+    if ms == 0 { fail .TooLate { sent } }
+    let bucket = bucket_key(limits, target)
+    if limits.busy.contains(bucket) { return .Wait(std.num.min(ms, 5) * MS) }
+    let wait = reserve(mut limits, target, now)
+    if wait > 0 {
+        if now + wait >= deadline {
+            if target.interaction || sent { fail .TooLate { sent } }
+            fail .RateLimited { retry_ms: (wait + MS - 1) / MS }
+        }
+        return .Wait(wait)
+    }
+    let _ = limits.busy.insert(bucket.clone())
+    .Send { bucket, ms }
+}
+
+priv fn record(mut limits: Limits, target: Route, bot: bool, response: http.ClientResponse)
+    -> u64 needs { std.sys.Clock }
+{
+    if response.status == 401 && bot { limits.unauthorized = true }
+    if response.status == 404 && !bot && !target.interaction && api_code(response) == .Some(10015) {
+        let _ = limits.dead.insert(target.major.clone())
+    }
+    observe(mut limits, target, response, std.sys.Clock.now())
+}
+
+priv fn api_code(res: http.ClientResponse) -> Option<u64> {
+    let error = std.json.Value.parse_bytes(res.body) ?? std.json.Value.Null
+    field(error, "code").as_u64()
+}
+
+priv fn execute(r: Rest, req: Request, bot: bool, expires: Option<u64>) -> Response
+    needs { Transport, std.sys.Clock, std.sys.Random } fails { Error }
+{
+    let start = std.sys.Clock.now()
+    let deadline = std.num.min(start + 30_000 * MS, expires ?? std.u64.MAX)
+    if start >= deadline { fail .TooLate { sent: false } }
+    let target = route(req.method, req.path, expires.is_some())?
+    let wire = prepare(r, req, target, bot)?
+    let sent = false
+    let failures: u64 = 0
+    let refusals: u64 = 0
+    loop {
+        let permit = r.limits.with { mut limits => try acquire(mut limits, target, bot, deadline, sent) }?
+        let (bucket, ms) = match permit {
+            .Wait(wait) => {
+                std.sys.Clock.sleep(std.time.nanos(wait))
+                continue
+            }
+            .Send { bucket, ms } => (bucket, ms)
+        }
+        wire.timeout = http.ClientTimeout { total_ms: ms, connect_ms: std.num.min(ms, 10_000) }
+        let result = try Transport.send(wire)
+        let delay = r.limits.with { mut limits =>
+            let _ = limits.busy.remove(bucket)
+            if result is .Ok(response) { record(mut limits, target, bot, response) } else { 0u64 }
+        }
+        let res = match result {
+            .Ok(response) => response
+            .Err(e) => {
+                let prior = before_write(e)
+                sent = sent || !prior
+                failures += 1
+                if req.repeat == .Once || failures >= 3 || (!prior && !repeatable(req)) || e is .Request { kind: .Tls { .. }, .. } {
+                    fail Error.Network { sent }
+                }
+                retry_pause(failures, deadline, sent)?
+                continue
+            }
+        }
+        if res.status == 429 {
+            refusals += 1
+            if req.repeat == .Once || refusals >= 5 {
+                if sent { fail .Network { sent } }
+                fail .RateLimited { retry_ms: delay }
+            }
+            continue
+        }
+        if res.status >= 200 && res.status < 300 {
+            return Response { status: res.status, body: std.text.from_utf8(res.body) ?? fail Error.Network { sent: true } }
+        }
+        if res.status == 404 && req.method == .Delete && sent { return Response { status: 204, body: "" } }
+        if res.status == 408 || res.status >= 500 {
+            sent = true
+            failures += 1
+            if failures < 3 && repeatable(req) {
+                retry_pause(failures, deadline, sent)?
+                continue
+            }
+        }
+        fail .Api { status: res.status, code: api_code(res), sent: true }
+    }
+}
+
+pub fn Rest.call(r: Rest, req: Request) -> Response
+    needs { Transport, std.sys.Clock, std.sys.Random } fails { Error }
+{
+    if req.path.starts_with("/interactions/") || req.path.starts_with("/webhooks/") { fail .Malformed }
+    execute(r, req, true, .None)?
+}
+
+pub fn Rest.close(move r: Rest) {
+    let _ = r.limits.into_inner()
+}

@@ -1,0 +1,37 @@
+key = "ridge-watch"
+guild = "60"
+bot = "90"
+channel = "82"
+alerts = "83"
+accent = 4227216
+title = "# Ridge watch"
+intro = "Join the watch."
+description = "{defense} defend\n{attack} attack\n{alerts} follow {channel}"
+
+[[choices]]
+key = "access"
+role = "42"
+label = "Join"
+views = ["83"]
+action = "AddOnly"
+
+[[choices]]
+key = "defense"
+role = "45"
+label = "Defend"
+views = []
+action = "Toggle"
+
+[[choices]]
+key = "attack"
+role = "46"
+label = "Attack"
+views = []
+action = "Toggle"
+
+[[choices]]
+key = "alerts"
+role = "47"
+label = "Alerts"
+views = []
+action = "Toggle"

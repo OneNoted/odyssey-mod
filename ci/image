@@ -1,0 +1,89 @@
+set -euo pipefail
+
+inputs() {
+    local private='[/\\](home|Users)[/\\][[:alnum:]_.-]+[/\\]|-----BEGIN ([A-Z0-9]+ )*PRIVATE KEY-----|[A-Za-z0-9_-]{20,30}\.[A-Za-z0-9_-]{6,7}\.[A-Za-z0-9_-]{25,}|mfa\.[A-Za-z0-9_-]{60,}'
+    if git grep -lE "$private" HEAD --; then
+        echo "Remove private keys, Discord tokens or home paths" >&2
+        exit 1
+    else
+        [[ $? == 1 ]] || exit 1
+    fi
+    if git ls-files --error-unmatch '*.py[co]' 2>/dev/null; then echo "Remove compiled Python files" >&2; exit 1; fi
+    if [[ -n $BEFORE ]] && git cat-file -e "$BEFORE^{commit}" 2>/dev/null; then
+        git diff --quiet "$BEFORE" HEAD -- mod ci .github/workflows/ci.yml ':!**/*.md' || echo "signin=true" >> "$GITHUB_OUTPUT"
+        git diff --quiet "$BEFORE" HEAD -- backend protocol branding.toml mise.toml \
+            Dockerfile .dockerignore compose.yaml .env.example .github/workflows/ci.yml ci/image ':!**/*.md' && exit 0
+        [[ $? == 1 ]] || exit 1
+    fi
+    tree=$(git rev-parse 'HEAD^{tree}')
+    printf 'tree=%s\nsignin=true\n' "$tree" >> "$GITHUB_OUTPUT"
+}
+
+select_run() {
+    local repo="repos/$GITHUB_REPOSITORY" head run
+    head=$(gh api "$repo/commits/$GITHUB_SHA/pulls" --jq \
+        ".[] | select(.merge_commit_sha == \"$GITHUB_SHA\" and .merged_at and .head.repo.full_name == \"$GITHUB_REPOSITORY\") | .head.sha")
+    [[ $head =~ ^[0-9a-f]{40}$ ]] || return 0
+    run=$(gh api "$repo/actions/workflows/ci.yml/runs?event=pull_request&status=success&head_sha=$head" --jq \
+        ".workflow_runs | map(select(.head_repository.full_name == \"$GITHUB_REPOSITORY\")) | first | .id // empty")
+    [[ $run =~ ^[0-9]+$ ]] || return 0
+    local match
+    [[ $(gh api "$repo/actions/runs/$run/jobs?filter=latest&per_page=100" --jq \
+        '[.jobs[] | select(.name == "verify") | .conclusion] == ["success"]') == true ]] || return 0
+    match=$(gh api "$repo/actions/runs/$run/artifacts" | jq -rc --arg prefix "hall-$tree-" '
+        [.artifacts[] | select(.expired == false and (.name | startswith($prefix))) |
+         select(.name | ltrimstr($prefix) | test("^[0-9]+$"))] | max_by(.id) | .id // empty')
+    if [[ $match =~ ^[0-9]+$ ]]; then
+        printf 'run=%s\nartifact=%s\n' "$run" "$match" >> "$GITHUB_OUTPUT"
+    fi
+}
+
+compiler() {
+    local home="$RUNNER_TEMP/toolchain"
+    sh backend/install-blood.sh "$home"
+    echo "$home" >> "$GITHUB_PATH"
+    (cd backend && "$home/blood" pkg fetch)
+}
+
+database() {
+    local net=(-p 127.0.0.1:55481:5432)
+    if [[ ${1:-} == none ]]; then net=(--network none); fi
+    docker rm -f db >/dev/null 2>&1 || true
+    docker run -d --name db "${net[@]}" -e POSTGRES_USER=hall -e POSTGRES_HOST_AUTH_METHOD=trust \
+        postgres:18.7-trixie@sha256:07315615d76e42127d2030b527f049d8a0af49e64f2b6fe6fcde26f9ce4bf786
+    timeout 30 bash -c 'until docker exec db pg_isready -h 127.0.0.1 -U hall; do sleep 0.3; done'
+}
+
+smoke() {
+    if [[ ! -e .env ]]; then install -m 600 .env.example .env; fi
+    POSTGRES_PASSWORD=fixture docker compose config --format json |
+        jq -e '.networks.default.ipam.config[0].gateway as $ip | $ip != null and .services.hall.environment.HALL_TRUSTED_PROXIES == $ip'
+    POSTGRES_PASSWORD=fixture HALL_IMAGE=hall:smoke docker compose config --quiet
+    docker build --build-arg HALL_BINARY=prebuilt --build-arg "HALL_TREE=$(git rev-parse 'HEAD^{tree}')" \
+        --label "org.opencontainers.image.revision=$(git rev-parse 'HEAD^{tree}')" \
+        --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" -t hall:smoke .
+    docker exec -d db psql -U hall -d postgres -c 'SELECT pg_advisory_lock(7633174703761304684); SELECT pg_sleep(60)'
+    timeout 10 bash -c 'until docker exec db psql -U hall -d postgres -Atc "SELECT pg_try_advisory_lock(7633174703761304684)" | grep -qx f; do sleep 0.1; done'
+    local service=(--network container:db -e HALL_GUILD=10 -e HALL_CHANNEL=20 -e HALL_ROLES=30 \
+        -e HALL_APPLICATION=40 -e HALL_ECO_CHANNEL=50 -e HALL_TOKEN=synthetic \
+        -e DATABASE_URL=postgres://hall@127.0.0.1/postgres?sslmode=disable hall:smoke)
+    local tree
+    tree=$(git rev-parse 'HEAD^{tree}')
+    timeout 10 docker run --rm "${service[@]}" check 2>&1 | grep -Fx "{\"event\":\"check_ok\",\"tree\":\"$tree\"}"
+    docker run -d --name hall "${service[@]}"
+    docker exec db timeout 10 bash -ec '
+        until exec 3<>/dev/tcp/127.0.0.1/8080; do sleep 0.1; done
+        printf "GET /health/live HTTP/1.1\r\nHost: localhost\r\n\r\n" >&3
+        grep -q "^HTTP/1.1 200 " <&3
+    ' || { docker logs hall; exit 1; }
+    docker save -o hall.tar hall:smoke
+}
+
+case "$1" in
+    inputs) if [[ $GITHUB_EVENT_NAME == push ]]; then BEFORE=; fi; inputs ;;
+    select) inputs; select_run ;;
+    database) database "${2:-}" ;;
+    compiler) compiler ;;
+    smoke) smoke ;;
+    *) exit 2 ;;
+esac

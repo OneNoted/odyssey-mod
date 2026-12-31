@@ -1,0 +1,102 @@
+namespace hall
+
+@derive(std.Json)
+priv struct AnswerPost { id: Option<str> = .None, started: str, key: str }
+
+priv fn app_post_job(key: str, channel: str, since: i64) -> BotJob {
+    let n = std.num.min(key.len(),25)
+    BotJob { key: key.clone(), channel: channel.clone(), nonce: key[..n].clone(), attempt: 1, since_ms: since,
+        marker: std.num.max(1,std.hash.crc32(key).to_u64() & 0x7fffffff) }
+}
+
+priv fn marked_card(body: str, marker: u64) -> str {
+    let items = body.split_once("\"components\":[{") ?? return ""
+    "${items.before}\"components\":[{\"id\":$marker,${items.after}"
+}
+
+priv fn edit_application_post(rest: discord.Rest, channel: str, message: str, body: str) -> bool
+    needs { discord.Transport, std.sys.Clock, std.sys.Random } fails { discord.Error } {
+    let edit = discord.Request { method: .Patch, path: "/channels/$channel/messages/$message", body: body.clone() }
+    let result = try rest.call(edit)
+    if result is .Err(.Api { status: 403, code: .Some(50083), .. }) {
+        let _ = rest.call(discord.Request { method: .Patch, path: "/channels/$channel", body: r#"{"archived":false}"# })?
+        result = try rest.call(edit)
+    }
+    match result {
+        .Ok(_) => true,
+        .Err(.Api { status: 404, code: .Some(10008), .. }) => false,
+        .Err(e) => fail e,
+    }
+}
+
+priv fn application_post(rest: discord.Rest, bot: str, job: BotJob, existing: Option<str>, body: str) -> str
+    needs { discord.Transport, std.sys.Clock, std.sys.Random } fails { discord.Error } {
+    let data = marked_card(body,job.marker)
+    if data.is_empty() { fail .Malformed }
+    let saved = existing.clone()
+    let post = job.clone()
+    if saved.is_none() && job.since_ms > 0 {
+        match find_bot_post(rest,bot,job,tick()+110000) {
+            .Delivered(id) => saved = .Some(id.clone()),
+            .Absent => (),
+            _ => fail discord.Error.Network { sent: true },
+        }
+        post.since_ms = 0
+    }
+    if saved is .Some(id) && edit_application_post(rest,job.channel,id,data)? { return id.clone() }
+    match send_bot(rest,bot,post,BotMessage { body: data }) {
+        .Delivered(id) => id.clone(),
+        .Rejected => fail discord.Error.Malformed,
+        _ => fail discord.Error.Network { sent: true },
+    }
+}
+
+priv fn delete_post(rest: discord.Rest, channel: str, id: str)
+    needs { discord.Transport, std.sys.Clock, std.sys.Random } fails { discord.Error } {
+    let path = "/channels/$channel/messages/$id"
+    match try rest.call(discord.Request { method: .Delete, path }) {
+        .Ok(_) | .Err(.Api { status: 404, code: .Some(10008), .. }) | .Err(.Api { status: 404, code: .Some(10003), .. }) => (),
+        .Err(e) => fail e,
+    }
+}
+
+priv fn write_pages(mut db: pg.Conn, id: str, private: bool, posts: Vec<AnswerPost>)
+    needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+    let column = if private { "applicant_answer_posts" } else { "answer_posts" }
+    let _ = rows(mut db,"UPDATE applications SET $column=$2::jsonb WHERE id=$1::uuid",[id.clone(),std.json.encode(posts)])?
+}
+
+priv fn answer_posts(mut db: pg.Conn, rest: discord.Rest, bot: str, a: GuildApplication, thread: str, private: bool, pages: Vec<str>)
+    needs { std.sys.Net, std.sys.Poll, discord.Transport, std.sys.Clock, std.sys.Random, tls.Tls } fails { pg.Error, discord.Error } {
+    let posts = if private { a.applicant_answer_posts.clone() } else { a.answer_posts.clone() }
+    if !posts.is_empty() && posts[posts.len()-1].id.is_none() {
+        let pending = posts.pop() ?? fail discord.Error.Malformed
+        let since = (std.time.parse_rfc3339(pending.started) ?? fail discord.Error.Malformed).ns/1000000
+        let job = app_post_job(pending.key,thread,since)
+        match find_bot_post(rest,bot,job,tick()+110000) {
+            .Delivered(id) => { pending.id = .Some(id.clone())
+                posts.push(pending) },
+            .Absent => (),
+            _ => fail discord.Error.Network { sent: true },
+        }
+        write_pages(mut db,a.id,private,posts)?
+    }
+    for n in 0..pages.len() {
+        let key = application_key(a.id,"answers:$thread:$n:${pages[n]}",0)
+        if n == posts.len() {
+            posts.push(AnswerPost { key: key.clone(), started: std.time.format_rfc3339(std.sys.Clock.wall()) })
+            write_pages(mut db,a.id,private,posts)?
+        } else if posts[n].key == key { continue }
+        let job = app_post_job(key,thread,0)
+        let body = application_card([discord.Component.text(pages[n])],application_color(a))
+        let id = application_post(rest,bot,job,posts[n].id,body)?
+        posts[n].id = .Some(id)
+        posts[n].key = key.clone()
+        write_pages(mut db,a.id,private,posts)?
+    }
+    while posts.len() > pages.len() {
+        let old = posts.pop() ?? fail discord.Error.Malformed
+        if old.id is .Some(id) { delete_post(rest,thread,id)? }
+        write_pages(mut db,a.id,private,posts)?
+    }
+}

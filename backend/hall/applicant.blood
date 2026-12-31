@@ -1,0 +1,160 @@
+namespace hall
+
+priv const FORM_CHANGED: str = "Your application changed. Reopen it to see the latest answers."
+priv const FORM_CLOSED: str = "Applications just closed. Your answers are saved."
+
+priv fn save_pick(mut db: pg.Conn, a: GuildApplication, i: discord.Interaction, index: u64) -> discord.Reply
+    needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+    let answers = a.input_answers.clone() ?? a.answers.clone()
+    let at: u64 = 0
+    for page in a.form.pages {
+        for q in page.questions {
+            at += 1
+            if at-1 != index || !dropdown(q) || !visible(q,answers) { continue }
+            let picks = a.input_picks.clone()
+            let last = std.num.parse_u64(picks.get(q.key) ?? "") ?? 0
+            if last >= (std.num.parse_u64(i.id.text()) ?? 0) { return choice_card(a,answers,true) }
+            let value = pick_answer(q,i.values)
+            if value is .Some(answer) {
+                if !accepts(q,answer) { return applicant_note("Choose an option from the list.") }
+                answers.insert(q.key.clone(),answer.clone())
+            } else if !q.required { let _ = answers.remove(q.key) }
+            else { return applicant_note("Please choose an option.") }
+            picks.insert(q.key.clone(),i.id.text())
+            let _ = check_answers(a.form,mut answers)
+            save_choices(mut db,a,answers,picks)?
+            let data = "{\"key\":${std.json.encode(q.key)},\"answered\":${value.is_some()},\"editing\":${a.state == "submitted"}}"
+            application_event(mut db,a,"question_answered",data,a.discord_user_id,i.id.text())?
+            return choice_card(a,answers,true)
+        }
+    }
+    applicant_note(FORM_CHANGED)
+}
+
+priv fn open_application(mut db: pg.Conn, a: GuildApplication, op: str, interaction: str) -> discord.Reply
+    needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+    if !single_popup(a.form) { return applicant_note("Ask a manager to update this form in /settings.") }
+    let answers = a.input_answers.clone() ?? a.answers.clone()
+    let write = op == "write" || op == "rewrite"
+    for p in a.form.pages {
+        for q in p.questions {
+            if dropdown(q) && ((!write && op != "fix") || (visible(q,answers) && q.required && !answers.contains(q.key))) {
+                return choice_card(a,answers,write)
+            }
+        }
+    }
+    let edit = a.state == "submitted"
+    let mode = if edit { if write { "revise" } else { "amend" } } else { if write { "send" } else { "direct" } }
+    let modal = application_modal(a,mode)
+    if modal is .Modal { .. } {
+        application_event(mut db,a,"popup_opened","{\"editing\":$edit}",a.discord_user_id,interaction)?
+    }
+    modal
+}
+
+priv fn save_popup(mut db: pg.Conn, a: GuildApplication, i: discord.Interaction, mode: str, index: u64, open: bool, guild: str) -> discord.Reply
+    needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+    let edit = mode == "amend" || mode == "revise"
+    let update = mode == "send" || mode == "revise"
+    if (mode != "send" && mode != "direct" && !edit) || !single_popup(a.form)
+        || a.state != (if edit { "submitted" } else { "draft" }) { return applicant_note(FORM_CHANGED) }
+    let fields = popup_fields(i.components) ?? return applicant_note(FORM_CHANGED)
+    let stale = a.input_revision != index
+    if stale && edit && a.input_answers.is_none() { return applicant_note(FORM_CHANGED) }
+    let answers = a.input_answers.clone() ?? a.answers.clone()
+    let keys: Vec<str> = []
+    for page in a.form.pages {
+        for q in page.questions {
+            if dropdown(q) { continue }
+            let .Some(input) = fields.remove(q.key) else {
+                if stale || !visible(q,answers) { continue }
+                return applicant_note(FORM_CHANGED)
+            }
+            let answer = read_field(q,input) ?? return applicant_note("Please check “${q.label}”.")
+            if answer is .Some(v) {
+                answers.insert(q.key.clone(),v.clone())
+            } else { let _ = answers.remove(q.key) }
+            if answer.is_some() { keys.push(q.key.clone()) }
+        }
+    }
+    if !fields.is_empty() { return applicant_note(FORM_CHANGED) }
+    let problem = check_answers(a.form,mut answers)
+    keys.retain { key => answers.contains(key) }
+    let data = "{\"keys\":${std.json.encode(keys)},\"editing\":$edit,\"stale\":$stale}"
+    application_event(mut db,a,"popup_submitted",data,a.discord_user_id,i.id.text())?
+    let _ = rows(mut db,"""
+        INSERT INTO application_events(application_id,kind,actor_id,data)
+        SELECT $1::uuid,'question_answered',$2,jsonb_build_object('key',key,'editing',$3::bool,'answered',true)
+        FROM jsonb_array_elements_text($4::jsonb) key
+        """,[a.id.clone(),a.discord_user_id.clone(),"$edit",std.json.encode(keys)])?
+    if stale && edit { problem = "Your choices changed. Check them before saving." }
+    if !open && !edit { problem = FORM_CLOSED }
+    if !problem.is_empty() {
+        save_choices(mut db,a,answers,a.input_picks)?
+        if update { return choice_card(a,answers,true,problem) }
+        return applicant_prompt(a,problem,[applicant_button(a,if edit { "edit" } else { "next" },"Fix answers",1)])
+    }
+    save_application(mut db,a,answers,keys,!edit,i.id.text())?
+    if edit { return applicant_note("Answers updated ✓",update) }
+    let latest = a.clone()
+    latest.state = "submitted"
+    application_progress(latest,guild,update)
+}
+
+priv fn apply_control(mut db: pg.Conn, i: discord.Interaction, guild: str, tracks: Map<str,Track>) -> discord.Reply
+    needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+    let parts = i.custom_id.split(":")
+    if parts.len() < 3 || parts.len() > 4 || parts[0] != "odyssey_apply" { return applicant_note(FORM_CHANGED) }
+    let op = parts[1]
+    let actor = i.user.text()
+    let channel = i.channel ?? return applicant_note(FORM_CHANGED)
+    let index = if parts.len() == 4 { std.num.parse_u64(parts[3]) ?? return applicant_note(FORM_CHANGED) } else { 0u64 }
+    let settings = std.json.Value.parse(scalar(mut db,"SELECT document FROM application_settings FOR SHARE")?) ?? return applicant_note(FORM_CHANGED)
+    let id = parts[2].clone()
+    if op == "start" {
+        if i.kind != 3 || !tracks.contains(id) || channel.text() != string(field(settings,"channels"),"apply_channel")
+            || !accepting(settings,id) { return applicant_note("Applications are closed here right now.") }
+        id = start_application(mut db,id,actor,settings)?
+    }
+    let a = application(mut db,id,tracks)? ?? return applicant_note(FORM_CHANGED)
+    if i.kind == 3 && (op == "answers" || op == "read") && (a.discord_user_id == actor || a.staff_channel_id == .Some(channel.text())) {
+        return read_answers(a,index,op == "read")
+    }
+    if a.discord_user_id != actor { return applicant_note("Only the applicant can do that.") }
+    let open = accepting(settings,a.track)
+    if i.kind == 5 {
+        let seen = scalar(mut db,"SELECT 1 FROM application_events WHERE application_id=$1::uuid AND data->>'interaction'=$2 LIMIT 1",
+            [id.clone(),i.id.text()])?
+        if !seen.is_empty() { return application_progress(a,guild) }
+        return save_popup(mut db,a,i,op,index,open,guild)?
+    }
+    let draft = a.state == "draft"
+    let editing = a.state == "submitted"
+    if op == "thread" || (op == "start" && !draft) { return application_progress(a,guild,op == "thread") }
+    if op == "cancel" { return applicant_note("Your application is still open.",true) }
+    if (draft || editing || a.state == "queued") && op == "withdraw" {
+        return applicant_prompt(a,"Withdraw your **${a.route.name}** application?",
+            [applicant_button(a,"confirm","Withdraw",4),applicant_button(a,"cancel","Keep it")])
+    }
+    if (draft || editing || a.state == "queued") && op == "confirm" {
+        let _ = rows(mut db,"UPDATE applications SET state='withdrawn',lane=NULL,withdrawn_at=now(),updated_at=now(),revision=revision+1 WHERE id=$1::uuid",[id])?
+        application_event(mut db,a,"withdrawn","{}",actor,i.id.text())?
+        return applicant_note("Application withdrawn.",true)
+    }
+    if (draft && op == "pick") || (editing && op == "repick") { return save_pick(mut db,a,i,index)? }
+    if draft && !open { return applicant_note(FORM_CLOSED) }
+    if (draft && (op == "start" || op == "next" || op == "write")) ||
+        (editing && (op == "edit" || op == "fix" || op == "rewrite")) {
+        if draft && !single_popup(a.form) && !upgrade_draft(mut db,mut a,settings)? { return applicant_note(FORM_CHANGED) }
+        return open_application(mut db,a,op,i.id.text())?
+    }
+    applicant_note(FORM_CHANGED)
+}
+
+priv fn application_reply(mut db: pg.Conn, i: discord.Interaction, guild: str, tracks: Map<str,Track>) -> discord.Reply
+    needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+    db.tx { mut tx =>
+        let _ = tx.simple_query("SET LOCAL lock_timeout='500ms'; SET LOCAL statement_timeout='1000ms'")?
+        apply_control(mut tx,i,guild,tracks)?
+    }?
+}

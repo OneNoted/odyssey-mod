@@ -1,0 +1,261 @@
+namespace hall
+
+priv fn audit_event(seq: u64, kind: str, data: str = "{}") -> discord.Event {
+    .Dispatch { kind: kind.clone(), seq, data: data.clone(), arrived_ns: 0 }
+}
+
+@tag("postgres")
+test "ignored dispatches coalesce without false gaps, raw tokens or losing the chat probe" {
+    provide { crypto.Unaudited, std.sys.Host, tls.Disabled } {
+        let db = local_database()?
+        defer { db.close() }
+        let journal = audit_lab(mut db)?
+        let q = AuditBus {}
+        defer release_audit(move q)
+        let at = std.sys.Clock.wall().ns/1000000
+        audit_tick(q,"80",1)
+        let _ = audit_capture(q,audit_event(1,"READY",r#"{"session_id":"private"}"#),at)
+        let _ = audit_capture(q,audit_event(2,"TYPING_START"),at)
+        let _ = audit_capture(q,audit_event(3,"PRESENCE_UPDATE"),at)
+        assert audit_capture(q,audit_event(4,"INTERACTION_CREATE",r#"{"token":"private"}"#),at)
+        assert audit_capture(q,audit_event(5,"MESSAGE_CREATE",sample_note("21")?.encode()),at)
+        assert audit_capture(q,audit_event(6,"MESSAGE_CREATE",r#"{"channel_id":"88"}"#),at,"88")
+        assert !audit_capture(q,audit_event(7,"MESSAGE_CREATE",sample_note("22","82")?.encode()),at)
+        let frames: Vec<AuditFrame> = []
+        audit_drain(q,mut frames,at)
+        assert frames.len() == 4 && frames[1].first == 2 && frames[1].seq == 5
+        for f in frames {
+            assert !f.data.contains("private")
+            assert audit_ingest(mut db,journal,f)?
+        }
+        assert scalar(mut db,"SELECT seq FROM pg_temp.audit_cursor")? == "7"
+        assert audit_due(mut db,"pg_temp",1)? == std.u64.MAX
+        let _ = audit_capture(q,audit_event(9,"TYPING_START"),at)
+        let _ = audit_capture(q,audit_event(10,"PRESENCE_UPDATE"),at)
+        let _ = audit_capture(q,audit_event(11,"RESUMED"),at)
+        frames.clear()
+        audit_drain(q,mut frames,at)
+        for f in frames { assert audit_ingest(mut db,journal,f)? }
+        assert scalar(mut db,"SELECT count(*) FROM pg_temp.audit_pending WHERE fact->>'source'='GAP'")? == "1"
+        assert scalar(mut db,"SELECT seq FROM pg_temp.audit_cursor")? == "11"
+    }
+}
+
+test "chat receives single and bulk bridge deletions while audit keeps both channels" {
+    let q = AuditBus {}
+    defer release_audit(move q)
+    audit_tick(q,"80",1)
+    assert audit_capture(q,audit_event(1,"MESSAGE_DELETE",r#"{"channel_id":"80","id":"21"}"#),1)
+    assert audit_capture(q,audit_event(2,"MESSAGE_DELETE_BULK",r#"{"channel_id":"80","ids":["22","23"]}"#),1)
+    assert !audit_capture(q,audit_event(3,"MESSAGE_DELETE",r#"{"channel_id":"88","id":"24"}"#),1,"88")
+    assert !audit_capture(q,audit_event(4,"MESSAGE_DELETE_BULK",r#"{"channel_id":"88","ids":["25","26"]}"#),1)
+    assert q.inbox.len() == 4
+}
+
+test "audit overflow is bounded, coalesces one loss notice and never stops chat" {
+    let q = AuditBus {}
+    defer release_audit(move q)
+    audit_tick(q,"80",1)
+    for n in 1u64..701 { assert !audit_capture(q,audit_event(n,"MESSAGE_REACTION_ADD"),1) }
+    assert q.inbox.len() == 512 && q.lost.load(.Acquire) == 700
+    assert audit_capture(q,audit_event(701,"MESSAGE_CREATE",r#"{"channel_id":"80"}"#),1)
+    let frames: Vec<AuditFrame> = []
+    for _ in 0..4 {
+        frames.clear()
+        audit_drain(q,mut frames,1)
+    }
+    assert frames.len() == 129 && frames[128].kind == "OVERFLOW" && frames[128].seq == 701
+    assert q.bytes.load(.Acquire) == 0 && q.lost.load(.Acquire) == 0
+    assert !audit_capture(q,audit_event(702,"MESSAGE_REACTION_REMOVE"),1)
+    frames.clear()
+    audit_drain(q,mut frames,1)
+    assert frames.len() == 1 && frames[0].first == 702
+    assert !audit_capture(q,audit_event(703,"GUILD_MEMBER_ADD"),1,"",true)
+    assert q.inbox.len() == 1 && q.refresh_members.load(.Acquire)
+    assert !audit_capture(q,audit_event(704,"TYPING_START"),1)
+    assert audit_capture(q,audit_event(705,"INTERACTION_CREATE"),1)
+}
+
+@tag("postgres")
+test "empty workers disarm, a pending fact wakes settlement and a single receipt disarms delivery" {
+    provide { crypto.Unaudited, std.sys.Host, tls.Disabled, discord.Offline, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let db = local_database()?
+        defer { db.close() }
+        let journal = audit_lab(mut db)?
+        let q = AuditBus {}
+        defer release_audit(move q)
+        let rest = test_bot()?
+        defer rest.close()
+        let state = AuditState {}
+        let at = std.sys.Clock.wall().ns/1000000
+        audit_tick(q,"80",1)
+        assert q.store.wake.try_recv().is_ok()
+        assert q.posts.wake.try_recv().is_ok()
+        assert q.files.wake.try_recv().is_ok()
+        assert q.recovery.wake.try_recv().is_ok()
+        audit_pass(mut db,mut state,mut journal,q,rest,.Store)?
+        audit_pass(mut db,mut state,mut journal,q,rest,.Files)?
+        audit_pass(mut db,mut state,mut journal,q,rest,.Posts)?
+        audit_tick(q,"80",tick()+60000)
+        assert q.store.wake.try_recv().is_err()
+        assert q.posts.wake.try_recv().is_err()
+        assert q.files.wake.try_recv().is_err()
+        assert q.recovery.wake.try_recv().is_err()
+        assert !audit_capture(q,audit_event(1,"MESSAGE_REACTION_ADD",r#"{"guild_id":"60","channel_id":"80","message_id":"20","user_id":"22","emoji":{"name":"🌲"}}"#),at)
+        audit_tick(q,"80",tick())
+        assert q.store.wake.try_recv().is_ok()
+        audit_pass(mut db,mut state,mut journal,q,rest,.Store)?
+        assert state.settle < tick()+1600 && state.settle > tick()
+        let _ = db.simple_query("UPDATE pg_temp.audit_pending SET queued=now()-interval '5 seconds'")?
+        state.settle = 0
+        audit_pass(mut db,mut state,mut journal,q,rest,.Store)?
+        assert state.settle == std.u64.MAX
+        audit_tick(q,"80",tick())
+        assert q.posts.wake.try_recv().is_ok()
+        discord.Fake.reply(200,r#"{"id":"555"}"#)
+        audit_pass(mut db,mut state,mut journal,q,rest,.Posts)?
+        assert scalar(mut db,"SELECT discord_message_id FROM audit_log_events")? == "555"
+        assert q.posts.at.load(.Acquire) == std.u64.MAX
+    }
+}
+
+@tag("postgres")
+test "recovery checks counts once, ignores the old baseline, backfills recent history and compares invite uses" {
+    provide { crypto.Unaudited, std.sys.Host, tls.Disabled, discord.Offline } {
+        let db = local_database()?
+        defer { db.close() }
+        let journal = audit_lab(mut db)?
+        let q = AuditBus {}
+        defer release_audit(move q)
+        let rest = test_bot()?
+        defer rest.close()
+        let state = AuditRecovery {}
+        let at = std.sys.Clock.wall().ns/1000000
+        let old = since_id(at-60000)
+        let id = since_id(at+1000)
+        let first = """
+            {"audit_log_entries":[{"id":"$old","action_type":1,"user_id":"23"},
+              {"id":"$id","action_type":72,"target_id":"52","user_id":"99","options":{"channel_id":"80","count":"1"},"reason":"first"}]}
+            """
+        discord.Fake.reply(200,first)
+        audit_poll(mut db,rest,journal,mut state,at,q)?
+        discord.Fake.reply(200,first)
+        audit_poll(mut db,rest,journal,mut state,at,q)?
+        discord.Fake.reply(200,first.replace(r#""count":"1""#,r#""count":"2""#))
+        audit_poll(mut db,rest,journal,mut state,at+8000,q)?
+        assert scalar(mut db,"SELECT count(*) FROM pg_temp.audit_pending")? == "2"
+        assert scalar(mut db,"SELECT fact->>'reason' FROM pg_temp.audit_pending ORDER BY id DESC LIMIT 1")? == ""
+        discord.Fake.reply(200,r#"[{"code":"gate","uses":1,"inviter":{"id":"55"}}]"#)
+        audit_invites(mut db,rest,journal,mut state)?
+        audit_queue(mut db,journal,AuditFact { at, source: "GUILD_MEMBER_ADD", target: "52" })?
+        discord.Fake.reply(200,r#"[{"code":"gate","uses":2,"inviter":{"id":"55"}}]"#)
+        audit_invites(mut db,rest,journal,mut state)?
+        assert scalar(mut db,"SELECT fact::text FROM pg_temp.audit_pending ORDER BY id DESC LIMIT 1")?.contains("Likely invite")
+        let guild = std.json.Value.parse(r#"{"channels":[{"id":"80","type":0}],"threads":[{"id":"87","parent_id":"81","type":11}]}"#)?
+        audit_sources(mut db,journal,guild)?
+        let stamp = std.time.format_rfc3339(std.sys.Clock.wall())
+        let fresh = sample_note("20")?.encode().replace("2026-10-12T12:00:00Z",stamp)
+        discord.Fake.reply(200,"[$fresh,${sample_note("21")?.encode().replace("2026-10-12","2020-10-12")}]")
+        audit_history(mut db,rest,mut journal,at,q)?
+        audit_history(mut db,rest,mut journal,at,q)?
+        assert scalar(mut db,"SELECT message_id FROM audit_message_cache")? == "20"
+        assert discord.Fake.requests().len() == 6
+        assert audit_blocked(journal,"87",true)
+    }
+}
+
+test "the first earlier audit deadline wakes Poll and later requests stay quiet" {
+    provide { std.sys.Host, tls.Disabled } {
+        let poll = std.sys.Poll.open()?
+        defer std.sys.Poll.close(mut poll)?
+        let wake = poll.waker(std.sys.Token { raw: 0 })?
+        defer wake.release()
+        let q = audit_alarms(wake)
+        defer release_audit(move q)
+        assert audit_deadline(q) == 0
+        audit_tick(q,"80",1)
+        assert audit_deadline(q) == std.u64.MAX
+        arm_audit(q.files,5000)
+        assert audit_deadline(q) == 5000 && wake.signal_count() == 1
+        arm_audit(q.files,6000)
+        arm_audit(q.files,5000)
+        assert wake.signal_count() == 1
+        arm_audit(q.recovery,2000)
+        assert audit_deadline(q) == 2000
+        audit_tick(q,"80",2000)
+        assert audit_deadline(q) == 5000
+        audit_tick(q,"80",5000)
+        assert audit_deadline(q) == std.u64.MAX
+        assert !audit_capture(q,audit_event(1,"MESSAGE_REACTION_ADD"),1)
+        assert audit_deadline(q) == 0
+    }
+}
+
+@tag("postgres")
+test "Hall can sleep until the audit deadline even during catchup and a long burst" {
+    provide { crypto.Unaudited, std.sys.Host, tls.Disabled } {
+        let db = local_database()?
+        defer { db.close() }
+        let journal = audit_lab(mut db)?
+        let _ = db.simple_query("""
+            INSERT INTO pg_temp.audit_pending(fact,queued)
+            SELECT '{}'::jsonb,now()-interval '2 seconds' FROM generate_series(1,512);
+            INSERT INTO pg_temp.audit_pending(fact) VALUES ('{}')
+            """)?
+        let next = audit_due(mut db,journal.ns,0)?
+        assert next > 500 && next <= 1500
+        let poll = std.sys.Poll.open()?
+        defer std.sys.Poll.close(mut poll)?
+        let wake = poll.waker(std.sys.Token { raw: 0 })?
+        let bus = Bus { audit: audit_alarms(wake), wake: move wake }
+        defer release_bus(move bus)
+        let svc = sandbox_service()?
+        svc.config.features = [.Audit]
+        svc.live.catchup = true
+        svc.hall.directory.connected = false
+        let due = Timers { roster: std.u64.MAX, presentation: std.u64.MAX, cleanup: std.u64.MAX, heartbeat: std.u64.MAX }
+        let sockets: Vec<Socket> = []
+        provide { std.sim.SimClockStore, std.sim.SimClock } {
+            work(mut db,mut svc,mut due,bus,mut sockets)?
+            assert deadline(svc,due,tick()) == std.u64.MAX
+            assert bus.audit.posts.wake.try_recv().is_ok()
+            arm_audit(bus.audit.posts,5000)
+            work(mut db,mut svc,mut due,bus,mut sockets)?
+            assert deadline(svc,due,tick()) == 5000 && bus.audit.posts.wake.try_recv().is_err()
+            std.sys.Clock.sleep(std.time.seconds(5))
+            work(mut db,mut svc,mut due,bus,mut sockets)?
+            assert deadline(svc,due,tick()) == std.u64.MAX && bus.audit.posts.wake.try_recv().is_ok()
+        }
+    }
+}
+
+@tag("postgres")
+test "a restarted store filters the first attachment under a synced thread even after history ran" {
+    provide { crypto.Unaudited, std.sys.Host, tls.Disabled, discord.Offline, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let db = local_database()?
+        defer { db.close() }
+        let log = audit_lab(mut db)?
+        let q = AuditBus {}
+        defer release_audit(move q)
+        let rest = test_bot()?
+        defer rest.close()
+        let _ = rows(mut db,"INSERT INTO audit_log_settings(guild_id,ignored_channel_ids) VALUES('60','{82}')")?
+        let at = std.sys.Clock.wall().ns/1000000
+        let first = AuditState {}
+        let _ = audit_capture(q,audit_event(1,"GUILD_CREATE",r#"{"id":"60","threads":[{"id":"83","type":11,"parent_id":"82"}]}"#),at)
+        let _ = audit_capture(q,audit_event(2,"THREAD_LIST_SYNC",r#"{"guild_id":"60","threads":[{"id":"84","parent_id":"82"}]}"#),at)
+        audit_pass(mut db,mut first,mut log,q,rest,.Store)?
+        audit_history(mut db,rest,mut log,at,q)?
+        assert scalar(mut db,"SELECT count(*) FROM pg_temp.audit_context WHERE body ? 'ready'")? == "0"
+        let cold = AuditLog { guild: "60", channel: "81", bot: "90", ns: "pg_temp" }
+        let second = AuditState {}
+        let _ = audit_capture(q,audit_event(3,"MESSAGE_CREATE",sample_note("21","83")?.encode()),at)
+        let _ = audit_capture(q,audit_event(4,"MESSAGE_CREATE",sample_note("22","84")?.encode()),at)
+        let _ = audit_capture(q,audit_event(5,"MESSAGE_UPDATE",sample_note("23","84")?.encode()),at)
+        audit_pass(mut db,mut second,mut cold,q,rest,.Store)?
+        assert scalar(mut db,"SELECT seq FROM pg_temp.audit_cursor")? == "5"
+        assert scalar(mut db,"SELECT count(*) FROM audit_message_cache")? == "0"
+        assert scalar(mut db,"SELECT count(*) FROM pg_temp.audit_downloads")? == "0"
+        assert scalar(mut db,"SELECT count(*) FROM pg_temp.audit_pending")? == "0"
+    }
+}

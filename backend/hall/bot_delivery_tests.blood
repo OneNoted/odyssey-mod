@@ -1,0 +1,128 @@
+namespace hall
+
+priv fn audit_fixture(mut db: pg.Conn) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error, std.sys.IoError, Malformed } {
+    let path = if std.sys.Fs.exists("hall/audit_test.sql")? { "hall/audit_test.sql" } else { "audit_test.sql" }
+    let _ = db.simple_query(std.sys.Fs.read_text(path)?)?
+    install_audit(mut db,AuditLog { guild: "60", channel: "81", bot: "90", ns: "pg_temp" })?
+}
+
+priv fn pending_audit(mut db: pg.Conn, payload: str) needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+    let _ = rows(mut db,"""
+        INSERT INTO audit_log_events(category,event_type,summary,occurred_at,payload)
+        VALUES ('members','member_joined','Joined',now()-interval '1 minute',$1::jsonb)
+        """,[payload.clone()])?
+}
+
+@tag("postgres")
+test "the audit lane fences stale leases and reads back a crash after a successful post" {
+    provide { crypto.Unaudited, std.sys.Host, tls.Disabled, discord.Offline, AuditQueue("81","pg_temp") } {
+        let db = local_database()?
+        defer { db.close() }
+        audit_fixture(mut db)?
+        let rest = test_bot()?
+        defer rest.close()
+        for _ in 0..2 { pending_audit(mut db,r#"{"card":{"title":"Member joined","color":50,"timestamp":"2026-01-02T00:00:00Z"}}"#)? }
+        let .Some(first) = BotQueue.claim(mut db,120)? else { fail NotFound {} }
+        assert BotQueue.claim(mut db,120)?.is_none()
+        discord.Fake.push(.Accept)
+        assert send_bot(rest,"90",first,BotQueue.render(mut db,first)?) is .Delivered("1")
+        let _ = rows(mut db,"UPDATE audit_log_events SET lease_until=now() WHERE event_id=1")?
+        let .Some(next) = BotQueue.claim(mut db,120)? else { fail NotFound {} }
+        assert next.key == first.key && next.nonce == first.nonce && next.attempt == 2
+        BotQueue.record(mut db,first,.Rejected)?
+        discord.Fake.reply(200,r#"[{"id":"3","author":{"id":"91"},"channel_id":"81","nonce":"audit-1"},{"id":"1","author":{"id":"90"},"channel_id":"81","embeds":[{"footer":{"text":"Event #1"}}]}]"#)
+        let result = send_bot(rest,"90",next,BotQueue.render(mut db,next)?)
+        assert result is .Delivered("1") && discord.Fake.accepted() == 1
+        BotQueue.record(mut db,next,result)?
+        assert scalar(mut db,"SELECT discord_message_id FROM audit_log_events WHERE event_id=1")? == "1"
+        discord.Fake.push(.Accept)
+        assert deliver_bot(mut db,rest,"90")?
+        assert !deliver_bot(mut db,rest,"90")?
+    }
+}
+
+priv layer NoticeQueue: BotQueue needs { std.sys.Net, std.sys.Poll, tls.Tls } {
+    fn claim(mut db: pg.Conn, lease_seconds: u64) -> Option<BotJob> fails { pg.Error } {
+        let n = scalar(mut db,"UPDATE notices SET lease=$1 WHERE lease=0 RETURNING id",["$lease_seconds"])?
+        if n.is_empty() { return .None }
+        .Some(BotJob { key: n.clone(), channel: "82", nonce: "notice-$n", attempt: 1, since_ms: 0 })
+    }
+    fn render(mut db: pg.Conn, job: BotJob) -> BotMessage {
+        let _ = db
+        BotMessage { body: "{\"content\":\"Notice ${job.key}\"}" }
+    }
+    fn record(mut db: pg.Conn, job: BotJob, result: BotResult) fails { pg.Error } {
+        if result is .Delivered(id) {
+            let _ = rows(mut db,"UPDATE notices SET receipt=$1 WHERE id=$2",[id.clone(),job.key.clone()])?
+        }
+    }
+}
+
+@tag("postgres")
+test "a second adapter uses enforced nonces and shares the REST limiter with other lanes" {
+    provide { crypto.Unaudited, std.sys.Host, tls.Disabled, discord.Offline, NoticeQueue } {
+        let db = local_database()?
+        defer { db.close() }
+        let _ = db.simple_query("CREATE TEMP TABLE notices(id int,lease int,receipt text); INSERT INTO notices VALUES(3,0,NULL)")?
+        let rest = test_bot()?
+        defer rest.close()
+        discord.Fake.push(.RateLimited { global: true, retry_after_ms: 5 })
+        discord.Fake.push(.LostResponse)
+        discord.Fake.push(.Accept)
+        assert deliver_bot(mut db,rest,"90")?
+        assert scalar(mut db,"SELECT receipt FROM notices WHERE lease=120")? == "1"
+        assert discord.Fake.accepted() == 1
+        let sent = discord.Fake.requests()
+        assert sent.len() == 3
+        let .Json { data } = sent[2].body else { fail NotFound {} }
+        let msg = std.json.Value.parse(data)?
+        assert string(msg,"nonce") == "notice-3" && field(msg,"enforce_nonce").as_bool() == .Some(true)
+        assert field(field(msg,"allowed_mentions"),"parse").encode() == "[]"
+    }
+}
+
+test "an uncertain attempt never resends on failed history or a partial marker match" {
+    provide { std.sys.Host, tls.Disabled, discord.Offline } {
+        let rest = test_bot()?
+        defer rest.close()
+        let job = BotJob { key: "9", nonce: "post-9", channel: "81", attempt: 3, since_ms: 1, marker: 8, proof: "group9" }
+        let msg = BotMessage { body: "{}" }
+        discord.Fake.reply(403,"{}")
+        assert send_bot(rest,"90",job,msg) is .Unknown(20)
+        assert send_bot(rest,"90",job,msg,tick()) is .Unknown(20)
+        discord.Fake.reply(200,r#"[{"id":"4","channel_id":"81","author":{"id":"90"},"components":[{"id":8}]},{"id":"3","channel_id":"81","author":{"id":"90"},"components":[{"id":8,"custom_id":"group9"}]}]"#)
+        assert send_bot(rest,"90",job,msg) is .Delivered("3")
+        assert discord.Fake.requests().len() == 2
+        discord.Fake.reply(200,"[]")
+        discord.Fake.push(.Accept)
+        assert send_bot(rest,"90",job,msg) is .Delivered("1")
+    }
+}
+
+@tag("postgres")
+test "original payload aliases, file fallback, backoff and terminal cleanup survive handover" {
+    provide { crypto.Unaudited, std.sys.Host, tls.Disabled, discord.Offline, AuditQueue("81","pg_temp") } {
+        let db = local_database()?
+        defer { db.close() }
+        audit_fixture(mut db)?
+        let rest = test_bot()?
+        defer rest.close()
+        pending_audit(mut db,r#"{"embed":{"title":"File deleted","footer":"Message 12","image_url":"attachment://sun.png"},"preserved_attachment_ids":["33"],"attachment":{"filename":"message.txt","content":"Hi"}}"#)?
+        let _ = rows(mut db,"INSERT INTO audit_attachment_cache(attachment_id,message_id,channel_id,filename,size_bytes,data) VALUES('33','12','8','sun.png',2,decode('abcd','hex'))")?
+        let .Some(job) = BotQueue.claim(mut db,120)? else { fail NotFound {} }
+        let message = BotQueue.render(mut db,job)?
+        assert message.files.len() == 2 && message.files[1].bytes.len() == 2
+        assert message.body.contains("attachment://sun.png") && !message.without_files.contains("attachment://")
+        BotQueue.record(mut db,job,.Retry(45))?
+        assert BotQueue.claim(mut db,120)?.is_none()
+        assert scalar(mut db,"SELECT count(*) FROM audit_attachment_cache")? == "1"
+        let _ = rows(mut db,"UPDATE audit_log_events SET next_attempt_at=now()")?
+        discord.Fake.reply(200,"[]")
+        discord.Fake.reply(413,"{}")
+        discord.Fake.push(.Accept)
+        assert deliver_bot(mut db,rest,"90")?
+        assert scalar(mut db,"SELECT count(*) FROM audit_attachment_cache")? == "0"
+        assert scalar(mut db,"SELECT delivery_state FROM audit_log_events")? == "delivered"
+        assert discord.Fake.requests().len() == 3
+    }
+}

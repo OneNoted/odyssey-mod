@@ -1,0 +1,113 @@
+namespace hall
+
+priv fn guest_command() -> Command {
+    Command { name: "guest", action: .Feature(.Guests), description: "List passes or invite a server member", options: """
+        [{"type":6,"name":"member","description":"Who to invite"},
+         {"type":4,"name":"days","description":"How long to stay","choices":[{"name":"1 day","value":1},{"name":"7 days","value":7},{"name":"30 days","value":30}]},
+         {"type":3,"name":"reason","description":"Reason visible to inviters","min_length":1,"max_length":120},
+         {"type":5,"name":"guild-chat","description":"Also sees guild chat. Leave blank to follow the server setting."}]
+        """ }
+}
+
+priv fn guest_request_job(mut db: pg.Conn, svc: Service, i: discord.Interaction, roles: Vec<str>) -> ResponseJob
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { pg.Error } {
+    let hosts = values(svc.hall.book.doc.root,"hosts")
+    if roles.find_index({ role => hosts.contains(role) && role != svc.config.room.guild }).is_none() {
+        return ResponseJob { interaction: i.clone(), body: content("You need a guest inviter role.") }
+    }
+    let opts = command_options(i) ?? return guest_job(i)
+    let person = (opts.get("member") ?? .Null).as_str() ?? return guest_job(i)
+    if tick() < svc.hall.roster.until {
+        for row in rows(mut db,"SELECT minecraft_uuid FROM linked_accounts WHERE discord_user_id=$1",[person])? {
+            if svc.hall.roster.players.contains(row[0]) {
+                return ResponseJob { interaction: i.clone(), body: content("This member already belongs to a home guild.") }
+            }
+        }
+    }
+    guest_job(i)
+}
+
+priv fn guest_job(i: discord.Interaction) -> ResponseJob {
+    let reply: discord.Reply = if i.kind == 3 { .DeferUpdate } else { .Defer { ephemeral: true } }
+    ResponseJob { interaction: i.clone(), feature: .Some(.Guests), reply: .Some(reply) }
+}
+
+priv fn guest_button(cid: discord.Cid, action: str, label: str, style: u64 = 2) -> discord.Component {
+    discord.Component.button(cid.seal(1,"guest",action) ?? "",label,style,false)
+}
+
+priv fn guest_controls(text: str, controls: Vec<discord.Component>) -> str {
+    let components = discord.components(controls) ?? return prune_result("Run /guest again.")
+    "{\"content\":${std.json.encode(text)},\"allowed_mentions\":$NO_PINGS,\"components\":$components}"
+}
+
+priv fn guest_list(mut db: pg.Conn, book: Book, cid: discord.Cid, page: u64) -> str
+    needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+    let ns = book.space
+    let passes = rows(mut db,"""
+        SELECT rev,person,officer,reason,extract(epoch FROM expires)::bigint,guild_chat FROM $ns.guest_passes
+        WHERE expires>now() ORDER BY expires,rev LIMIT 4 OFFSET $1
+        """,["${page*3}"])?
+    let text = "**Guest passes**"
+    if passes.is_empty() { text.push("\nNo active passes on this page.") }
+    let controls: Vec<discord.Component> = []
+    let max = std.num.parse_u64(one(book.doc.root,"stay")) ?? 0
+    for n in 0..std.num.min(3u64,passes.len()) {
+        let row = passes[n]
+        let pos = n+1
+        let officer = if row[2].is_empty() { "Deleted user" } else { "<@${row[2]}>" }
+        let chat = if pass_chat(book.doc.root,row[5]) { "Guild chat on" } else { "Guild chat off" }
+        if row[5].is_empty() { chat.push(" (default)") }
+        text.push("\n$pos. <@${row[1]}> until <t:${row[4]}:f> · $officer · $chat\n${row[3]}")
+        let actions: Vec<discord.Component> = []
+        for days in [1u64,7u64,30u64] {
+            if days <= max { actions.push(guest_button(cid,"$days/${row[0]}","$pos · Extend ${days}d")) }
+        }
+        actions.push(guest_button(cid,"0/${row[0]}","$pos · End now",4))
+        controls.push(discord.Component.row(actions))
+    }
+    let nav: Vec<discord.Component> = []
+    if page > 0 { nav.push(guest_button(cid,"page/${page-1}","Previous")) }
+    if passes.len() > 3 { nav.push(guest_button(cid,"page/${page+1}","Next")) }
+    if !nav.is_empty() { controls.push(discord.Component.row(nav)) }
+    if controls.is_empty() { return prune_result(text) }
+    guest_controls(text,controls)
+}
+
+priv fn guest_action(mut db: pg.Conn, rest: discord.Rest, cfg: Config, i: discord.Interaction) -> str
+    needs { std.sys.Net, std.sys.Poll, discord.Transport, std.sys.Clock, std.sys.Random, tls.Tls } fails { pg.Error } {
+    let actor = i.user.text()
+    let book = load_book(mut db,cfg)?
+    let bad = prune_result("Run /guest to list passes, or choose a member, length and reason.")
+    let cid = private_controls(cfg,actor) ?? return bad
+    let max = std.num.parse_u64(one(book.doc.root,"stay")) ?? 0
+    if !guest_allowed(rest,cfg.room,actor,book.doc.root) { return prune_result("You need a guest inviter role.") }
+    if i.kind == 3 {
+        let .Some((1,"guest",value)) = cid.open(i.custom_id) else { return bad }
+        let action = value.split_once("/") ?? return bad
+        let n = std.num.parse_u64(action.after) ?? return bad
+        if action.before == "page" && n <= 1000000 { return guest_list(mut db,book,cid,n)? }
+        if action.before == "keep" { return prune_result("The pass will expire as scheduled.") }
+        let days = std.num.parse_u64(action.before) ?? return bad
+        if !(days is 0 | 1 | 7 | 30) || days > max { return bad }
+        return prune_result(change_pass(mut db,book,action.after,actor,days)?)
+    }
+    let opts = command_options(i) ?? return bad
+    if opts.is_empty() { return guest_list(mut db,book,cid,0)? }
+    let who = (opts.get("member") ?? .Null).as_str() ?? return bad
+    let days = (opts.get("days") ?? .Null).as_u64() ?? return bad
+    let reason = ((opts.get("reason") ?? .Null).as_str() ?? "").trim()
+    let chat: Option<bool> = if opts.get_view("guild-chat") is .Some(choice) {
+        .Some(choice.as_bool() ?? return bad)
+    } else { .None }
+    let count = if chat.is_some() { 4u64 } else { 3u64 }
+    if opts.len() != count || !(days is 1 | 7 | 30) || !safe_text(reason,120) { return bad }
+    if days > max { return prune_result("Choose a stay of at most $max days.") }
+    if actor == who || !guest_member(rest,cfg.room,who) { return prune_result("Pick another member of this Discord server.") }
+    let pass = issue_pass(mut db,book,actor,who,days,reason,chat)?
+    if pass.is_empty() { return prune_result("A pass already exists or settings changed. Run /guest to check.") }
+    let download = if cfg.download.is_empty() { "" } else { "\nDownload the mod from <${cfg.download}>." }
+    let invite = "You’re a guest in ${cfg.brand} until <t:${pass[1]}:f>.$download\nRun /link in the server, then sign in at Wynncraft and choose your main account. Your own guild’s chat stays private."
+    if !direct_message(rest,who,"invite${pass[0]}",content(invite)) { return prune_result("I couldn’t send a DM. Forward this to <@$who>.\n\n$invite") }
+    prune_result("Invited <@$who> until <t:${pass[1]}:f>.")
+}

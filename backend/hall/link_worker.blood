@@ -1,0 +1,53 @@
+namespace hall
+
+@derive(std.Json)
+priv struct GuildMember { user: DiscordUser, roles: Vec<str>, pending: bool = false }
+@derive(std.Json)
+priv struct DiscordUser { id: str, username: str, bot: bool = false }
+
+priv fn lookup_recipient(rest: discord.Rest, room: Room, person: str) -> Option<GuildMember>
+    needs { discord.Transport, std.sys.Clock, std.sys.Random } {
+    let path = "/guilds/${room.guild}/members/$person"
+    let res = match try rest.call(discord.Request { method: .Get, path }) {
+        .Ok(data) => data.clone(),
+        .Err(.Api { status: 404, code: .Some(10007), .. }) =>
+            return .Some(GuildMember { user: DiscordUser { id: person.clone(), username: "" }, roles: [] }),
+        .Err(_) => return .None,
+    }
+    let m = std.json.decode<GuildMember>(res.body) ?? return .None
+    if m.user.id == person { .Some(m) } else { .None }
+}
+
+priv fn perform_link(rest: discord.Rest, cfg: OAuth, room: Room, task: LinkTask, lab: Option<u16> = .None) -> LinkResult
+    needs { http.Client, discord.Transport, std.sys.Clock, std.sys.Random } {
+    match task {
+        .Exchange { attempt, code, key } => {
+            let api = if lab is .Some(port) { "http://127.0.0.1:$port/v3/oauth" } else { WYNN }
+            let profiles = exchange(cfg,code.expose().to_owned(),key.expose().to_owned(),api) ?? return .Unavailable
+            .Profiles { attempt: attempt.clone(), profiles }
+        },
+        .Lookup(options) => {
+            let m = lookup_recipient(rest,room,options.person) ?? return .Unavailable
+            .Named { options: options.clone(), username: handle(m.user.username) }
+        },
+        .Check(pick) => {
+            let m = lookup_recipient(rest,room,pick.person) ?? return .Unavailable
+            .Eligible { pick: pick.clone(), allowed: ranked(room,m.roles) || guest_role(room,m.roles), username: handle(m.user.username) }
+        },
+    }
+}
+
+priv fn verify_identity(rest: discord.Rest, config: Config, proof: Proof, deadline: u64 = std.u64.MAX) -> Update
+    needs { http.Client, discord.Transport, std.sys.Clock, std.sys.Random } {
+    match proof {
+        .Minecraft { number, username, server, v3 } => .Login { number, v3, result: try verify(username,server,config.lab) },
+        .Link { number, task } => {
+            let budget = if task is .Exchange { .. } { 8000u64 } else { 30000u64 }
+            let result = if tick()+budget+1000 < deadline && config.links is .Some(cfg) {
+                perform_link(rest,cfg.oauth,config.room,task,config.lab)
+            } else { LinkResult.Unavailable }
+            if result is .Unavailable && !(task is .Exchange { .. }) { result = .RetrySelection }
+            .Link { number, result, roles: link_roles(config.room) }
+        },
+    }
+}

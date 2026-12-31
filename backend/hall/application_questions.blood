@@ -1,0 +1,225 @@
+namespace hall
+
+priv fn form_drafts(mut db: pg.Conn) -> Map<str,std.json.Value> needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+    let source = scalar(mut db,"SELECT coalesce(jsonb_object_agg(track,to_jsonb(d)-'track'),'{}') FROM application_form_drafts d")?
+    std.json.decode<Map<str,std.json.Value>>(source) ?? fail .Codec("question drafts")
+}
+
+priv fn select_version(s: std.json.Value, track: str, version: u64) -> std.json.Value fails { pg.Error } {
+    let tracks = field(s,"tracks")
+    let next = with_key(field(tracks,track),"form_version","$version")?
+    with_key(s,"tracks",with_key(tracks,track,next.encode())?.encode())?
+}
+
+priv fn save_forms(mut db: pg.Conn, doc: Document, publish: str, actor: str) needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+    if !publish.is_empty() {
+        let version = number(field(field(doc.applications ?? fail .Codec("application settings"),"tracks"),publish),"form_version")
+        let inserted = scalar(mut db,"""
+            INSERT INTO application_forms(track,version,definition,created_by)
+            SELECT track,$2::integer,definition,$3 FROM application_form_drafts WHERE track=$1 RETURNING version
+            """,[publish.clone(),"$version",actor.clone()])?
+        if inserted.is_empty() { fail .Codec("missing draft") }
+    }
+    let _ = rows(mut db,"""
+        WITH next AS (SELECT key AS track,(value->>'base_version')::integer AS base_version,value->'definition' AS definition FROM jsonb_each($1::jsonb)),
+        removed AS (DELETE FROM application_form_drafts WHERE track NOT IN (SELECT track FROM next))
+        INSERT INTO application_form_drafts SELECT * FROM next
+        ON CONFLICT(track) DO UPDATE SET definition=excluded.definition,base_version=excluded.base_version
+        WHERE (application_form_drafts.base_version,application_form_drafts.definition) IS DISTINCT FROM (excluded.base_version,excluded.definition)
+        """,[std.json.encode(doc.forms)])?
+}
+
+priv fn question_type(q: Question) -> str {
+    if q.kind.contains("short_text") { "Short text" } else if q.kind.contains("paragraph") { "Paragraph" }
+    else if q.kind.contains("single_choice") { "Single choice" } else { "Multiple choice" }
+}
+
+priv fn question_fields(arg: str, q: Option<Question>) -> ApplicationGroup {
+    let lines: Vec<str> = []
+    if q is .Some(item) { for opt in spec(item).options { lines.push("${opt.value} | ${opt.label}") } }
+    let kinds: Vec<discord.Choice> = []
+    for name in ["Short text","Paragraph","Single choice","Multiple choice"] { kinds.push(discord.Choice { value: name.clone(),label: name.clone() }) }
+    ApplicationGroup { id: arg.clone(), title: if q.is_none() { "Add question" } else { "Edit question" }, fields: [
+        app_field("label","Question",.Aliases,literal(if q is .Some(item) { item.label.clone() } else { "" }),"",45),
+        app_field("description","Help text",.Aliases,literal(if q is .Some(item) { item.description ?? "" } else { "" }),"",100),
+        app_field("kind","Answer type",.Choice,literal(if q is .Some(item) { question_type(item) } else { "Short text" }),"",1,kinds),
+        app_field("options","Choices",.Aliases,literal(std.text.join(lines,"\n")),"One per line. Keep the value before | when renaming a choice.",4000),
+        app_field("required","Required",.Switch,literal(if q is .Some(item) && !item.required { "false" } else { "true" }))] }
+}
+
+priv fn edit_question(v: Values, old: Option<Question>, revision: u64) -> Option<Question> {
+    let required = one(v,"required")=="true"
+    let kind = one(v,"kind")
+    let q = old.clone() ?? Question { key: "question_$revision",label: "",description: .None,required,kind: Map.new(),condition: .None }
+    q.label = one(v,"label")
+    q.description = optional_text(one(v,"description"))
+    q.required = required
+    if q.label.is_empty() || (q.key=="ign" && (!required || kind!="Short text")) { return .None }
+    if kind=="Short text" || kind=="Paragraph" {
+        if old.is_none() || question_type(q)!=kind {
+            q.kind.clear()
+            q.kind.insert(if kind=="Short text" { "short_text" } else { "paragraph" },QuestionSpec { max: 4000,placeholder: .None })
+        }
+    } else {
+        let options: Vec<discord.Choice> = []
+        let lines = one(v,"options")
+        for line in lines.split("\n") {
+            if line.trim().is_empty() { continue }
+            let pair = (try line.split_once("|")).ok()
+            let label = if pair is .Some(p) { p.after.trim() } else { line.trim() }
+            let value = if pair is .Some(p) { p.before.trim() } else { "option_${revision}_${options.len()}" }
+            let desc: Option<str> = .None
+            if old is .Some(item) {
+                for opt in spec(item).options {
+                    if opt.label==label && pair.is_none() { value=opt.value.clone() }
+                    if opt.value==value { desc=opt.description.clone() }
+                }
+            }
+            if value.is_empty() || value.len()>100 || label.is_empty() || label.char_count()>100 || options.find_index({ opt => opt.value==value }).is_some() { return .None }
+            for c in value.chars() { if !(c>=97 && c<=122) && !(c>=48 && c<=57) && c!=95 && c!=45 && c!=43 { return .None } }
+            options.push(discord.Choice { label,value,description: desc })
+        }
+        let multi = kind=="Multiple choice"
+        if options.is_empty() || options.len()>(if multi { 10 } else { 25 }) { return .None }
+        let rules = if old.is_some() && question_type(q)==kind { spec(q) }
+            else { QuestionSpec { max: options.len(),style: "select",placeholder: .None } }
+        if multi && rules.max==rules.options.len() { rules.max=options.len() }
+        rules.max=if multi { std.num.min(options.len(),rules.max) } else { 1 }
+        if rules.min>rules.max || (required && rules.min==0) { return .None }
+        if options.len()<2 || options.len()>10 { rules.style="select" }
+        rules.options=move options
+        q.kind.clear()
+        q.kind.insert(if multi { "multi_choice" } else { "single_choice" },rules)
+    }
+    .Some(q)
+}
+
+priv fn questions(mut db: pg.Conn, mut svc: Service, p: Panel, i: discord.Interaction, arg: str, action: str) -> discord.Reply
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { pg.Error } {
+    let path = arg.split(":")
+    let track = if path.len()>1 { path[1].clone() } else { svc.config.tracks.keys_view()[0].clone() }
+    let brand = svc.config.tracks.get_view(track) ?? return applicant_note(FORM_CHANGED)
+    let doc = svc.hall.book.doc.clone()
+    let s = doc.applications ?? return applicant_note(FORM_CHANGED)
+    let version = number(field(field(s,"tracks"),track),"form_version")
+    let rows = rows(mut db,"""
+        SELECT version,definition,(SELECT max(version)+1 FROM application_forms WHERE track=$1)
+        FROM application_forms WHERE track=$1 AND ($2::int=0 OR version=$2::int) ORDER BY version DESC LIMIT 1
+        """,[track.clone(),"$version"])?
+    if rows.is_empty() { return applicant_note(FORM_CHANGED) }
+    let live = std.num.parse_u64(rows[0][0]) ?? fail .Codec("edition")
+    let draft = doc.forms.get(track) ?? .Null
+    let staged = !draft.is_null() && number(draft,"base_version")==live
+    let published = path[0]=="published" || path[0]=="inspect"
+    let form = std.json.decode<Form>(if staged && !published { field(draft,"definition").encode() } else { rows[0][1].clone() }) ?? fail .Codec("questions")
+    if !valid_form(form) { return applicant_note(FORM_CHANGED) }
+    let list: Vec<Question> = []
+    for page in form.pages { for q in page.questions { list.push(q.clone()) } }
+    let op = path[0].clone()
+    let at = if path.len()>2 { path[path.len()-1].clone() } else { i.values.get_cloned(0) ?? "0" }
+    let index = std.num.parse_u64(at) ?? (list.find_index({ q => hash(q.key)[0..24]==at }) ?? 0)
+    if index>=list.len() || (action=="legacy" && op=="edit" && hash(list[index].key)[0..24]!=at) { return applicant_note(FORM_CHANGED) }
+    let notice = ""
+    if action=="legacy" && op!="add" && op!="edit" { op="form" }
+    if op=="add" || op=="edit" {
+        let old: Option<Question> = if op=="edit" { .Some(list[index].clone()) } else { .None }
+        let group = question_fields("$op:$track:$index",old)
+        if i.kind==3 { return app_modal(p,group) }
+        let v = Values {}
+        let error = app_values(svc,group,i,mut v)
+        let updated = edit_question(v,old,p.revision)
+        if !error.is_empty() || updated.is_none() {
+            if error.is_empty() { error="Check your choices. Keep the Minecraft username as required short text." }
+            svc.drafts.insert(i.user.text(),Draft { revision: p.revision, index: p.index, key: "question:${group.id}", inputs: v, expires: tick()+900000 })
+            return .Update { body: screen(svc,p,"applications","⚠ $error",false,true) }
+        }
+        let q = updated ?? return applicant_note(FORM_CHANGED)
+        if old.is_none() {
+            index=list.len()
+            list.push(q)
+        } else { list[index]=q }
+    } else if op=="up" && index>0 {
+        list.swap(index,index-1)
+        index-=1
+    } else if op=="down" && index+1<list.len() {
+        list.swap(index,index+1)
+        index+=1
+    } else if op=="remove" && list[index].key!="ign" {
+        let _ = list.try_remove(index)
+        index=std.num.min(index,list.len().saturating_sub(1))
+    } else if (op!="publish" && op!="discard") || !staged {
+        return question_view(svc,p,track,list,index,live,staged,published,op,"")
+    }
+    let publish = ""
+    if op!="discard" {
+        for item in list {
+            if item.condition is .Some(c) && list.find_index({ parent => parent.key==c.question && parent.condition.is_none() &&
+                    spec(parent).options.find_index({ o => o.value==c.value }).is_some() }).is_none() {
+                return applicant_note("Another question uses this choice. Keep its value or remove the follow-up first.")
+            }
+        }
+    }
+    if op=="publish" || op=="discard" {
+        let _ = doc.forms.remove(track)
+        notice = "Draft discarded"
+        if op=="publish" {
+            if !single_popup(form) { return applicant_note("Use up to five written answers and twelve dropdowns, with one written question always visible.") }
+            let next = std.num.parse_u64(rows[0][2]) ?? fail .Codec("version")
+            doc.applications = .Some(select_version(s,track,next)?)
+            publish = track.clone()
+            notice = "Published version $next"
+        }
+    } else {
+        let pages: Vec<FormPage> = []
+        for n in 0..list.len() {
+            if n%5==0 { pages.push(FormPage { title: if n/5<form.pages.len() { form.pages[n/5].title.clone() } else { "Page ${n/5+1}" },questions: [] }) }
+            pages[n/5].questions.push(list[n].clone())
+        }
+        let next = Form { pages }
+        if !valid_form(next) || list.len()>25 { return applicant_note("Keep between one and 25 questions in the draft.") }
+        doc.forms.insert(track.clone(),std.json.Value.parse("{\"base_version\":$live,\"definition\":${std.json.encode(next)}}") ?? fail .Codec("draft"))
+        notice = "Draft saved"
+    }
+    let body = save_settings(mut db,mut svc,p,i,doc,"applications",false,"${brand.name}  ·  $notice",publish)?
+    if op=="discard" || op=="publish" || svc.hall.book.revision!=p.revision+1 || std.json.encode(svc.hall.book.doc.forms)!=std.json.encode(doc.forms) { return .Update { body } }
+    let panel = p.clone()
+    panel.revision+=1
+    question_view(svc,panel,track,list,index,live,true,false,"form",notice)
+}
+
+priv fn question_view(svc: Service, p: Panel, track: str, list: Vec<Question>, index: u64, live: u64, draft: bool, published: bool, op: str, notice: str) -> discord.Reply {
+    let q = list[index]
+    let name = (svc.config.tracks.get_view(track) ?? return applicant_note(FORM_CHANGED)).name.clone()
+    let state = if draft && !published { "Unpublished draft  ·  Live version $live" } else { "Published version $live" }
+    let text = "## $name  /  Questions\n-# $state\n\n**${index+1}. ${literal_answer(q.label)}**\n${question_type(q)}  ·  ${if q.required { "Required" } else { "Optional" }}"
+    if q.description is .Some(help) { text.push("\n${literal_answer(help)}") }
+    for opt in spec(q).options { text.push("\n• ${literal_answer(opt.label)}") }
+    if !notice.is_empty() { text.push("\n-# $notice") }
+    if draft && !published { text.push("\n\n-# Publishing changes new applications only. Current applicants keep their version.") }
+    let choices: Vec<discord.Choice> = []
+    for n in 0..list.len() { choices.push(discord.Choice { value: "$n", label: "${n+1}. ${list[n].label}",default: .Some(n==index),description: .Some(question_type(list[n])) }) }
+    let prefix = if published { "published" } else { "pick" }
+    let rows: Vec<discord.Component> = [discord.Component.text(bounded(text,3650,36)),
+        discord.Component.row([discord.Component.select(panel_id(p,"app","$prefix:$track"),.Strings(choices),"Select a question")])]
+    if !published {
+        let actions: Vec<discord.Component> = []
+        for (key,label,off) in [("edit","Edit",false),("up","Move up",index==0),("down","Move down",index+1==list.len()),("ask_remove","Remove",q.key=="ign"),("add","Add question",false)] {
+            actions.push(discord.Component.button(panel_id(p,"app","$key:$track:$index"),label,if key=="ask_remove" { 4 } else { 2 },off))
+        }
+        rows.push(discord.Component.row(actions))
+    }
+    let buttons: Vec<discord.Component> = [discord.Component.button(panel_id(p,"app","decisions:$track"),"Back",2,false)]
+    if op=="ask_remove" || op=="ask_discard" {
+        let remove = op=="ask_remove"
+        buttons.push(discord.Component.button(panel_id(p,"app",if remove { "remove:$track:$index" } else { "discard:$track" }),if remove { "Confirm removal" } else { "Discard draft" },4,false))
+    } else if draft {
+        buttons.push(discord.Component.button(panel_id(p,"app",if published { "form:$track" } else { "published:$track" }),if published { "View draft" } else { "View published" },2,false))
+        if !published {
+            buttons.push(discord.Component.button(panel_id(p,"app","ask_discard:$track"),"Discard",2,false))
+            buttons.push(discord.Component.button(panel_id(p,"app","publish:$track"),"Publish",1,false))
+        }
+    }
+    if !notice.is_empty() { buttons.push(discord.Component.button(panel_id(p,"undo"),"Undo",2,false)) }
+    rows.push(discord.Component.row(buttons))
+    settings_update(svc,rows,FORM_CHANGED)
+}

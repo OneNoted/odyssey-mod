@@ -1,0 +1,143 @@
+namespace hall;
+
+priv const SECOND: str = "22222222-2222-4333-8444-555555555555"
+priv const THIRD: str = "33333333-2222-4333-8444-555555555555"
+priv const FOURTH: str = "44444444-2222-4333-8444-555555555555"
+priv const AWAY: str = "bbbbbbbb-2222-4333-8444-555555555555"
+
+priv fn add_player(mut h: Hall, uuid: str, username: str, g: Guild) {
+    let n = h.peers.len()+1
+    h.roster.players.insert(uuid.clone(),Player { uuid: uuid.clone(), username: username.clone(), guild: g.clone(), rank: "CHIEF" })
+    h.roster.guilds.insert(g.uuid.clone(),g.clone())
+    h.peers.push(Peer { number: n, digest: hash("$n"), account: Account { person: "$n", uuid: uuid.clone() },
+        guild: g.uuid.clone(), version: "0.3.18", active: true, epoch: n, caps: ["guild_events","guild_management_events"] })
+}
+
+priv fn sample() -> Hall {
+    let h = Hall { roster: Roster { until: std.u64.MAX }, epoch: 4 }
+    h.directory = sample_directory()
+    let g = Guild { uuid: HOME, prefix: "Rock" }
+    add_player(mut h,FIRST,"Quartz",g)
+    add_player(mut h,SECOND,"Gneiss",g)
+    add_player(mut h,THIRD,"Basalt",g)
+    add_player(mut h,FOURTH,"Jasper",Guild { uuid: AWAY, prefix: "Dune" })
+    refresh_names(mut h)
+    h
+}
+
+priv fn report(id: str, text: str) -> Client {
+    .GuildObservation { v: 2, id: id.clone(), author_username: "Quartz", content: text.clone(), item_shares: [] }
+}
+
+priv fn outcome(h: Hall, who: str, id: str) -> str {
+    let answer = h.answers.get("$who/$id") ?? return ""
+    answer.json.clone()
+}
+
+@tag("postgres")
+test "Postgres late witnesses, author repeat, replay and cross guild visibility" {
+    provide { crypto.Unaudited, std.sys.Host, tls.Disabled } {
+        let (db, _) = test_database(fixture)?
+        defer { db.close() }
+        let h = sample()
+        provide { std.sim.SimClockStore, std.sim.SimClock } {
+            observe(mut db,mut h,1,report(FIRST,"Echo"))?
+            assert outcome(h,SECOND,FIRST).contains("pending")
+            std.sys.Clock.sleep(std.time.millis(1700))
+            observe(mut db,mut h,2,report(SECOND,"Echo"))?
+            assert outcome(h,SECOND,FIRST).contains("accepted")
+            assert h.peers[0].tx.is_empty()
+            assert !h.peers[3].tx.is_empty()
+            observe(mut db,mut h,0,report(THIRD,"Echo"))?
+            assert scalar(mut db,"SELECT count(*) FROM bridge_events")? == "1"
+            observe(mut db,mut h,0,report(FOURTH,"Echo"))?
+            assert scalar(mut db,"SELECT count(*) FROM bridge_events")? == "2"
+            let restart = sample()
+            observe(mut db,mut restart,0,report(FOURTH,"Echo"))?
+            assert outcome(restart,FIRST,FOURTH) == outcome(h,FIRST,FOURTH)
+            assert scalar(mut db,"SELECT count(*) FROM bridge_event_observers")? == "4"
+        }
+    }
+}
+
+@tag("postgres")
+test "a kick retires a member immediately and survives a restart with stale data" {
+    provide { crypto.Unaudited, std.sys.Host, tls.Disabled } {
+        let (db, _) = test_database(fixture)?
+        defer { db.close() }
+        let h = sample()
+        let event = Event.MemberKicked { actor: "Gneiss", player: "Quartz" }
+        observe(mut db,mut h,1,.GuildEvent { v: 2, id: FIRST, event: event.clone(), actor_username: .None })?
+        observe(mut db,mut h,2,.GuildEvent { v: 2, id: SECOND, event, actor_username: .None })?
+        assert h.peers[0].close == 1013
+        assert h.peers[3].tx.is_empty()
+        observe(mut db,mut h,0,report(THIRD,"private"))?
+        assert scalar(mut db,"SELECT count(*) FROM bridge_events")? == "1"
+        let restart = sample()
+        restore_departures(mut db,mut restart.roster)?
+        assert !restart.roster.players.contains(FIRST)
+        let rejoin = sample()
+        let player = rejoin.roster.players.get(FIRST)?
+        player.joined = std.i64.MAX
+        rejoin.roster.players.insert(FIRST.clone(),move player)
+        restore_departures(mut db,mut rejoin.roster)?
+        assert rejoin.roster.players.contains(FIRST)
+    }
+}
+
+@tag("postgres")
+test "retry IDs belong to one account and late author storage failure keeps the original event" {
+    provide { crypto.Unaudited, std.sys.Host, tls.Disabled } {
+        let (db, _) = test_database(fixture)?
+        defer { db.close() }
+        let h = sample()
+        observe(mut db,mut h,1,report(FIRST,"Again"))?
+        observe(mut db,mut h,2,report(FIRST,"Again"))?
+        assert outcome(h,THIRD,FIRST).contains("invalid_id")
+        assert scalar(mut db,"SELECT count(*) FROM bridge_events")? == "0"
+        observe(mut db,mut h,2,report(SECOND,"Again"))?
+        let _ = rows(mut db,"ALTER TABLE bridge_event_observers ADD CONSTRAINT stop_late CHECK(client_version<>'failing')")?
+        h.peers[0].version = "failing"
+        observe(mut db,mut h,0,report(THIRD,"Again"))?
+        assert outcome(h,FIRST,THIRD).contains("internal_error")
+        h.peers[0].version = "success"
+        observe(mut db,mut h,0,report(FOURTH,"Again"))?
+        assert outcome(h,FIRST,FOURTH).contains("accepted")
+        assert scalar(mut db,"SELECT count(*) FROM bridge_events")? == "1"
+        assert scalar(mut db,"SELECT count(*) FROM bridge_event_observers")? == "3"
+        let restart = sample()
+        observe(mut db,mut restart,0,report(FIRST,"Again"))?
+        assert outcome(restart,FIRST,FIRST).contains("invalid_id")
+    }
+}
+
+priv fn sample_directory() -> Directory {
+    let d = Directory { connected: true }
+    d.members.insert("1",Member { name: "[Miner] Quartz", username: "tansy", roles: ["42"] })
+    d.labels.insert("42","Miner")
+    d.roles.insert("42",Badge { role: Role { label: "Miner", colors: Colors { primary: 123 } }, position: 1 })
+    d
+}
+
+@tag("postgres")
+test "a plain line waits for confirmation only and late witnesses cannot repost it" {
+    provide { crypto.Unaudited, std.sys.Host, tls.Disabled, Fake } {
+        let (db, _) = test_database(fixture)?
+        defer { db.close() }
+        let h = sample()
+        provide { std.sim.SimClockStore, std.sim.SimClock } {
+            observe(mut db,mut h,1,report(FIRST,"Echo"))?
+            assert claim(mut db,h)?.is_none()
+            observe(mut db,mut h,2,report(SECOND,"Echo"))?
+            deliver(mut db,h)?
+            assert Control.posts().len() == 1
+            std.sys.Clock.sleep(std.time.millis(900))
+            observe(mut db,mut h,0,report(THIRD,"Echo"))?
+            observe(mut db,mut h,1,report(FIRST,"Echo"))?
+            deliver(mut db,h)?
+            assert Control.posts().len() == 1
+            assert scalar(mut db,"SELECT count(*) FROM bridge_event_observers")? == "3"
+            assert scalar(mut db,"SELECT confidence FROM bridge_events")? == "corroborated"
+        }
+    }
+}

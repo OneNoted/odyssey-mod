@@ -1,0 +1,89 @@
+namespace hall
+
+@derive(std.Json)
+priv struct ReviewInput { note: str = "", choice: Option<str> = .None, share: bool = false }
+
+priv fn review_vote(mut db: pg.Conn, a: GuildApplication, op: str, i: discord.Interaction)
+    needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+    let actor = i.user.text()
+    let data = scalar(mut db,"""
+        WITH previous AS (
+            SELECT vote FROM application_votes WHERE application_id=$1::uuid AND voter_id=$2
+        ), changed AS (
+            INSERT INTO application_votes AS v(application_id,voter_id,vote)
+            VALUES ($1::uuid,$2,$3)
+            ON CONFLICT(application_id,voter_id) DO UPDATE SET
+                vote=CASE WHEN v.vote IS DISTINCT FROM $3 THEN $3 END,
+                cleared_vote=CASE WHEN v.vote=$3 THEN $3 END,voted_at=now()
+            WHERE coalesce(v.vote,v.cleared_vote)<>$3 OR now()-v.voted_at>=interval '2 seconds'
+            RETURNING vote
+        ) SELECT jsonb_build_object('previous',(SELECT vote FROM previous),'vote',vote) FROM changed
+        """,[a.id.clone(),actor.clone(),op.clone()])?
+    if data.is_empty() { return }
+    let _ = rows(mut db,"UPDATE applications SET revision=revision+1,updated_at=now() WHERE id=$1::uuid",[a.id.clone()])?
+    application_event(mut db,a,"vote_changed",data,actor,i.id.text())?
+}
+
+priv fn gate_record(g: Gate) -> str {
+    if gate_text(g).is_empty() { return r#"{"status":"open"}"# }
+    let at = if g.opens == 0 { "null" } else { std.json.encode(std.time.format_rfc3339(std.time.Timestamp { ns: std.num.min(g.opens,9223372036).to_i64()*1000000000 })) }
+    "{\"status\":\"blocked\",\"opens_at\":$at,\"votes_needed\":${g.needed},\"approval_short\":${g.short}}"
+}
+
+priv fn record_decision(mut db: pg.Conn, a: GuildApplication, i: discord.Interaction, op: str, gate: Gate, input: ReviewInput,
+    overriding: bool) needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+    let state = match op { "priority" | "guild" => "queued", "reject" => "declined", _ => "accepted" }
+    let decline = op == "reject" && !overriding
+    let reason = if decline { input.choice.clone() ?? "" } else { "" }
+    let note = if decline { input.note.trim() } else { "" }
+    let recorded = scalar(mut db,"""
+        UPDATE applications SET state=$2,lane=CASE WHEN $2='queued' THEN $3 END,
+            queued_at=CASE WHEN $2='queued' THEN now() ELSE queued_at END,
+            decision=$4,decided_by=$5,decided_at=now(),updated_at=now(),revision=revision+1,
+            decline_reason=NULLIF($6,''),decline_note=NULLIF($7,''),decline_shared=$8::bool
+        WHERE id=$1::uuid RETURNING jsonb_build_object('decision',decision,'reason',decline_reason,
+            'note',decline_note,'shared',decline_shared,'votes',jsonb_build_object('up',$9::bigint,'down',$10::bigint),
+            'gate',$11::jsonb,'override',$11::jsonb->>'status'='blocked','override_reason',NULLIF($12,''))
+        """,[a.id.clone(),state,op.clone(),decision_key(op),i.user.text(),reason,note,"${decline && input.share}",
+            "${a.up}","${a.down}",gate_record(gate),if overriding { input.note.trim() } else { "" }])?
+    application_event(mut db,a,"decided",recorded,i.user.text(),i.id.text())?
+}
+
+priv fn allowed_change(a: GuildApplication, op: str) -> bool {
+    let pending = a.state == "accepted" || a.state == "invited"
+    if op == "reopen" { return pending || a.state == "declined" }
+    if a.route.prefix.is_empty() { return false }
+    match op {
+        "sent" => a.state == "accepted",
+        "close" => pending,
+        "joined" => pending || (a.state == "expired" && a.decided > 0),
+        _ => false,
+    }
+}
+
+priv fn change_review(mut db: pg.Conn, a: GuildApplication, i: discord.Interaction, op: str, input: ReviewInput) -> bool
+    needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+    if !allowed_change(a,op) { return false }
+    let actor = i.user.text()
+    let note = input.note.trim()
+    let (kind,sql,data) = match op {
+        "reopen" => ("reopened","""
+            UPDATE applications a SET state='submitted',review_cycle=review_cycle+1,decided_by=NULL,decided_at=NULL,
+                decision=NULL,queued_at=NULL,invite_sent_at=NULL,invite_sent_by=NULL,decline_reason=NULL,decline_note=NULL,
+                decline_shared=false,roles_applied_at=NULL,role_grant_error=NULL,revision=revision+1,updated_at=now()
+            WHERE id=$1::uuid AND NOT EXISTS (SELECT FROM applications b WHERE b.track=a.track
+                AND b.discord_user_id=a.discord_user_id AND b.id<>a.id AND b.state IN ('draft','submitted','queued','accepted','invited'))
+            ""","{\"reason\":${std.json.encode(note)},\"previous\":${std.json.encode(a.state)}}"),
+        "sent" => ("invite_sent","UPDATE applications SET state='invited',invite_sent_by=$2,invite_sent_at=now(),revision=revision+1,updated_at=now() WHERE id=$1::uuid","{}"),
+        "joined" => ("marked_joined","UPDATE applications SET state='joined',joined_at=now(),revision=revision+1,updated_at=now() WHERE id=$1::uuid",
+            if note.is_empty() { "{\"note\":null}" } else { "{\"note\":${std.json.encode(note)}}" }),
+        _ => ("closed","UPDATE applications SET state='expired',expired_at=now(),revision=revision+1,updated_at=now() WHERE id=$1::uuid",
+            "{\"reason\":${std.json.encode(note)}}"),
+    }
+    let args: Vec<str> = [a.id.clone()]
+    if op == "sent" { args.push(actor.clone()) }
+    if scalar(mut db,"$sql RETURNING id",args)?.is_empty() { return false }
+    if op == "reopen" { let _ = rows(mut db,"DELETE FROM application_votes WHERE application_id=$1::uuid",[a.id.clone()])? }
+    application_event(mut db,a,kind,data,actor,i.id.text())?
+    true
+}

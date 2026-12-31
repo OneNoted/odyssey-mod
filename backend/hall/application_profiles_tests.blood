@@ -1,0 +1,72 @@
+namespace hall
+
+test "only one exact match can resolve an ambiguous name, and hidden activity stays private" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let url = "http://127.0.0.1:1"
+        http.ClientStubCtrl.on(.Get,.Url { url: "$url/v3/player/MistBirch?fullResult" },300,"{\"$FIRST\":\"MistBirch\",\"$SECOND\":\"mistbirch\"}")
+        http.ClientStubCtrl.on(.Get,.Url { url: "$url/v3/player/WhiteOak?fullResult" },300,"{\"$FIRST\":\"WhiteOak\",\"$SECOND\":\"SilverOak\"}")
+        http.ClientStubCtrl.on(.Get,.Url { url: "$url/v3/player/$FIRST?fullResult" },200,"""
+            {"username":"WhiteOak","uuid":"$FIRST","online":true,"server":"WC1","lastJoin":"2025-01-01","restrictions":{"online_status":true}}
+            """)
+        let unknown = player_info(url,"@everyone",true) ?? fail NotFound {}
+        assert (field(unknown,"unknown").as_bool() ?? false) && http.ClientStubCtrl.request_count() == 0
+        let ambiguous = player_info(url,"MistBirch",true) ?? fail NotFound {}
+        assert field(ambiguous,"ambiguous").as_bool() ?? false
+        let profile = player_info(url,"WhiteOak",true) ?? fail NotFound {}
+        assert string(profile,"uuid") == FIRST && field(profile,"online").is_null() && field(profile,"lastJoin").is_null()
+            && field(profile,"server").is_null() && http.ClientStubCtrl.request_count() == 3
+    }
+}
+
+@tag("postgres")
+test "a stale lookup cannot overwrite a renamed applicant and a returning member regains private access" {
+    provide { crypto.Unaudited, std.sys.Host, tls.Disabled, discord.Offline, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let db = local_database()?
+        defer { db.close() }
+        let rest = test_bot()?
+        defer rest.close()
+        let cfg = Config { lab: .Some(1), bind: std.sys.SocketAddr.localhost(0), wire: transport()?, homes: [], origin: "", room: room(), tracks: test_tracks() }
+        let a = review_fixture(mut db)?
+        let _ = db.simple_query("UPDATE applications SET minecraft_username='WhiteOak',applicant_thread_id='50'")?
+        let data = "{\"username\":\"WhiteOak\",\"uuid\":\"$FIRST\"}"
+        assert !save_player(mut db,a,std.json.Value.parse(data)?)?
+        http.ClientStubCtrl.on(.Get,.Url { url: "http://127.0.0.1:1/v3/player/WhiteOak?fullResult" },200,data)
+        discord.Fake.reply(404,r#"{"code":10007}"#)
+        assert refresh_applicants(mut db,rest,cfg)?
+        let b = application(mut db,a.id,test_tracks())? ?? fail NotFound {}
+        assert b.member_left && b.minecraft_uuid == .Some(FIRST.clone()) && b.profile.is_some()
+        assert !refresh_applicants(mut db,rest,cfg)?
+        let _ = db.simple_query("UPDATE applications SET membership_checked_at=NULL")?
+        discord.Fake.reply(200,r#"{"user":{"id":"11","username":"River","avatar":"aabb"},"nick":"Pine","joined_at":"2024-01-02T03:04:05Z"}"#)
+        discord.Fake.reply(404,r#"{"code":10007}"#)
+        discord.Fake.reply(204,"")
+        assert refresh_applicants(mut db,rest,cfg)?
+        let c = application(mut db,a.id,test_tracks())? ?? fail NotFound {}
+        assert !c.member_left && c.member_display_name == .Some("Pine") && c.member_avatar == .Some("https://cdn.discordapp.com/avatars/11/aabb.png")
+        let calls = discord.Fake.requests()
+        assert calls.len() == 4 && calls[3].url.ends_with("/channels/50/thread-members/11") && http.ClientStubCtrl.request_count() == 1
+    }
+}
+
+@tag("postgres")
+test "an unavailable presence service backs off without creating another online session" {
+    provide { crypto.Unaudited, std.sys.Host, tls.Disabled, discord.Offline, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let db = local_database()?
+        defer { db.close() }
+        let rest = test_bot()?
+        defer rest.close()
+        let cfg = Config { lab: .Some(1), bind: std.sys.SocketAddr.localhost(0), wire: transport()?, homes: [], origin: "", room: room(), tracks: test_tracks() }
+        let a = review_fixture(mut db)?
+        let _ = db.simple_query("UPDATE applications SET state='accepted',decided_at=now(),membership_checked_at=now(),profile='{}'")?
+        let player = std.json.Value.parse(r#"{"online":true,"server":"WC2"}"#)?
+        save_presence(mut db,a,.Some(player.clone()))?
+        let first = scalar(mut db,"SELECT online_since FROM application_outcomes")?
+        let _ = db.simple_query("UPDATE application_outcomes SET presence_checked_at=now()-interval '3 minutes'")?
+        http.ClientStubCtrl.on(.Get,.Url { url: "http://127.0.0.1:1/v3/player/FrostBirch" },503,"")
+        assert refresh_applicants(mut db,rest,cfg)?
+        let _ = db.simple_query("UPDATE application_outcomes SET presence_checked_at=now()-interval '3 minutes'")?
+        assert !refresh_applicants(mut db,rest,cfg)? && http.ClientStubCtrl.request_count() == 1
+        save_presence(mut db,a,.Some(player))?
+        assert !first.is_empty() && scalar(mut db,"SELECT online_since FROM application_outcomes WHERE presence_failures=0")? == first
+    }
+}

@@ -1,0 +1,108 @@
+namespace hall
+
+priv fn application_color(a: GuildApplication) -> u32 {
+    if a.state == "declined" { return 0xed4245 }
+    if a.state == "accepted" || a.state == "invited" || a.state == "joined" { return 0x19a394 }
+    (accent_color(a.route.color) ?? .None) ?? 0x8fb8e0
+}
+
+priv fn application_card(parts: Vec<discord.Component>, accent: u32) -> str {
+    let list = discord.components([discord.Component.container(parts,.Some(accent))]) ?? return content("Please reopen your application.")
+    "{\"flags\":32768,\"components\":$list}"
+}
+
+priv fn applicant_reply(body: str, update: bool = false) -> discord.Reply {
+    if update { .Update { body: body.clone() } } else { .Message { body: body.clone(), ephemeral: true } }
+}
+
+priv fn applicant_note(text: str, update: bool = false) -> discord.Reply {
+    applicant_reply(application_card([discord.Component.text(text)],0x8fb8e0),update)
+}
+
+priv fn applicant_button(a: GuildApplication, op: str, label: str, style: u64 = 2, suffix: str = "", disabled: bool = false) -> discord.Component {
+    discord.Component.button("odyssey_apply:$op:${a.id}$suffix",label,style,disabled)
+}
+
+priv fn applicant_prompt(a: GuildApplication, text: str, buttons: Vec<discord.Component>, update: bool = false) -> discord.Reply {
+    applicant_reply(application_card([discord.Component.text(text),discord.Component.row(buttons)],application_color(a)),update)
+}
+
+priv fn application_progress(a: GuildApplication, guild: str, update: bool = false) -> discord.Reply {
+    let status = match a.state {
+        "submitted" => "Your application is with the reviewers.",
+        "queued" => "You’re in the queue. We’ll let you know when a spot opens.",
+        "accepted" if a.route.prefix.is_empty() => a.route.welcome.clone(),
+        "accepted" => "You’re approved. An inviter will look for you in game.",
+        "invited" => "Your in-game invite has been sent.",
+        "joined" => a.route.welcome.clone(),
+        "withdrawn" => "You withdrew your application.",
+        "declined" => "Your application was declined.",
+        "expired" => "This application expired.",
+        _ => "Your draft is saved. Click Apply to continue.",
+    }
+    let heading = "## ${a.route.name} application\n$status"
+    if a.applicant_thread_id is .Some(thread) && a.status_message_id.is_some() {
+        let link = discord.Component.link("https://discord.com/channels/$guild/$thread","Open your private thread")
+        return applicant_prompt(a,heading,[link],update)
+    }
+    if a.state != "submitted" && a.state != "queued" { return applicant_note(heading,update) }
+    applicant_prompt(a,"$heading\n-# Your private thread is opening…",[applicant_button(a,"thread","Check again")],update)
+}
+
+priv fn options_for(q: Question, answers: Map<str,FormAnswer>) -> Vec<discord.Choice> {
+    let values = selected(answers.get(q.key) ?? FormAnswer {})
+    let items = spec(q).options
+    for option in mut items {
+        if values.contains(option.value) { option.default = .Some(true) }
+    }
+    items
+}
+
+priv fn choice_card(a: GuildApplication, answers: Map<str,FormAnswer>, update: bool, notice: str = "") -> discord.Reply {
+    let edit = a.state == "submitted"
+    let op = if edit { "repick" } else { "pick" }
+    let left: u64 = 0
+    let index: u64 = 0
+    let parts: Vec<discord.Component> = []
+    for page in a.form.pages {
+        for q in page.questions {
+            let at = index
+            index += 1
+            if !dropdown(q) || !visible(q,answers) { continue }
+            if q.required && !answers.contains(q.key) { left += 1 }
+            let s = spec(q)
+            let label = "**${q.label}**"
+            if !q.required { label.push(" (optional)") }
+            if q.description is .Some(help) { label.push("\n-# $help") }
+            parts.push(discord.Component.text(label))
+            let pick = discord.Component.select("odyssey_apply:$op:${a.id}:$at",.Strings(options_for(q,answers)),
+                if s.max > 1 { "Choose all that apply" } else { "Choose one" },if q.required { s.min } else { 0 },s.max)
+            parts.push(discord.Component.row([pick]))
+        }
+    }
+    let progress = match left { 0 => "Ready to write", 1 => "1 required choice left", _ => "$left required choices left" }
+    let title = "## ${a.route.name} application\n$progress"
+    if !notice.is_empty() { title.push("\n$notice") }
+    let rows: Vec<discord.Component> = [discord.Component.text(title)]
+    rows.append_move(move parts)
+    let send = applicant_button(a,if edit { "rewrite" } else { "write" },if edit { "Review and save" } else { "Write and send" },1,"",left > 0)
+    rows.push(discord.Component.row([send]))
+    applicant_reply(application_card(rows,application_color(a)),update)
+}
+
+priv fn application_modal(a: GuildApplication, mode: str) -> discord.Reply {
+    let answers = a.input_answers.clone() ?? a.answers.clone()
+    let fields: Vec<discord.Component> = []
+    for p in a.form.pages {
+        for q in p.questions {
+            if dropdown(q) || !visible(q,answers) { continue }
+            let s = spec(q)
+            let value = (answers.get(q.key) ?? FormAnswer {}).text ?? ""
+            let style: discord.Input = if q.kind.contains("paragraph") { .Paragraph } else { .Short }
+            let input = discord.Component.input(q.key,style,q.required,value,s.placeholder ?? "",s.min,s.max)
+            fields.push(discord.Component.label(q.label,input,q.description ?? ""))
+        }
+    }
+    let components = discord.components(fields) ?? return applicant_note("We couldn’t open the form. Your answers are saved.")
+    .Modal { custom_id: "odyssey_apply:$mode:${a.id}:${a.input_revision}", title: "${a.route.name} application", components }
+}

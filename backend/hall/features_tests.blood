@@ -1,0 +1,46 @@
+namespace hall
+
+priv fn features(raw: str) -> Vec<Feature> fails { Malformed } {
+    let issues: Vec<str> = []
+    let enabled = configured_features(raw,mut issues)
+    if !issues.is_empty() { fail Malformed { at: 0 } }
+    enabled
+}
+
+priv fn valid_channels(cfg: Config) -> bool {
+    let issues: Vec<str> = []
+    channel_issues(cfg,mut issues)
+    issues.is_empty()
+}
+
+test "Hall takes only the features named at handover" {
+    provide { std.sys.Host, tls.Disabled } {
+        let cfg = sandbox_service()?.config
+        assert features(" ")?.is_empty() && !owns(cfg,.Audit)
+        for bad in ["roles","Audit","prune,","automation,,audit","*"] { assert (try features(bad)).is_err() }
+        cfg.features = features("applications, prune, panel, territory,automation, audit,prune")?
+        assert cfg.features.len() == 6
+        assert owns(cfg,.Automation) && automation_path("/api/v1/links") && automation_path("/api/v1/automations/x/messages/y")
+        assert !automation_path("/api/v1/links/else") && !automation_path("/api/v1/ws")
+        assert control_feature(cfg.wire.application_settings) == .Some(.Applications)
+        assert control_feature("odyssey_rite:alerts") == .Some(.Panel)
+        assert control_feature("odyssey_prune:3") == .Some(.Prune)
+        assert control_feature("odyssey_ffa:4") == .Some(.Territory)
+        assert control_feature("odyssey_item:4").is_none()
+        assert !valid_channels(cfg)
+        cfg.audit_channel = "98"
+        cfg.territory_channel = "98"
+        assert !valid_channels(cfg)
+        cfg.territory_channel = "99"
+        cfg.audit_channel = cfg.room.channel.clone()
+        assert !valid_channels(cfg)
+        cfg.audit_channel = "98"
+        assert valid_channels(cfg)
+        cfg.features = features("audit")?
+        let owned: Vec<str> = []
+        for cmd in commands(cfg) {
+            if cmd.action is .Feature(f) && owns(cfg,f) { owned.push(cmd.name.clone()) }
+        }
+        assert owned == ["audit-log"]
+    }
+}

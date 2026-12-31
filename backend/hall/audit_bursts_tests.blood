@@ -1,0 +1,49 @@
+namespace hall
+
+@tag("postgres")
+test "burst delivery freezes the group before a crash, protects files and keeps every row searchable" {
+    provide { crypto.Unaudited, std.sys.Host, tls.Disabled, AuditQueue("81","pg_temp") } {
+        let db = local_database()?
+        defer { db.close() }
+        audit_fixture(mut db)?
+        let change = AuditFact { at: 1000, source: "MESSAGE_UPDATE", message: "32", channel: "80" }
+        pending_audit(mut db,std.json.encode(audit_payload(change,"60")))?
+        for _ in 0..14 { pending_audit(mut db,r#"{"card":{"title":"Member Joined","fields":[{"name":"Member","value":"Fern"}]}}"#)? }
+        let first = BotQueue.claim(mut db,120)? ?? fail NotFound {}
+        let batch = BotQueue.render(mut db,first)?
+        assert batch.body.contains("15 events") && batch.files.len() == 1
+        assert (std.bytes.to_str(batch.files[0].bytes) ?? "").contains("Fern")
+        assert (std.bytes.to_str(batch.files[0].bytes) ?? "").contains("https://discord.com/channels/60/80/32")
+        pending_audit(mut db,r#"{"card":{"title":"Message Deleted"},"archived_files":["77"]}"#)?
+        for _ in 0..10 { pending_audit(mut db,r#"{"card":{"title":"Member Joined"}}"#)? }
+        let _ = db.simple_query("UPDATE audit_log_events SET lease_until=now()-interval '1 second'")?
+        let again = BotQueue.claim(mut db,120)? ?? fail NotFound {}
+        assert first.data == again.data && first.nonce == again.nonce
+        BotQueue.record(mut db,first,.Delivered("89"))?
+        assert scalar(mut db,"SELECT count(*) FROM audit_log_events WHERE delivery_state='pending'")? == "26"
+        BotQueue.record(mut db,again,.Delivered("90"))?
+        assert scalar(mut db,"SELECT count(*) FROM audit_log_events WHERE discord_message_id='90'")? == "15"
+        let file = BotQueue.claim(mut db,120)? ?? fail NotFound {}
+        assert file.key == "16" && file.data.contains("77")
+        BotQueue.record(mut db,file,.Delivered("92"))?
+        let more = BotQueue.claim(mut db,120)? ?? fail NotFound {}
+        assert more.data.contains("10 events")
+    }
+}
+
+@tag("postgres")
+test "a rejected burst transcript cannot become a delivered summary" {
+    provide { crypto.Unaudited, std.sys.Host, tls.Disabled, discord.Offline, AuditQueue("81","pg_temp") } {
+        let db = local_database()?
+        defer { db.close() }
+        audit_fixture(mut db)?
+        let rest = test_bot()?
+        defer rest.close()
+        for _ in 0..10 { pending_audit(mut db,r#"{"card":{"title":"Member Joined"}}"#)? }
+        discord.Fake.reply(413,"{}")
+        discord.Fake.push(.Accept)
+        assert deliver_bot(mut db,rest,"90")?
+        assert discord.Fake.requests().len() == 1
+        assert scalar(mut db,"SELECT count(*) FROM audit_log_events WHERE delivery_state='rejected'")? == "10"
+    }
+}

@@ -1,0 +1,107 @@
+namespace hall
+
+@derive(std.Json)
+priv struct ApplicationRoles { id: str, name: str, add: Vec<str>, remove: Vec<str> }
+
+priv fn roster_joined(r: Roster, a: GuildApplication) -> bool needs { std.sys.Clock } {
+    if r.until <= tick() || !allowed_change(a,"joined") { return false }
+    if a.minecraft_uuid is .Some(id) { return r.players.get_view(id) is .Some(p) && p.guild.prefix == a.route.prefix }
+    let name = std.text.ascii_lower_str(a.minecraft_username ?? return false)
+    for p in r.players.values_view() {
+        if p.guild.prefix == a.route.prefix && std.text.ascii_lower_str(p.username) == name { return true }
+    }
+    false
+}
+
+priv fn duration_seconds(v: std.json.Value, fallback: u64) -> u64 {
+    let seconds = (v.at(0) ?? return fallback).as_u64() ?? return fallback
+    seconds.saturating_add(if ((v.at(1) ?? return seconds).as_u64() ?? 0) > 0 { 1 } else { 0 })
+}
+
+priv fn application_clock(mut db: pg.Conn, settings: std.json.Value, tracks: Map<str,Track>, roster: Roster)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { pg.Error } {
+    let draft = duration_seconds(field(settings,"draft_expiry"),604800)
+    let accepted = duration_seconds(field(settings,"accepted_expiry"),1209600)
+    for row in rows(mut db,"""
+        SELECT id FROM applications WHERE (state='draft' AND updated_at<=now()-make_interval(secs=>$1::int))
+            OR (state IN ('accepted','invited','expired') AND decided_at IS NOT NULL AND
+                (state<>'expired' OR expired_at>now()-interval '30 days'))
+        """,["$draft"])? {
+        db.tx { mut tx =>
+            let a = application(mut tx,row[0],tracks)? ?? return
+            let joined = roster_joined(roster,a)
+            let active = a.state == "accepted" || a.state == "invited"
+            let stale = a.state == "draft" && a.updated.saturating_add(draft) <= a.now
+            if !joined && !stale && !(active && !a.route.prefix.is_empty() && a.decided.saturating_add(accepted) <= a.now) { return }
+            let state = if joined { "joined" } else { "expired" }
+            let _ = rows(mut tx,"""
+                UPDATE applications SET state=$2,revision=revision+1,updated_at=now(),
+                    joined_at=CASE WHEN $2='joined' THEN now() END,expired_at=CASE WHEN $2='expired' THEN now() ELSE expired_at END
+                WHERE id=$1::uuid
+                """,[a.id.clone(),state])?
+            let data = if joined { "{}" } else if stale { r#"{"reason":"draft_idle"}"# } else { r#"{"reason":"not_joined"}"# }
+            application_event(mut tx,a,if joined { "roster_joined" } else { "expired" },data,"","")?
+        }?
+    }
+    let _ = db.simple_query("""
+        WITH positions AS (
+            SELECT id,row_number() OVER (PARTITION BY track ORDER BY lane='guild',queued_at,id) n
+            FROM applications WHERE state='queued')
+        UPDATE applications a SET queue_position=p.n,applicant_rendered_revision=0 FROM positions p
+        WHERE a.id=p.id AND a.queue_position IS DISTINCT FROM p.n
+        """)?
+}
+
+priv fn roles_due(a: GuildApplication, settings: std.json.Value) -> bool {
+    if a.roles_applied_at.is_some() { return false }
+    let config = field(field(settings,"tracks"),a.track)
+    a.state == "joined" || ((a.state == "accepted" || a.state == "invited") && string(config,"role_set_when") == "accepted")
+}
+
+priv fn apply_roles(mut db: pg.Conn, rest: discord.Rest, room: Room, a: GuildApplication, settings: std.json.Value, rev: str) -> bool
+    needs { std.sys.Net, std.sys.Poll, discord.Transport, std.sys.Clock, std.sys.Random, tls.Tls } fails { pg.Error } {
+    let set = string(field(field(settings,"tracks"),a.track),"role_set")
+    let lease = scalar(mut db,"""
+        INSERT INTO application_outcomes AS o(application_id,review_cycle,role_retry_at,role_settings_revision)
+        SELECT a.id,a.review_cycle,now()+interval '2 minutes',s.revision FROM applications a,application_settings s
+        WHERE a.id=$1::uuid AND a.revision=$2::bigint AND a.roles_applied_at IS NULL AND s.revision=$3::bigint
+        FOR UPDATE OF a SKIP LOCKED
+        ON CONFLICT(application_id,review_cycle) DO UPDATE SET role_retry_at=excluded.role_retry_at,role_settings_revision=excluded.role_settings_revision
+        WHERE o.role_retry_at IS NULL OR o.role_retry_at<=now() OR o.role_settings_revision IS DISTINCT FROM excluded.role_settings_revision
+        RETURNING role_retry_at
+        """,[a.id.clone(),"${a.revision}",rev.clone()])?
+    if lease.is_empty() { return false }
+    let problem = ""
+    for entry in array(field(settings,"role_sets")) {
+        if string(entry,"id") != set { continue }
+        let plan = std.json.decode<ApplicationRoles>(entry.encode()) ?? return false
+        for (enable,ids) in [(true,plan.add.clone()),(false,plan.remove.clone())] {
+            for id in ids {
+                let member = lookup_recipient(rest,room,a.discord_user_id) ?? return false
+                if scalar(mut db,"""
+                    SELECT 1 FROM applications a JOIN application_outcomes o ON (o.application_id,o.review_cycle)=(a.id,a.review_cycle),
+                        application_settings s WHERE a.id=$1::uuid AND a.revision=$2::bigint AND o.role_retry_at=$4::timestamptz AND o.role_retry_at>now()
+                        AND s.revision=$3::bigint AND roles_applied_at IS NULL
+                    """,[a.id.clone(),"${a.revision}",rev.clone(),lease.clone()])?.is_empty() { return false }
+                if (try set_member_role(rest,room.guild,member,id,enable)).is_err() {
+                    problem = if member.user.username.is_empty() { "The member left Discord. Ask them to rejoin." }
+                        else { "Check Manage Roles and the role order. We’ll retry automatically." }
+                    break
+                }
+            }
+            if !problem.is_empty() { break }
+        }
+        break
+    }
+    let saved = scalar(mut db,"""
+        WITH finished AS (
+            UPDATE application_outcomes SET role_retry_at=NULL,role_attempts=role_attempts+1
+            WHERE application_id=$1::uuid AND review_cycle=$5::int AND role_retry_at=$6::timestamptz RETURNING application_id
+        )
+        UPDATE applications a SET roles_applied_at=CASE WHEN $4='' THEN now() END,role_grant_error=NULLIF($4,''),
+            revision=a.revision+CASE WHEN $4='' OR a.role_grant_error IS DISTINCT FROM NULLIF($4,'') THEN 1 ELSE 0 END
+        FROM application_settings s,finished WHERE a.id=finished.application_id AND a.revision=$2::bigint AND s.revision=$3::bigint
+            AND roles_applied_at IS NULL RETURNING a.id
+        """,[a.id.clone(),"${a.revision}",rev.clone(),problem.clone(),"${a.review_cycle}",lease])?
+    problem.is_empty() && !saved.is_empty()
+}

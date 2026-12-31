@@ -1,0 +1,191 @@
+namespace hall
+
+priv const EVENT_OPEN: str = """
+    e.state IN ('posted','running') AND e.ends>now() AND
+    ((p.phase='invite' AND e.starts>now()) OR (p.phase='start' AND e.starts>now()-interval '15 minutes'))
+    """
+priv const CHECK_INVITE: str = "p.phase='invite' AND p.first_try IS NOT NULL"
+
+priv layer EventQueue(ns: str, guild: str, accent: u32): BotQueue needs { std.sys.Net, std.sys.Poll, tls.Tls } {
+    fn claim(mut db: pg.Conn, lease_seconds: u64) -> Option<BotJob> fails { pg.Error } {
+        let found = rows(mut db,"""
+            WITH ready AS (
+              SELECT p.*,($EVENT_OPEN) AS live,e.channel,e.label,e.starts,e.ends,e.goal,e.pay,e.template,e.version,e.individual,e.must_join,e.kind
+              FROM $ns.event_post p JOIN $ns.event e ON e.id=p.event
+              WHERE e.guild=$1 AND p.due<=now() AND (($EVENT_OPEN) OR ($CHECK_INVITE))
+              ORDER BY p.due,p.event LIMIT 1 FOR UPDATE OF p SKIP LOCKED
+            )
+            UPDATE $ns.event_post p SET attempt=p.attempt+1,first_try=coalesce(p.first_try,now()),
+              role=CASE WHEN r.first_try IS NULL THEN r.role END,due=now()+make_interval(secs=>$2::int)
+            FROM ready r WHERE p.event=r.event AND p.phase=r.phase
+            RETURNING p.event,p.phase,r.channel,p.attempt,(extract(epoch FROM r.first_try)*1000)::bigint,
+              jsonb_build_object('name',r.label,'role',p.role,
+                'start',extract(epoch FROM r.starts)::bigint,'end',extract(epoch FROM r.ends)::bigint,
+                'goal',r.goal,'individual',r.individual,'must_join',r.must_join,'kind',r.kind,'pay',r.pay,'details',(SELECT doc->'events'->r.template FROM $ns.rules WHERE version=r.version),
+                'currency',(SELECT doc->'currency' FROM $ns.rules WHERE version=r.version)),r.live
+            """,[guild.clone(),"$lease_seconds"])?
+        if found.is_empty() { return .None }
+        let r = found[0]
+        let suffix = if r[1]=="invite" { "i" } else { "s" }
+        .Some(BotJob { key: r[0].clone(), channel: r[2].clone(), nonce: "e${r[0]}$suffix",
+            attempt: std.num.parse_u64(r[3]) ?? fail .Codec("event post"), since_ms: std.num.parse_i64(r[4]) ?? 0,
+            data: r[5].clone(), receipt_only: r[6]=="f", proof: r[1].clone(), footer: "Event ${r[0]} · ${r[1]}" })
+    }
+
+    fn render(mut db: pg.Conn, job: BotJob) -> BotMessage fails { pg.Error } {
+        let _ = db
+        let info = std.json.Value.parse(job.data) ?? fail .Codec("event")
+        let plan = field(info,"details")
+        let name = "${string(plan,"emoji")} ${string(info,"name")}"
+        let invite = job.proof=="invite"
+        let body = if invite { "<t:${number(info,"start")}:F> – <t:${number(info,"end")}:t>" } else { "Starting now" }
+        if number(info,"goal")>0 {
+            let mode = if field(info,"individual").as_bool() ?? false { "Each" } else { "Together" }
+            body.push("\n**$mode**  ${number(info,"goal")} · ${activity_name(string(info,"kind"))}")
+        }
+        if string(info,"kind")=="joined" { body.push("\nEveryone who joins earns the reward at the end.") }
+        else if field(info,"must_join").as_bool() ?? false { body.push("\nJoin before you start.") }
+        if invite {
+            body.push("\n${string(plan,"detail")}")
+            if number(info,"pay")>0 {
+                let money = field(info,"currency")
+                body.push("\n**Reward**  ${string(money,"icon")} ${number(info,"pay")} ${string(money,"plural")}")
+            }
+        }
+        let role = string(info,"role")
+        let roles: Vec<str> = if snowflake(role) { [role.clone()] } else { [] }
+        let ping = if roles.is_empty() { "" } else { "<@&$role>" }
+        let buttons = if invite {
+            discord.components([discord.Component.row([
+                discord.Component.button("hall-event/join/e${job.key}","Count me in",1,false),
+                discord.Component.button("hall-event/leave/e${job.key}","Leave",2,false)])]) ?? fail .Codec("event buttons")
+        } else { "[]" }
+        BotMessage { body: """
+            {"content":${std.json.encode(ping)},"allowed_mentions":{"parse":[],"roles":${std.json.encode(roles)}},
+              "embeds":[{"title":${std.json.encode(name)},"color":$accent,"description":${std.json.encode(body)},
+                "footer":{"text":${std.json.encode(job.footer)}}}],"components":$buttons}
+            """ }
+    }
+
+    fn record(mut db: pg.Conn, job: BotJob, result: BotResult) fails { pg.Error } {
+        let (id,wait) = match result {
+            .Delivered(id) => (id.clone(),0u64),
+            .Rejected => ("",0u64),
+            .Retry(t) | .Unknown(t) => ("",t),
+        }
+        let _ = rows(mut db,"""
+            WITH saved AS (
+              UPDATE $ns.event_post SET due=CASE WHEN $4::int>0 THEN now()+make_interval(secs=>$4::int) END,
+                first_try=CASE WHEN $5::bool THEN first_try END
+              WHERE event=$1::bigint AND phase=$2 AND attempt=$3::int AND due IS NOT NULL RETURNING event,phase
+            )
+            UPDATE $ns.event SET message=$6,sync_at=CASE WHEN state IN ('finished','cancelled') THEN now() ELSE sync_at END
+            FROM saved WHERE id=event AND phase='invite' AND $6<>''
+            """,[job.key.clone(),job.proof.clone(),"${job.attempt}","$wait","${result is .Unknown(_)}",id])?
+    }
+}
+
+priv fn mirror_event(rest: discord.Rest, cfg: Config, e: Vec<str>) -> str
+    needs { discord.Transport, std.sys.Clock, std.sys.Random } fails { discord.Error } {
+    let path = "/guilds/${cfg.room.guild}/scheduled-events"
+    let marker = "${cfg.brand} · Event ${e[0]}"
+    for item in get(rest,path)? {
+        if string(item,"creator_id")==cfg.application && string(item,"description")==marker {
+            return string(item,"id")
+        }
+    }
+    let body = """
+        {"entity_type":3,"privacy_level":2,"entity_metadata":{"location":"Wynncraft"},
+          "name":${std.json.encode(e[2])},"description":${std.json.encode(marker)},
+          "scheduled_start_time":"${e[3]}","scheduled_end_time":"${e[4]}"}
+        """
+    let response = rest.call(discord.Request { method: .Post, path, body, repeat: .Never })?
+    let id = string(std.json.Value.parse(response.body) ?? fail discord.Error.Malformed,"id")
+    if !snowflake(id) { fail .Malformed }
+    id
+}
+
+priv fn edit_invite(rest: discord.Rest, e: Vec<str>) needs { discord.Transport, std.sys.Clock, std.sys.Random } fails { discord.Error } {
+    let title = e[2].clone()
+    let text = ""
+    if e[1]=="cancelled" {
+        title = "~~$title~~"
+        text = "Cancelled · ${e[7]}"
+    } else {
+        text = "**Took part**  ${e[8]}"
+        if !e[10].is_empty() { text.push("\n**Goal**  ${e[11]} / ${e[10]}") }
+        if !e[9].is_empty() { text.push("\n${e[9]}") }
+    }
+    let body = """
+        {"content":"","components":[],"allowed_mentions":{"parse":[]},
+          "embeds":[{"title":${std.json.encode(title)},"description":${std.json.encode(bounded(text,4000,5))}}]}
+        """
+    let _ = rest.call(discord.Request { method: .Patch, path: "/channels/${e[5]}/messages/${e[6]}", body })?
+}
+
+priv fn sync_event(mut db: pg.Conn, rest: discord.Rest, cfg: Config, ns: str)
+    needs { std.sys.Net, std.sys.Poll, discord.Transport, std.sys.Clock, std.sys.Random, std.sys.Stdio, tls.Tls } fails { pg.Error } {
+    let events = rows(mut db,"""
+        WITH next AS (
+          SELECT id FROM $ns.event WHERE guild=$1 AND sync_at<=now() AND
+            ((state='posted' AND starts>now()) OR (state IN ('cancelled','finished') AND message IS NOT NULL) OR (state='cancelled' AND mirror IS NOT NULL))
+            ORDER BY sync_at,id LIMIT 1 FOR UPDATE SKIP LOCKED
+        )
+        UPDATE $ns.event e SET sync_at=now()+interval '2 minutes' FROM next WHERE e.id=next.id
+        RETURNING e.id,e.state,label,to_char(starts AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS"Z"'),
+          to_char(ends AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS"Z"'),channel,message,reason,
+          (SELECT count(*) FROM $ns.event_person WHERE event=e.id AND counted),
+          (SELECT string_agg('<@'||person||'>'||CASE WHEN personal THEN ' (personal)' ELSE '' END,' ' ORDER BY person) FROM $ns.event_person WHERE event=e.id AND counted),
+          CASE WHEN NOT individual THEN goal END,total,mirror
+        """,[cfg.room.guild.clone()])?
+    if events.is_empty() { return }
+    let e = events[0]
+    let id = ""
+    let retry = false
+    if e[1]=="posted" {
+        match try mirror_event(rest,cfg,e) {
+            .Ok(value) => id=value.clone(),
+            .Err(.Api { status: 400, .. }) | .Err(.Api { status: 403, .. }) => log("event_mirror_rejected",0),
+            _ => retry=true,
+        }
+    } else {
+        if e[1]=="cancelled" && snowflake(e[12]) {
+            let path = "/guilds/${cfg.room.guild}/scheduled-events/${e[12]}"
+            match try rest.call(discord.Request { method: .Delete, path, reason: e[7].clone() }) {
+                .Ok(_) | .Err(.Api { status: 404, .. }) => {},
+                _ => retry=true,
+            }
+        }
+        if snowflake(e[6]) { match try edit_invite(rest,e) {
+            .Ok(_) => {},
+            .Err(.Api { status: 404, .. }) => {},
+            _ => retry=true,
+        } }
+    }
+    if retry { log("event_sync_failed",0); return }
+    let _ = rows(mut db,"""
+        UPDATE $ns.event SET mirror=coalesce(nullif($3,''),mirror),sync_at=CASE WHEN state!=$2 THEN now() END
+        WHERE id=$1::bigint AND (state=$2 OR $3<>'')
+        """,[e[0].clone(),e[1].clone(),id])?
+}
+
+priv fn event_pass(mut db: pg.Conn, rest: discord.Rest, cfg: Config, alarm: AuditAlarm)
+    needs { std.sys.Net, std.sys.Poll, discord.Transport, std.sys.Clock, std.sys.Random, std.sys.Stdio, tls.Tls } fails { pg.Error } {
+    let b = load_book(mut db,cfg)?
+    if one(b.doc.root,"events")!="on" { return }
+    let ns = b.space
+    provide { EventQueue(ns,b.guild,cfg.accent ?? 0x4f7df3) } {
+        let _ = deliver_bot(mut db,rest,cfg.application)?
+    }
+    sync_event(mut db,rest,cfg,ns)?
+    let delay = scalar(mut db,"""
+        SELECT greatest(1000,ceil(extract(epoch FROM min(due)-now())*1000))::bigint FROM (
+          SELECT p.due FROM $ns.event_post p JOIN $ns.event e ON e.id=p.event WHERE guild=$1
+            AND (($EVENT_OPEN) OR ($CHECK_INVITE))
+          UNION ALL
+          SELECT sync_at FROM $ns.event WHERE guild=$1 AND
+            ((state='posted' AND starts>now()) OR (state IN ('cancelled','finished') AND message IS NOT NULL) OR (state='cancelled' AND mirror IS NOT NULL))
+        ) jobs HAVING min(due) IS NOT NULL
+        """,[b.guild.clone()])?
+    if !delay.is_empty() { arm_audit(alarm,tick()+(std.num.parse_u64(delay) ?? 5000)) }
+}

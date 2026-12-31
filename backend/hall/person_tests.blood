@@ -1,0 +1,47 @@
+namespace hall;
+
+@tag("postgres")
+test "room access follows the link and a current home roster" {
+    provide { crypto.Unaudited, std.sys.Host, tls.Disabled } {
+        let (db, _) = test_database(fixture)?
+        defer { db.close() }
+        let svc = sandbox_service()?
+        assert !in_room(room_access(mut db,svc,FIRST)?)
+        let _ = rows(mut db,"INSERT INTO identity_links VALUES ('11',$1,'Quartz')",[FIRST.clone()])?
+        let access = room_access(mut db,svc,FIRST)?
+        assert access.person == "11" && in_room(access) && access.guild_chat
+        assert access.accounts[0].uuid == FIRST && access.accounts[0].main
+        let _ = svc.hall.roster.players.remove(FIRST)
+        assert !in_room(room_access(mut db,svc,FIRST)?)
+    }
+}
+
+test "private frames reach every admitted v3 connection of exactly one person" {
+    provide { std.sim.SimClockStore, std.sim.SimClock } {
+        let h = sample()
+        for p in mut h.peers {
+            p.v3 = true
+            p.access = RoomAccess { state: "member", person: p.account.person.clone() }
+        }
+        h.peers[1].access.person = "1"
+        h.peers[1].account.person = "1"
+        h.peers[2].access.person = "1"
+        h.peers[2].account.person = "1"
+        h.peers[2].v3 = false
+        send_person(mut h,"1","{}")
+        assert !h.peers[0].tx.is_empty() && !h.peers[1].tx.is_empty()
+        assert h.peers[2].tx.is_empty() && h.peers[3].tx.is_empty()
+        h.peers[0].tx.clear()
+        h.peers[1].tx.clear()
+        h.peers[0].access.state = "none"
+        h.peers[1].access = RoomAccess { state: "guest", person: "1", until: "2099-01-01T00:00:00Z" }
+        h.peers[2].v3 = true
+        h.peers[2].close = 4401
+        send_person(mut h,"1","{}",true)
+        for p in h.peers { assert p.tx.is_empty() }
+        send_person(mut h,"1","{}")
+        assert !h.peers[1].tx.is_empty()
+        h.peers[1].tx.clear()
+        for p in h.peers { assert p.tx.is_empty() }
+    }
+}

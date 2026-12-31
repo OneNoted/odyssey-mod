@@ -1,0 +1,48 @@
+namespace hall
+
+priv fn terrain_tile(mut img: image.Image, center: Bounds, dir: str, name: str, x: i64, z: i64, width: i64)
+    needs { std.sys.Fs } {
+    let radius = scale(center)
+    let dx = middle(center,0)-radius-x
+    let dz = middle(center,1)-272*radius/480-z
+    if dx >= width || dx+radius*2 <= 0 || dz >= 1024 || dz+radius <= 0 { return }
+    let tile = read_tile(dir,name,width) ?? return
+    for y in 0i64..480 {
+        let v = dz+y*radius/480
+        if v < 0 || v >= 1024 { continue }
+        for col in 0i64..960 {
+            let u = dx+col*radius/480
+            if u < 0 || u >= width { continue }
+            let src = (v*width+u).to_u64()*4
+            if tile.pixels[src+3] == 0 { continue }
+            let dest = (y*960+col).to_u64()*4
+            for i in 0..3 {
+                img.pixels[dest+i] = tile.pixels[src+i] - (tile.pixels[src+i]>>2)
+            }
+        }
+    }
+}
+
+priv fn read_tile(dir: str, name: str, width: i64) -> Option<image.Image> needs { std.sys.Fs } {
+    let bytes = std.sys.Fs.read_regular_bounded("$dir/map-$name.png",1250000) ?? return .None
+    let tile = image.png_decode(bytes.view_of(),image.Caps.default(),.Libpng) ?? return .None
+    if tile.w.to_i64() != width || tile.h != 1024 { return .None }
+    .Some(tile)
+}
+
+priv fn terrain_tiles() -> Vec<(str,i64,i64,i64)> {
+    let tiles: Vec<(str,i64,i64,i64)> = []
+    for row in 1i64..7 {
+        let z = -6144+(row-1)*1024
+        tiles.push(("main-$row-1",-2560,z,1536))
+        tiles.push(("main-$row-2",-1024,z,2048))
+        tiles.push(("main-$row-3",1024,z,1024))
+    }
+    tiles.push(("realm-of-light",-1536,-6656,1024))
+    tiles
+}
+
+priv fn terrain(mut img: image.Image, center: Bounds, dir: str) needs { std.sys.Fs } {
+    if dir.is_empty() { return }
+    for (name,x,z,width) in terrain_tiles() { terrain_tile(mut img,center,dir,name,x,z,width) }
+}

@@ -1,0 +1,251 @@
+namespace hall
+
+priv fn sync_panel(mut db: pg.Conn, rest: discord.Rest, cfg: Config, settings: std.json.Value, world: ApplicationWorld, last: str) -> str
+    needs { std.sys.Net, std.sys.Poll, discord.Transport, std.sys.Clock, std.sys.Random, tls.Tls } fails { pg.Error, discord.Error } {
+    let channel = string(field(settings,"channels"),"apply_channel")
+    let message: Option<str> = .None
+    for panel in rows(mut db,"SELECT channel_id,message_id FROM application_panels")? {
+        if channel == panel[0] { message = .Some(panel[1].clone())
+            continue }
+        delete_post(rest,panel[0],panel[1])?
+        let _ = rows(mut db,"DELETE FROM application_panels WHERE channel_id=$1",[panel[0].clone()])?
+    }
+    if !snowflake(channel) { return "" }
+    let body = application_panel(mut db,cfg,settings,world)?
+    let fingerprint = hash("$channel/$body")
+    if last == fingerprint && message.is_some() { return last.clone() }
+    let table = "${settings_space(cfg)}.application_panel_attempts"
+    let first = scalar(mut db,"INSERT INTO $table(channel) VALUES ($1) ON CONFLICT DO NOTHING RETURNING channel",[channel.clone()])?
+    let since = if first.is_empty() {
+        let start = scalar(mut db,"SELECT floor(extract(epoch FROM started)*1000)::bigint FROM $table WHERE channel=$1",[channel.clone()])?
+        std.num.parse_i64(start) ?? fail discord.Error.Malformed
+    } else { 0i64 }
+    let job = app_post_job("panel$channel",channel,since)
+    let id = application_post(rest,world.bot,job,message,body)?
+    let _ = rows(mut db,"""
+        INSERT INTO application_panels(channel_id,message_id) VALUES ($1,$2)
+        ON CONFLICT(channel_id) DO UPDATE SET message_id=excluded.message_id
+        """,[channel.clone(),id])?
+    let _ = rows(mut db,"DELETE FROM $table WHERE channel=$1",[channel])?
+    fingerprint
+}
+
+priv fn sync_applicant(mut db: pg.Conn, rest: discord.Rest, world: ApplicationWorld, a: GuildApplication, settings: std.json.Value)
+    needs { std.sys.Net, std.sys.Poll, discord.Transport, std.sys.Clock, std.sys.Random, tls.Tls } fails { pg.Error, discord.Error } {
+    let thread = private_thread(mut db,rest,world,a,string(field(settings,"channels"),"apply_channel"))?
+    let card = status_card(a,world.emoji)
+    let equal = scalar(mut db,"SELECT 1 FROM applications WHERE id=$1::uuid AND status_content=$2::jsonb",[a.id.clone(),card.body.clone()])?
+    if equal.is_empty() || a.status_message_id.is_none() {
+        let job = app_post_job("a${a.id.replace("-","")}",thread,if a.applicant_thread_id.is_none() { 0 } else { a.created_ms })
+        let id = match try application_post(rest,world.bot,job,a.status_message_id,card.body) {
+            .Ok(id) => id.clone(),
+            .Err(.Api { status: 404, code: .Some(10003), .. }) => {
+                let _ = rows(mut db,"""
+                    UPDATE applications SET applicant_thread_id=NULL,status_message_id=NULL,status_content=NULL,
+                        applicant_answer_posts='[]',applicant_rendered_revision=0,staff_rendered_revision=0
+                    WHERE id=$1::uuid AND applicant_thread_id=$2
+                    """,[a.id.clone(),thread.clone()])?
+                fail discord.Error.Malformed
+            },
+            .Err(e) => fail e,
+        }
+        let _ = rows(mut db,"UPDATE applications SET status_message_id=$2,status_content=$3::jsonb WHERE id=$1::uuid",
+            [a.id.clone(),id,card.body.clone()])?
+    }
+    answer_posts(mut db,rest,world.bot,a,thread,true,card.overflow)?
+    let _ = rows(mut db,"UPDATE applications SET applicant_rendered_revision=revision WHERE id=$1::uuid AND revision=$2::bigint",
+        [a.id.clone(),"${a.revision}"])?
+}
+
+priv fn sync_review(mut db: pg.Conn, rest: discord.Rest, world: ApplicationWorld, a: GuildApplication, settings: std.json.Value, tracks: Map<str,Track> = Map.new(), lab: Option<u16> = .None)
+    needs { http.Client, std.sys.Net, std.sys.Poll, std.sys.Stdio, discord.Transport, std.sys.Clock, std.sys.Random, tls.Tls } fails { pg.Error, discord.Error } {
+    let channel = a.staff_channel_id ?? string(field(settings,"channels"),"review_channel")
+    if !snowflake(channel) { fail discord.Error.Malformed }
+    let queue = queue_open(mut db,settings,a.track,a.route.prefix,world.roster)?
+    let current = a.clone()
+    let card = review_card(current,settings,queue,world.emoji)
+    let key = a.staff_nonce.clone() ?? application_key(a.id,"staff",a.review_cycle)
+    let message = a.staff_message_id.clone() ?? ""
+    if !message.is_empty() {
+        let marker = app_post_job(key,channel,0).marker
+        let edited = match try edit_application_post(rest,channel,message,marked_card(card.body,marker)) {
+            .Ok(ok) => ok,
+            .Err(.Api { status: 400, .. }) if a.player_card_attachment.is_some() => {
+                current.player_card_attachment = .None
+                current.player_card_filename = .None
+                card = review_card(current,settings,queue,world.emoji)
+                edit_application_post(rest,channel,message,marked_card(card.body,marker))?
+            },
+            .Err(e) => fail e,
+        }
+        if !edited {
+            key = application_key(a.id,"staff:$message",a.review_cycle)
+            message = ""
+        }
+    }
+    if message.is_empty() {
+        let since = a.pending_ms
+        if a.staff_nonce.is_none() {
+            let claimed = scalar(mut db,"""
+                UPDATE applications SET staff_channel_id=$2,staff_nonce=$3,staff_pending_since=now(),
+                    staff_message_id=NULL,player_card_attachment=NULL,player_card_filename=NULL
+                WHERE id=$1::uuid AND revision=$4::bigint AND staff_nonce IS NULL
+                    AND staff_message_id IS NOT DISTINCT FROM NULLIF($5,'') RETURNING id
+                """,[a.id.clone(),channel.clone(),key.clone(),"${a.revision}",a.staff_message_id.clone() ?? ""])?
+            if claimed.is_empty() { return }
+            since = 0
+        }
+        if current.player_card_attachment.is_some() {
+            current.player_card_attachment = .None
+            current.player_card_filename = .None
+            card = review_card(current,settings,queue,world.emoji)
+        }
+        message = application_post(rest,world.bot,app_post_job(key,channel,since),.None,card.body)?
+    }
+    let _ = rows(mut db,"""
+        UPDATE applications SET staff_message_id=$2,staff_channel_id=$3,staff_nonce=NULL,staff_pending_since=NULL,
+            staff_refresh_at=to_timestamp(NULLIF($4::bigint,0)),
+            player_card_attachment=CASE WHEN $5::bool THEN player_card_attachment END,
+            player_card_filename=CASE WHEN $5::bool THEN player_card_filename END WHERE id=$1::uuid
+        """,[a.id.clone(),message.clone(),channel.clone(),"${card.refresh}","${current.player_card_attachment.is_some()}"])?
+    let thread = staff_thread(mut db,rest,a,channel,message)?
+    review_notes(mut db,rest,world.bot,a,thread,settings,tracks)?
+    let picture: Option<()> = try attach_player(mut db,rest,current,settings,world,queue,channel,message,lab,mut card)
+    if picture.is_none() { log("review_tooltip_failed",0) }
+    answer_posts(mut db,rest,world.bot,a,thread,false,card.overflow)?
+    let _ = rows(mut db,"UPDATE applications SET staff_rendered_revision=revision WHERE id=$1::uuid AND revision=$2::bigint",
+        [a.id.clone(),"${a.revision}"])?
+}
+
+priv fn application_icons(cfg: Config, emoji: Map<str,str>) -> Map<str,str> {
+    let icons: Map<str,str> = Map.new()
+    for key in cfg.application_emoji.keys_view() {
+        let name = std.text.ascii_lower_str(cfg.application_emoji.get(key) ?? continue)
+        if emoji.lookup(name) is .Some(icon) { icons.insert(key.clone(),icon.clone()) }
+    }
+    icons
+}
+
+priv fn application_retry(mut db: pg.Conn, space: str, key: str, revision: str, settings: str, failed: bool)
+    needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+    if !failed {
+        let _ = rows(mut db,"DELETE FROM $space.application_retry WHERE key=$1",[key.clone()])?
+        return
+    }
+    let _ = rows(mut db,"""
+        INSERT INTO $space.application_retry AS r(key,rev,settings,wake,delay)
+        SELECT $1,$2::bigint,$3::bigint,now()+make_interval(secs=>d),d FROM (
+            SELECT coalesce((SELECT least(delay*2,900) FROM $space.application_retry
+                WHERE key=$1 AND rev=$2::bigint AND settings=$3::bigint),10) d) schedule
+        ON CONFLICT(key) DO UPDATE SET rev=excluded.rev,settings=excluded.settings,wake=excluded.wake,delay=excluded.delay
+        """,[key.clone(),revision.clone(),settings.clone()])?
+}
+
+priv fn application_wake(mut db: pg.Conn, space: str) -> u64
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { pg.Error } {
+    let delay = scalar(mut db,"""
+        SELECT least(60000,greatest(1,ceil(extract(epoch FROM (coalesce(min(at),now()+interval '60 seconds')-now()))*1000)))::bigint
+        FROM (
+            SELECT wake AS at FROM $space.application_retry WHERE wake>now()
+            UNION ALL SELECT staff_refresh_at FROM applications WHERE staff_refresh_at>now()
+            UNION ALL SELECT retry_at FROM $space.application_access WHERE pending
+        ) deadlines
+        """)?
+    tick()+(std.num.parse_u64(delay) ?? 60000)
+}
+
+priv fn deliver_applications(mut db: pg.Conn, rest: discord.Rest, cfg: Config, world: ApplicationWorld, mut panel: str)
+    needs { http.Client, std.sys.Net, std.sys.Poll, std.sys.Stdio, discord.Transport, std.sys.Clock, std.sys.Random, tls.Tls } fails { pg.Error } {
+    apply_access(mut db,rest,cfg)?
+    let space = settings_space(cfg)
+    let docs = rows(mut db,"""
+        SELECT document,revision,NOT EXISTS (SELECT FROM $space.application_retry WHERE key='panel'
+            AND settings=revision AND wake>now()) FROM application_settings
+        """)?
+    if docs.is_empty() { return }
+    let settings = std.json.Value.parse(docs[0][0]) ?? return
+    let rev = docs[0][1]
+    application_clock(mut db,settings,cfg.tracks,world.roster)?
+    if docs[0][2] == "t" {
+        let current: Option<str> = try sync_panel(mut db,rest,cfg,settings,world,panel)
+        if current.is_none() { log("application_panel_failed",0) }
+        application_retry(mut db,space,"panel","0",rev,current.is_none())?
+        panel = current ?? ""
+    }
+    for row in rows(mut db,"""
+        SELECT id,revision FROM applications WHERE submitted_at IS NOT NULL AND
+            (delivered_revision<revision OR applicant_rendered_revision<revision OR staff_rendered_revision<revision OR staff_refresh_at<=now() OR
+            applicant_thread_id IS NULL OR staff_thread_id IS NULL)
+            AND NOT EXISTS (SELECT FROM $space.application_retry WHERE key=id::text AND rev=revision AND settings=$1::bigint AND wake>now())
+        ORDER BY updated_at LIMIT 32
+        """,[rev.clone()])? {
+        let a = application(mut db,row[0],cfg.tracks)? ?? continue
+        let failed = false
+        if a.closed_state.is_some() && (a.closed_state != .Some(a.state.clone()) || a.closed_cycle != .Some(a.review_cycle)) {
+            let opened: Option<()> = try set_threads(mut db,rest,a,false)
+            if opened.is_none() {
+                application_retry(mut db,space,a.id,row[1],rev,true)?
+                continue
+            }
+            a.threads_closed = false
+        }
+        if roles_due(a,settings) {
+            failed = !apply_roles(mut db,rest,cfg.room,a,settings,rev)?
+            a = application(mut db,row[0],cfg.tracks)? ?? continue
+        }
+        if a.applicant_rendered_revision < a.revision || a.applicant_thread_id.is_none() {
+            let result: Option<()> = try sync_applicant(mut db,rest,world,a,settings)
+            if result.is_none() { log("applicant_update_failed",0)
+                failed = true }
+            if a.applicant_thread_id.is_none() {
+                a = application(mut db,row[0],cfg.tracks)? ?? continue
+                if a.applicant_thread_id.is_none() {
+                    application_retry(mut db,space,a.id,row[1],rev,true)?
+                    continue
+                }
+            }
+        }
+        if a.staff_rendered_revision < a.revision || a.staff_thread_id.is_none() || a.refresh_due {
+            let result: Option<()> = try sync_review(mut db,rest,world,a,settings,cfg.tracks,cfg.lab)
+            if result.is_none() { log("review_update_failed",0)
+                failed = true }
+        }
+        if !failed && a.delivered_revision < a.revision {
+            let current = application(mut db,a.id,cfg.tracks)? ?? continue
+            if current.revision == a.revision {
+                failed = !(outcome_posts(mut db,rest,world,current,rev) ?? false)
+            }
+        }
+        application_retry(mut db,space,a.id,"${a.revision}",rev,failed)?
+    }
+    for row in rows(mut db,"""
+        SELECT id FROM applications WHERE state IN ('submitted','queued','accepted','invited') AND staff_thread_id IS NOT NULL
+            AND staff_rendered_revision=revision
+        """)? {
+        let a = application(mut db,row[0],cfg.tracks)? ?? continue
+        staff_reminders(mut db,rest,world,a,settings,rev)?
+    }
+}
+
+priv fn delivery_worker(bus: Bus, rest: discord.Rest, cfg: Config, connection: pg.Config)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Stdio, tls.Tls, crypto.Crypto } {
+    if !owns(cfg,.Applications) { return }
+    provide { http.DnsLookup, http.ClientFetch(worker_http(bus.lab)), discord.Online } {
+        while !bus.stop.load(.Acquire) {
+            let db = pg.connect(connection) ?? {
+                log("application_delivery_disconnected",0)
+                std.sys.Clock.sleep(std.time.seconds(2))
+                continue
+            }
+            defer { db.close() }
+            let panel = ""
+            while !bus.stop.load(.Acquire) && !db.is_closed() {
+                let world = bus.application_delivery.recv() ?? return
+                if (try deliver_applications(mut db,rest,cfg,world,mut panel)).is_err() { log("application_delivery_failed",0) }
+                let changed = refresh_applicants(mut db,rest,cfg) ?? false
+                let wake = if changed { tick() } else { application_wake(mut db,settings_space(cfg)) ?? tick()+60000 }
+                report_back(bus,.Applications(wake))
+            }
+        }
+    }
+}

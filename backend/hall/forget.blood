@@ -1,0 +1,220 @@
+namespace hall
+
+priv fn pause_key(secret: std.Redacted<str>, person: str) -> str {
+    let key: view str = secret.expose()
+    std.enc.hex_32(std.crypto.hmac_sha256(key,"hall/forget/relink/v1/$person"))
+}
+
+priv const OPEN_REVIEW: str = "('draft','submitted','queued','accepted','invited')"
+priv const ANONYMOUS_ID: str = "('999'||random(100000000,999999999)::text)"
+
+priv fn anonymous_id(id: str) -> bool { id.len()==12 && id.starts_with("999") }
+
+priv fn forget(mut db: pg.Conn, ns: str, person: str, secret: std.Redacted<str>, roster: Roster, operator: Option<Vec<str>> = .None) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { pg.Error } {
+    if !snowflake(person) || anonymous_id(person) || !(ns=="hall" || ns=="pg_temp") || secret.expose().is_empty() { fail .Config("forget") }
+    db.tx<bool>({ mut tx: pg.Conn =>
+        let _ = tx.simple_query("""
+            LOCK TABLE application_settings,applications IN EXCLUSIVE MODE;
+            LOCK TABLE $ns.accounts IN SHARE ROW EXCLUSIVE MODE;
+            SELECT guild FROM $ns.settings FOR UPDATE
+            """)?
+        let open = rows(mut tx,"""
+            SELECT state,member_left,minecraft_uuid,minecraft_username FROM applications
+            WHERE discord_user_id=$1 AND state IN $OPEN_REVIEW
+            """,[person.clone()])?
+        for a in open {
+            if operator.is_some() { break }
+            if a[0]!="accepted" && a[0]!="invited" { return false }
+            if a[1]=="t" { continue }
+            if roster.until<=tick() { return false }
+            let joined = roster.players.contains(a[2])
+            if a[2].is_empty() {
+                for player in roster.players.values_view() {
+                    if std.text.ascii_lower_str(player.username)==std.text.ascii_lower_str(a[3]) { joined = true; break }
+                }
+            }
+            if !joined { return false }
+        }
+        let _ = rows(mut tx,"CREATE TEMP TABLE forget_target ON COMMIT DROP AS SELECT $1::text AS person",[person.clone()])?
+        let who = "(SELECT person FROM pg_temp.forget_target)"
+        let tables: Set<str> = Set.new()
+        for row in rows(mut tx,"SELECT relname FROM pg_class WHERE relnamespace=(SELECT relnamespace FROM pg_class WHERE oid='$ns.accounts'::regclass)")? {
+            let _ = tables.insert(row[0].clone())
+        }
+        let gains = if tables.contains("gain") { "UNION SELECT account FROM $ns.gain WHERE person=$who" } else { "" }
+        let _ = tx.simple_query("""
+            CREATE TEMP TABLE forget_accounts ON COMMIT DROP AS
+              SELECT id FROM (
+                SELECT minecraft_uuid AS id FROM identity_links WHERE discord_user_id=$who
+                UNION SELECT minecraft_uuid FROM $ns.accounts WHERE discord_user_id=$who
+                UNION SELECT account FROM $ns.account_moves WHERE new_owner=$who
+                UNION SELECT author_minecraft_uuid FROM bridge_events WHERE author_discord_id=$who
+                UNION SELECT (data#>>'{chat,account}')::uuid FROM $ns.room_messages WHERE data#>>'{chat,from}'=$who
+                UNION SELECT selected_minecraft_uuid FROM link_attempts WHERE discord_user_id=$who
+                $gains
+              ) owned WHERE id IS NOT NULL AND NOT EXISTS (
+                SELECT FROM $ns.accounts WHERE minecraft_uuid=id AND discord_user_id<>$who
+                UNION ALL SELECT FROM identity_links WHERE minecraft_uuid=id AND discord_user_id<>$who);
+            """)?
+        if operator is .Some(extra) {
+            for id in extra {
+                if scalar(mut tx,"""
+                    INSERT INTO forget_accounts SELECT $1::uuid WHERE NOT EXISTS (
+                      SELECT FROM $ns.accounts WHERE minecraft_uuid=$1::uuid AND discord_user_id<>$who
+                      UNION ALL SELECT FROM identity_links WHERE minecraft_uuid=$1::uuid AND discord_user_id<>$who)
+                    RETURNING id
+                    """,[id.clone()])?.is_empty() { return false }
+            }
+        }
+        let _ = tx.simple_query("""
+            CREATE TEMP TABLE forget_names ON COMMIT DROP AS
+              SELECT lower(minecraft_username) AS name FROM identity_links WHERE discord_user_id=$who
+              UNION SELECT lower(minecraft_username) FROM $ns.accounts WHERE discord_user_id=$who
+              UNION SELECT lower(name) FROM $ns.account_moves WHERE account IN (SELECT id FROM forget_accounts)
+              UNION SELECT lower(actor_minecraft_name) FROM guild_activity WHERE actor_minecraft_uuid IN (SELECT id FROM forget_accounts)
+              UNION SELECT lower(canonical_minecraft_name) FROM bridge_events WHERE author_minecraft_uuid IN (SELECT id FROM forget_accounts);
+            """)?
+        let accounts = "(SELECT id FROM pg_temp.forget_accounts)"
+        let names = "(SELECT name FROM pg_temp.forget_names)"
+        if tables.contains("guild_active") { let _ = tx.simple_query("DELETE FROM $ns.guild_active WHERE person=$who")? }
+        if tables.contains("card_swap") { let _ = tx.simple_query("DELETE FROM $ns.card_swap WHERE person=$who")? }
+        if tables.contains("week") { let _ = tx.simple_query("DELETE FROM $ns.week WHERE person=$who")? }
+        if tables.contains("ledger") {
+            let _ = tx.simple_query("""
+                DELETE FROM $ns.ledger WHERE person=$who;
+                UPDATE $ns.ledger SET actor=NULL WHERE actor=$who;
+                DELETE FROM $ns.profile WHERE person=$who;
+                DELETE FROM $ns.receipt WHERE person=$who;
+                DELETE FROM $ns.card WHERE person=$who;
+                DELETE FROM $ns.event_person WHERE person=$who;
+                UPDATE $ns.event SET creator='' WHERE creator=$who;
+                DELETE FROM $ns.gain WHERE person=$who OR (person IS NULL AND account IN $accounts);
+                DELETE FROM $ns.counter WHERE account IN $accounts;
+                """)?
+        }
+        if tables.contains("guest_passes") {
+            let _ = tx.simple_query("""
+                DELETE FROM $ns.guest_passes WHERE person=$who;
+                UPDATE $ns.guest_passes SET officer='',officer_sent=true WHERE officer=$who;
+                """)?
+        }
+        if tables.contains("prune_previews") {
+            let _ = tx.simple_query("DELETE FROM $ns.prune_previews WHERE actor=$who OR plan#>>'{filters,user}'=$who OR lower(plan#>>'{filters,player}') IN $names")?
+        }
+        if tables.contains("application_access") {
+            let _ = tx.simple_query("""
+                DELETE FROM $ns.application_access WHERE person=$who OR application_id IN (SELECT id FROM applications WHERE discord_user_id=$who);
+                DELETE FROM $ns.application_retry WHERE key IN (SELECT id::text FROM applications WHERE discord_user_id=$who);
+                """)?
+        }
+        forget_applications(mut tx,who)?
+        forget_messages(mut tx,ns,tables.contains("audit_context"),who,accounts,names)?
+        let _ = tx.simple_query("""
+            UPDATE $ns.history SET actor='' WHERE actor=$who;
+            UPDATE $ns.room_messages SET uploader=NULL WHERE uploader IN (
+              SELECT encode(token_hash,'hex') FROM $ns.room_sessions WHERE minecraft_uuid IN $accounts
+              UNION ALL SELECT encode(token_hash,'hex') FROM minecraft_sessions WHERE minecraft_uuid IN $accounts);
+            UPDATE $ns.ping_uses SET person='',account=gen_random_uuid() WHERE person=$who OR account IN $accounts;
+            DELETE FROM $ns.account_moves WHERE old_owner=$who OR new_owner=$who;
+            DELETE FROM $ns.room_visits WHERE person=$who;
+            DELETE FROM $ns.room_sessions WHERE minecraft_uuid IN $accounts;
+            DELETE FROM minecraft_sessions WHERE minecraft_uuid IN $accounts;
+            DELETE FROM link_attempts WHERE discord_user_id=$who;
+            DELETE FROM $ns.accounts WHERE discord_user_id=$who;
+            DELETE FROM identity_links WHERE discord_user_id=$who;
+            """)?
+        let created = scalar(mut tx,"""
+            INSERT INTO $ns.link_pause AS p(digest,expires) VALUES(decode($1,'hex'),now()+interval '24 hours')
+            ON CONFLICT(digest) DO UPDATE SET expires=excluded.expires WHERE p.expires<=now() RETURNING 1
+            """,[pause_key(secret,person)])?
+        if !created.is_empty() {
+            audit_insert(mut tx,AuditLog { guild: "",channel: "",bot: "",ns: ns.clone() },
+                AuditFact { source: "FORGET",at: std.sys.Clock.wall().ns/1000000 })?
+        }
+        true
+    })?
+}
+
+priv fn forget_applications(mut db: pg.Conn, who: str) needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+    let own = "(SELECT id FROM applications WHERE discord_user_id=$who)"
+    let _ = db.simple_query("""
+        UPDATE applications SET state='withdrawn',lane=NULL,withdrawn_at=now(),revision=revision+1
+          WHERE discord_user_id=$who AND state IN $OPEN_REVIEW;
+        DELETE FROM application_answers WHERE application_id IN $own;
+        DELETE FROM application_page_inputs WHERE application_id IN $own;
+        DELETE FROM application_outcomes WHERE application_id IN $own;
+        DELETE FROM application_reminders WHERE application_id IN $own;
+        DELETE FROM application_review_inputs WHERE actor_id=$who OR application_id IN $own;
+        UPDATE application_events SET data=data-'answers'-'changes'-'interaction'-'profile'-'username'-'minecraft_uuid'-'minecraft_username'
+          WHERE application_id IN $own;
+        UPDATE application_events SET actor_id=NULL,data=data-'interaction' WHERE actor_id=$who;
+        UPDATE application_forms SET created_by=NULL WHERE created_by=$who;
+        UPDATE application_settings SET updated_by=NULL WHERE updated_by=$who;
+        UPDATE applications SET decided_by=NULL WHERE decided_by=$who;
+        UPDATE applications SET invite_sent_by=NULL WHERE invite_sent_by=$who;
+        WITH removed AS (
+            DELETE FROM application_votes USING applications a WHERE application_id=a.id
+              AND voter_id=$who AND a.state IN $OPEN_REVIEW RETURNING application_id
+        ) UPDATE applications SET revision=revision+1 WHERE id IN (SELECT application_id FROM removed);
+        UPDATE application_votes SET voter_id=$ANONYMOUS_ID WHERE voter_id=$who;
+        UPDATE applications SET discord_user_id=$ANONYMOUS_ID,minecraft_username=NULL,minecraft_uuid=NULL,
+          profile=NULL,profile_fetched_at=NULL,member_display_name=NULL,member_avatar=NULL,member_joined_at=NULL,
+          input_answers=NULL,input_picks='{}',answer_posts='[]',applicant_answer_posts='[]',
+          submitted_at=NULL,membership_checked_at=NULL,member_left=false,applicant_thread_id=NULL,staff_channel_id=NULL,staff_message_id=NULL,staff_thread_id=NULL,
+          status_message_id=NULL,status_content=NULL,background_message_id=NULL,background_content=NULL,
+          player_card_filename=NULL,player_card_attachment=NULL,private_nonce=NULL,private_parent=NULL,
+          staff_nonce=NULL,staff_pending_since=NULL,staff_refresh_at=NULL,threads_closed=true,role_grant_error=NULL
+          WHERE discord_user_id=$who;
+        """)?
+}
+
+priv fn forget_messages(mut db: pg.Conn, ns: str, audit: bool, who: str, accounts: str, names: str)
+    needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+    let _ = db.simple_query("""
+        LOCK TABLE bridge_events IN SHARE ROW EXCLUSIVE MODE;
+        WITH changed AS (
+          UPDATE guild_activity SET event=event
+          || CASE WHEN lower(event->>'actor') IN $names THEN '{"actor":"[deleted]"}'::jsonb ELSE '{}' END
+          || CASE WHEN lower(event->>'player') IN $names THEN '{"player":"[deleted]"}'::jsonb ELSE '{}' END
+          || CASE WHEN lower(event->>'sender') IN $names THEN '{"sender":"[deleted]"}'::jsonb ELSE '{}' END
+          WHERE lower(event->>'actor') IN $names OR lower(event->>'player') IN $names OR lower(event->>'sender') IN $names
+          RETURNING event_id,event
+        ) UPDATE bridge_events b SET guild_event=a.event FROM changed a WHERE b.event_id=a.event_id AND b.guild_event IS NOT NULL;
+        UPDATE guild_activity SET actor_minecraft_uuid=NULL,actor_minecraft_name=NULL,actor_wynn_rank=NULL
+          WHERE actor_minecraft_uuid IN $accounts;
+        DELETE FROM bridge_event_observers WHERE reporter_minecraft_uuid IN $accounts;
+        UPDATE bridge_events SET item_image_sources=NULL WHERE EXISTS (
+          SELECT FROM jsonb_array_elements(item_image_sources) s WHERE s->>'reporter' IN (SELECT id::text FROM forget_accounts));
+        WITH removed AS (
+          DELETE FROM $ns.room_messages WHERE speaker=$who OR data#>>'{chat,from}'=$who
+            OR (data#>>'{chat,from}' IS NULL AND data#>>'{chat,account}' IN (SELECT id::text FROM forget_accounts))
+            OR id IN (SELECT event_id FROM bridge_events WHERE (author_discord_id IS NULL AND author_minecraft_uuid IN $accounts) OR author_discord_id=$who)
+          RETURNING id
+        ) UPDATE $ns.room_messages SET data=data #- '{chat,reply}',quoted=NULL
+          WHERE quoted IN (SELECT id FROM removed) OR data#>>'{chat,reply,from}'=$who;
+        UPDATE $ns.room_messages SET data=jsonb_set(data,'{users}',(data->'users')-$who),
+          post=CASE WHEN post?'allowed_users' THEN jsonb_set(
+            replace(post::text,'<@'||$who||'>','[deleted]')::jsonb,'{allowed_users}',(post->'allowed_users')-$who) ELSE post END
+          WHERE (data->'users') ? $who;
+        DELETE FROM $ns.room_requests WHERE person=$who OR (person IS NULL AND EXISTS (
+          SELECT FROM forget_accounts u WHERE request=substr(encode(sha256(convert_to(
+            'room/'||$who||'/'||u.id||'/'||(answer::jsonb->>'id'),'UTF8')),'hex'),1,32)::uuid));
+        DELETE FROM bridge_events b WHERE source='wynn' AND author_minecraft_uuid IN $accounts
+          AND NOT EXISTS (SELECT FROM bridge_event_observers o WHERE o.event_id=b.event_id);
+        UPDATE bridge_events SET author_minecraft_uuid=CASE WHEN source='wynn' THEN gen_random_uuid() END,author_discord_id=NULL,canonical_minecraft_name=NULL,
+          wynn_rank=NULL,body=NULL,item_shares='[]',item_image_sources=NULL,redacted_at=now(),retry_at=NULL,
+          delivery_state=CASE WHEN delivery_state IN ('pending','retry') THEN 'failed' ELSE delivery_state END,
+          terminal_at=CASE WHEN delivery_state IN ('pending','retry') THEN now() ELSE terminal_at END,
+          normalized_body_hash=sha256(event_id::text::bytea)
+          WHERE author_discord_id=$who OR (author_discord_id IS NULL AND author_minecraft_uuid IN $accounts);
+        UPDATE bridge_events SET author_minecraft_uuid=NULL WHERE source='discord' AND author_minecraft_uuid IN $accounts;
+        DELETE FROM audit_member_cache WHERE user_id=$who;
+        """)?
+    if audit {
+        let _ = db.simple_query("""
+            DELETE FROM $ns.audit_context WHERE (id=$who AND kind IN ('member','voice'))
+              OR body->>'creator_id'=$who OR body#>>'{creator,id}'=$who OR body#>>'{inviter,id}'=$who;
+            """)?
+    }
+}

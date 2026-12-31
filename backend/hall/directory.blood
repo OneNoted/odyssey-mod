@@ -1,0 +1,214 @@
+namespace hall;
+
+priv struct Badge { role: Role, position: u64 }
+
+priv struct Directory {
+    connected: bool = false,
+    people_changed: bool = false,
+    ignored: u64 = 0,
+    bot: str = "",
+    info: Map<str,RoleInfo> = Map.new(),
+    access: Map<str,ChannelInfo> = Map.new(),
+    emoji: Map<str,str> = Map.new(),
+    members: Map<str,Member> = Map.new(),
+    roles: Map<str,Badge> = Map.new(),
+    labels: Map<str,str> = Map.new(),
+    channels: Map<str,str> = Map.new(),
+}
+
+priv fn field(value: std.json.Value, key: str) -> std.json.Value { value.get(key) ?? .Null }
+priv fn string(value: std.json.Value, key: str) -> str { field(value,key).as_str() ?? "" }
+priv fn number(value: std.json.Value, key: str) -> u64 { field(value,key).as_u64() ?? 0 }
+priv fn array(value: std.json.Value) -> Vec<std.json.Value> {
+    let .List { items } = value else { return [] }
+    items.view_of().to_vec()
+}
+
+priv fn member(d: Directory, id: str) -> Option<Member> {
+    let m = d.members.get(id) ?? return .None
+    m.roles.retain { id => d.labels.contains(id) }
+    let best: u64 = 0
+    let chosen = std.u64.MAX
+    for rid in m.roles {
+        let .Some(b) = d.roles.get_view(rid) else { continue }
+        let order = std.num.parse_u64(rid) ?? continue
+        if b.position > best || (b.position == best && order < chosen) {
+            best = b.position
+            chosen = order
+            m.badge = .Some(b.role.clone())
+        }
+    }
+    .Some(m)
+}
+
+priv fn display(user: std.json.Value, nick: str) -> str {
+    if !nick.is_empty() { return nick.clone() }
+    let global = string(user,"global_name")
+    if !global.is_empty() { global } else { string(user,"username") }
+}
+
+priv fn put_member(mut d: Directory, data: std.json.Value) {
+    let user = field(data,"user")
+    let id = string(user,"id")
+    if !snowflake(id) {
+        d.ignored += 1
+        return
+    }
+    let _ = d.members.remove(id)
+    let name = display(user,string(data,"nick"))
+    let roles = std.json.decode<Vec<str>>(field(data,"roles").encode()) ?? {
+        d.ignored += 1
+        return
+    }
+    if !safe_text(name,100) {
+        d.ignored += 1
+        return
+    }
+    for role in roles { if !d.labels.contains(role) { d.ignored += 1 } }
+    d.members.insert(id, Member { name, username: string(user,"username"), roles })
+}
+
+priv fn put_channel(mut d: Directory, data: std.json.Value) {
+    let id = string(data,"id")
+    let name = string(data,"name")
+    if snowflake(id) && safe_text(name,100) {
+        d.channels.insert(id.clone(),name)
+        d.access.insert(id,ChannelInfo { kind: number(data,"type"), rules: array(field(data,"permission_overwrites")) })
+    }
+    else { d.ignored += 1 }
+}
+
+priv fn color(value: u64) -> Option<u32> {
+    if value > 0 && value <= 0xffffff { .Some(value.to_u32()) } else { .None }
+}
+
+priv fn put_role(mut d: Directory, room: Room, data: std.json.Value) {
+    let id = string(data,"id")
+    let label = string(data,"name")
+    if !snowflake(id) || !safe_text(label,100) {
+        d.ignored += 1
+        return
+    }
+    d.labels.insert(id.clone(),label.clone())
+    d.info.insert(id.clone(),RoleInfo { bits: bits(data,"permissions"), managed: field(data,"managed").as_bool() ?? false,
+        mentionable: field(data,"mentionable").as_bool() ?? false })
+    if !room.roles.contains(id) { return }
+    let _ = d.roles.remove(id)
+    let colors = field(data,"colors")
+    let primary = color(number(colors,"primary_color")) ?? color(number(data,"color")) ?? return
+    let rgb = Colors { primary, secondary: color(number(colors,"secondary_color")), tertiary: color(number(colors,"tertiary_color")) }
+    d.roles.insert(id,Badge { role: Role { label, colors: rgb }, position: number(data,"position") })
+}
+
+priv fn amend(mut d: Directory, room: Room, kind: str, data: std.json.Value) {
+    if kind == "GUILD_CREATE" && string(data,"id") == room.guild {
+        for r in array(field(data,"roles")) { put_role(mut d,room,r) }
+        for m in array(field(data,"members")) { put_member(mut d,m) }
+        for c in array(field(data,"channels")) { put_channel(mut d,c) }
+        emoji_list(mut d,data)
+        d.people_changed = true
+        return
+    }
+    if string(data,"guild_id") != room.guild { return }
+    match kind {
+        "GUILD_MEMBERS_CHUNK" => { for m in array(field(data,"members")) { put_member(mut d,m) } },
+        "GUILD_MEMBER_ADD" | "GUILD_MEMBER_UPDATE" => put_member(mut d,data),
+        "GUILD_MEMBER_REMOVE" => { let _ = d.members.remove(string(field(data,"user"),"id")) },
+        "GUILD_ROLE_CREATE" | "GUILD_ROLE_UPDATE" => put_role(mut d,room,field(data,"role")),
+        "GUILD_ROLE_DELETE" => {
+            let _ = d.info.remove(string(data,"role_id"))
+            let _ = d.labels.remove(string(data,"role_id"))
+            let _ = d.roles.remove(string(data,"role_id"))
+        },
+        "GUILD_EMOJIS_UPDATE" => return emoji_list(mut d,data),
+        "CHANNEL_CREATE" | "CHANNEL_UPDATE" => return put_channel(mut d,data),
+        "CHANNEL_DELETE" => {
+            let _ = d.access.remove(string(data,"id"))
+            let _ = d.channels.remove(string(data,"id"))
+            return
+        },
+        _ => return,
+    }
+    d.people_changed = true
+}
+
+priv fn discord_text(d: Directory, data: std.json.Value, emoji: bool = false) -> str {
+    let users: Map<str,str> = Map.new()
+    for u in array(field(data,"mentions")) {
+        let name = display(u,string(field(u,"member"),"nick"))
+        if !name.is_empty() { users.insert(string(u,"id"),name) }
+    }
+    let channels: Map<str,str> = Map.new()
+    for channel in array(field(data,"mention_channels")) {
+        channels.insert(string(channel,"id"),string(channel,"name"))
+    }
+    let raw = string(data,"content")
+    let out = ""
+    let i: u64 = 0
+    while i < raw.len() {
+        let start = raw[i..].find("<") ?? break
+        let end = raw[i+start..].find(">") ?? break
+        let token = raw[i+start+1..i+start+end].clone()
+        out.push(raw[i..i+start])
+        if token.starts_with("@&") {
+            out.push("@")
+            out.push(d.labels.get(token[2..]) ?? "role")
+        } else if token.starts_with("@") {
+            let id = token.strip_prefix("@!") ?? token[1..].clone()
+            out.push("@")
+            out.push(users.get(id) ?? "user")
+        } else if token.starts_with("#") {
+            out.push("#")
+            out.push(channels.get(token[1..]) ?? d.channels.get(token[1..]) ?? "channel")
+        } else {
+            let parts = token.split(":")
+            if !emoji && parts.len() == 3 && (parts[0] == "" || parts[0] == "a") && !parts[1].is_empty() && snowflake(parts[2]) {
+                out.push(":${parts[1]}:")
+            } else { out.push("<$token>") }
+        }
+        i += start+end+1
+    }
+    out.push(raw[i..])
+    out
+}
+
+priv fn receive(d: Directory, room: Room, data: std.json.Value, history: bool) -> Option<Incoming> {
+    let guild = string(data,"guild_id")
+    if guild != room.guild && !(history && guild.is_empty()) { return .None }
+    let place = Location { guild_id: room.guild.clone(), channel_id: string(data,"channel_id"), message_id: string(data,"id") }
+    if place.channel_id != room.channel { return .None }
+    let user = field(data,"author")
+    let msg = Incoming { location: place, text: discord_text(d,data), person: string(user,"id"),
+        bot: field(user,"bot").as_bool() ?? false, webhook: !field(data,"webhook_id").is_null(),
+        sent: string(data,"timestamp"), attachments: field(data,"attachments").len() }
+    if msg.text.contains(":") { msg.original = discord_text(d,data,true) }
+    for mention in array(field(data,"mentions")) {
+        let id = string(mention,"id")
+        if snowflake(id) { msg.users.push(id) }
+    }
+    for role in array(field(data,"mention_roles")) {
+        let id = role.as_str() ?? continue
+        if snowflake(id) { msg.roles.push(id) }
+    }
+    for file in array(field(data,"attachments")) {
+        let url = string(file,"url")
+        if !url.starts_with("https://cdn.discordapp.com/") && !url.starts_with("https://media.discordapp.net/") { continue }
+        if url.len()>2048 || msg.files.len()>=10 { continue }
+        msg.files.push(Media { url, name: bounded(string(file,"filename"),256,1), size: number(file,"size"),
+            type: bounded(string(file,"content_type"),128,1), width: field(file,"width").as_u64(),
+            height: field(file,"height").as_u64() })
+    }
+    if number(data,"type") == 19 {
+        let ref = field(data,"message_reference")
+        let original = field(data,"referenced_message")
+        let id = string(ref,"message_id")
+        let verified = snowflake(id) && string(original,"id") == id && string(ref,"channel_id") == room.channel
+            && string(original,"channel_id") == room.channel && number(ref,"type") == 0
+            && (field(ref,"guild_id").is_null() || string(ref,"guild_id") == room.guild)
+            && (field(original,"guild_id").is_null() || string(original,"guild_id") == room.guild)
+        let location = Location { guild_id: room.guild.clone(), channel_id: room.channel.clone(), message_id: id }
+        msg.reply = .Some(Reference { verified: if verified { .Some(location) } else { .None },
+            fallback: if verified { display(field(original,"author"),"") } else { "" } })
+    }
+    .Some(msg)
+}

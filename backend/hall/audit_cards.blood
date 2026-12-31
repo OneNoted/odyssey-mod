@@ -1,0 +1,126 @@
+namespace hall
+
+@derive(std.Json)
+priv struct AuditField { name: str, value: str, inline: bool = false }
+
+@derive(std.Json)
+priv struct AuditFact {
+    source: str, at: i64, target: str = "", channel: str = "", from_channel: str = "", message: str = "",
+    actor: str = "", inferred: bool = false, entry: str = "", reason: str = "", name: str = "", avatar: str = "",
+    changes: Vec<AuditField> = [], files: Vec<str> = [], transcript: str = "", image: str = "",
+    claim: str = "", count: u64 = 1, hidden: bool = false,
+}
+
+@derive(std.Json)
+priv struct AuditAuthor { name: str, @std.Json(omit_empty) icon_url: Option<str> = .None }
+
+@derive(std.Json)
+priv struct AuditCard {
+    title: str, color: u32, timestamp: str, description: str, fields: Vec<AuditField> = [],
+    @std.Json(omit_empty) author: Option<AuditAuthor> = .None,
+    @std.Json(omit_empty) image_url: Option<str> = .None,
+    @std.Json(omit_empty) footer: Option<str> = .None,
+}
+
+@derive(std.Json)
+priv struct AuditText { filename: str, content: str }
+
+@derive(std.Json)
+priv struct AuditPayload {
+    card: AuditCard,
+    @std.Json(omit_empty) text_file: Option<AuditText> = .None,
+    @std.Json(omit_empty) archived_files: Vec<str> = [],
+}
+
+priv fn audit_id(v: std.json.Value, key: str) -> str {
+    let id = string(v,key)
+    if snowflake(id) { id } else { "" }
+}
+
+priv fn audit_plain(raw: str) -> str {
+    let out = ""
+    for c in raw.chars() {
+        if c == 10 { out.push("\n") }
+        else if c < 32 || (c >= 127 && c <= 159) || (c >= 0x202a && c <= 0x202e) ||
+            (c >= 0x2066 && c <= 0x2069) || c == 0x200b || c == 0x200e || c == 0x200f || c == 0xfeff { out.push(" ") }
+        else if c == 92 { out.push("＼") }
+        else if c == 96 { out.push("ˋ") }
+        else if c == 64 { out.push("＠") }
+        else { out.push_scalar(c) }
+    }
+    out
+}
+
+priv fn audit_clip(s: str, limit: u64) -> str {
+    if s.len() <= limit { return s.clone() }
+    let end = s.floor_char_boundary(limit.saturating_sub(3))
+    "${s[..end]}…"
+}
+
+priv fn audit_quote(raw: str) -> str {
+    let text = audit_plain(raw)
+    if text.trim().is_empty() { return "*(empty)*" }
+    if text.contains("\n") { "```\n$text\n```" } else { "`$text`" }
+}
+
+priv fn fact_field(mut e: AuditFact, label: str, value: str, inline: bool = false) {
+    if !value.is_empty() { e.changes.push(AuditField { name: label.clone(), value: value.clone(), inline }) }
+}
+
+priv fn audit_summary(e: AuditFact) -> str {
+    let spec = audit_spec(e.source)
+    let name = audit_clip(audit_plain(e.name).replace("\n"," "),120)
+    if name.is_empty() { spec.title.clone() } else { "${spec.title} • $name" }
+}
+
+priv fn audit_payload(e: AuditFact, guild: str) -> AuditPayload {
+    let s = audit_spec(e.source)
+    let stamp = std.time.format_rfc3339(std.time.Timestamp { ns: e.at.saturating_mul(1000000) })
+    let description = "<t:${e.at/1000}:F>"
+    if snowflake(guild) && snowflake(e.message) && snowflake(e.channel) && e.source != "72" {
+        description.push("\n[Open message](https://discord.com/channels/$guild/${e.channel}/${e.message})")
+    }
+    let card = AuditCard { title: s.title.clone(), color: s.color, timestamp: stamp, description }
+    if !e.name.is_empty() {
+        let author = AuditAuthor { name: audit_clip(audit_plain(e.name).replace("\n"," "),220) }
+        if e.avatar.starts_with("https://cdn.discordapp.com/") { author.icon_url = .Some(e.avatar.clone()) }
+        if !author.name.trim().is_empty() { card.author = .Some(author) }
+    }
+    if snowflake(e.target) && !s.subject.is_empty() { card.fields.push(AuditField { name: s.subject.clone(), value: "<@${e.target}>\n`${e.target}`", inline: true }) }
+    if !s.actor.is_empty() && !(e.source == "MESSAGE_UPDATE" && e.actor == e.target) {
+        let label = if e.inferred { "Likely ${std.text.ascii_lower_str(s.actor)}" } else { s.actor.clone() }
+        let value = if snowflake(e.actor) { "<@${e.actor}>\n`${e.actor}`" } else { "Unknown" }
+        card.fields.push(AuditField { name: label, value, inline: true })
+    }
+    if snowflake(e.from_channel) { card.fields.push(AuditField { name: "From", value: "<#${e.from_channel}>", inline: true }) }
+    if snowflake(e.channel) {
+        let label = if e.from_channel.is_empty() { "Channel" } else { "To" }
+        card.fields.push(AuditField { name: label, value: "<#${e.channel}>", inline: true })
+    }
+    let foot: Vec<str> = []
+    if snowflake(e.message) { foot.push("Message ${e.message}") }
+    if snowflake(e.entry) { foot.push("Audit ${e.entry}") }
+    if !foot.is_empty() { card.footer = .Some(std.text.join(foot,"  /  ")) }
+    if e.image.starts_with("https://cdn.discordapp.com/") || e.image.starts_with("attachment://") { card.image_url = .Some(e.image.clone()) }
+    let transcript = e.transcript.clone()
+    let fields: Vec<AuditField> = []
+    if !e.reason.trim().is_empty() { fields.push(AuditField { name: "Reason", value: audit_quote(e.reason) }) }
+    if e.count > 1 { fields.push(AuditField { name: "Count", value: "${e.count}", inline: true }) }
+    for f in e.changes { fields.push(f.clone()) }
+    let left: u64 = 4400
+    for f in fields {
+        let size = f.name.len()+f.value.len()
+        if size <= left && card.fields.len() < 24 && f.name.len() <= 256 && f.value.len() <= 1024 {
+            card.fields.push(f.clone())
+            left -= size
+        } else {
+            transcript.push("\n${f.name}\n${f.value}\n")
+        }
+    }
+    let result = AuditPayload { card, archived_files: e.files.clone() }
+    if !transcript.is_empty() {
+        result.card.fields.push(AuditField { name: "Full record", value: "See the attached transcript." })
+        result.text_file = .Some(AuditText { filename: "transcript.txt", content: audit_clip(transcript,8388608) })
+    }
+    result
+}

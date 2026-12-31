@@ -1,0 +1,42 @@
+services:
+  hall:
+    build: .
+    image: ${HALL_IMAGE:-}
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:8080:8080"
+    volumes:
+      - ./branding.toml:/srv/branding.toml:ro
+      - ./guild:/srv/guild:ro
+    env_file: .env
+    environment:
+      HALL_BIND: 0.0.0.0:8080
+      HALL_TRUSTED_PROXIES: &gateway 172.29.231.1
+      DATABASE_URL: postgres://hall:${POSTGRES_PASSWORD:-}@postgres/hall?sslmode=disable
+
+  postgres:
+    image: postgres:18.7-trixie@sha256:07315615d76e42127d2030b527f049d8a0af49e64f2b6fe6fcde26f9ce4bf786
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: hall
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Generate POSTGRES_PASSWORD as shown in the setup guide}
+    volumes:
+      - data:/var/lib/postgresql
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "hall"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+volumes:
+  data:
+
+networks:
+  default:
+    ipam:
+      config:
+        - subnet: 172.29.231.0/28
+          gateway: *gateway

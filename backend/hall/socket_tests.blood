@@ -1,0 +1,225 @@
+namespace hall;
+
+priv fn step(mut db: pg.Conn, mut svc: Service, mut socket: Socket, fd: std.os.Fd) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } fails { pg.Error } {
+    let checked = false
+    drive(mut db,mut svc,mut socket,fd,mut checked,true)?
+}
+
+priv fn next_server(fd: std.os.Fd, mut buf: std.bytes.Bytes) -> http.WsFrame
+    needs { std.sys.Net, std.sys.Clock } fails { Malformed } {
+    for attempt in 0u64..100 {
+        if http.ws_decode_frame(buf.view_of(),8192) is .Frame { frame, consumed } {
+            buf.consume(consumed)
+            return frame.clone()
+        }
+        let _ = try std.sys.Net.recv(fd,mut buf)
+        std.sys.Clock.sleep(std.time.millis(2))
+    }
+    fail Malformed { at: 0 }
+}
+
+priv fn wire_text(frame: http.WsFrame) -> Server fails { Malformed, std.json.Bad } {
+    assert frame.opcode == 1
+    assert !frame.masked
+    std.json.decode<Server>(std.bytes.to_str(frame.payload)?)?
+}
+
+@tag("postgres")
+test "loopback v2 handshake, snapshot, both chat directions and live revocation" {
+    provide { crypto.Unaudited, std.sys.Host, tls.Disabled, Fake, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let (db, _) = test_database(fixture)?
+        defer { db.close() }
+        let wire = transport()?
+        let cfg = Config { bind: std.sys.SocketAddr.localhost(0), wire: wire.clone(), homes: [], origin: "https://staging.example", room: room() }
+        let svc = Service { config: cfg, hall: Hall { roster: mock_roster()?, directory: sample_directory() }, leading: true }
+        let _ = rows(mut db,"INSERT INTO identity_links VALUES ('1',$1,'Quartz')",[FIRST])?
+        let _ = rows(mut db,"INSERT INTO minecraft_sessions(token_hash,minecraft_uuid,expires_at) VALUES (decode($1,'hex'),$2,now()+interval '1 hour')",[hash("pretend"),FIRST])?
+        presentations(mut db,mut svc.hall)?
+        let server = std.sys.Net.listen(svc.config.bind,std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move server)
+        let client = std.sys.Net.connect(std.sys.SocketAddr.localhost(std.sys.Net.local_port(server)?),.None)?
+        defer std.sys.Net.close_quiet(move client)
+        let fd = std.sys.Net.accept_nonblocking(server)?
+        defer std.sys.Net.close_quiet(move fd)
+        let socket = Socket { number: 7, ip: "127.0.0.1", active_at: tick(), ping_at: tick()+20000 }
+        let headers = "GET /api/v1/ws HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Protocol: ${wire.subprotocol}\r\nAuthorization: Bearer pretend\r\n${wire.version_header}: 0.3.18\r\n${wire.capabilities_header}: guild_events,chat_replies,discord_links\r\n\r\n"
+        std.sys.Net.send(client,headers)?
+        assert step(mut db,mut svc,mut socket,fd)?
+        let received = std.bytes.Bytes.new()
+        let _ = std.sys.Net.recv(client,mut received)?
+        std.sys.Net.set_nonblocking(client,true)?
+        let scan: u64 = 0
+        let end = http.scan_head(received.view_of(),mut scan)?
+        let head = std.bytes.to_str(received.view_of()[0..end])?
+        assert head.starts_with("HTTP/1.1 101")
+        assert head.contains("s3pPLMBiTxaQ9kYGzzhZRbK+xOo=")
+        received.consume(end)
+        assert wire_text(next_server(client,mut received)?)? is .Welcome { .. }
+        assert wire_text(next_server(client,mut received)?)? is .PresentationSnapshot { complete: false, .. }
+        assert wire_text(next_server(client,mut received)?)? is .PresentationSnapshot { complete: true, .. }
+        let tx = std.bytes.Bytes.new()
+        let mask: Option<[u8;4]> = .Some([12,34,56,78])
+        http.ws_encode_frame_into(mut tx,true,1,std.json.encode(Client.ObserverState { v: 2, active: true }),mask)
+        http.ws_encode_frame_into(mut tx,true,1,std.json.encode(report(SECOND,"One")),mask)
+        std.sys.Net.send(client,tx.view_of())?
+        assert step(mut db,mut svc,mut socket,fd)?
+        assert step(mut db,mut svc,mut socket,fd)?
+        let ack = wire_text(next_server(client,mut received)?)?
+        assert ack is .ObservationResult { status, .. } && status == "accepted"
+        let _ = rows(mut db,"UPDATE bridge_events SET retry_at=now()")?
+        deliver(mut db,svc.hall)?
+        assert Control.posts()[0].text == "One"
+        let msg = Incoming { location: location("20"), person: "1", text: "Two",
+            sent: std.time.format_rfc3339(std.sys.Clock.wall()), reply: .Some(Reference { verified: .Some(location("1001")) }) }
+        ingest(mut db,mut svc.hall,room(),msg)?
+        assert step(mut db,mut svc,mut socket,fd)?
+        let chat = wire_text(next_server(client,mut received)?)?
+        assert chat is .Chat { content, reply, .. } && content == "Two" && reply.is_some()
+        let _ = rows(mut db,"UPDATE minecraft_sessions SET revoked_at=now()")?
+        send(mut svc.hall.peers[0],"must not reach socket")
+        assert !step(mut db,mut svc,mut socket,fd)?
+        let close = next_server(client,mut received)?
+        assert close.opcode == 8
+        assert close.payload[0] == 17 && close.payload[1] == 49
+    }
+}
+
+test "fragments allow control frames and reject unmasked, binary or unknown fields" {
+    provide { std.sys.Host, tls.Disabled } {
+        let socket = Socket { number: 8, ip: "", active_at: 0, ping_at: 0 }
+        let mask: Option<[u8;4]> = .Some([1,2,3,4])
+        http.ws_encode_frame_into(mut socket.rx,false,1,"hel",mask)
+        http.ws_encode_frame_into(mut socket.rx,true,9,"ping",mask)
+        http.ws_encode_frame_into(mut socket.rx,true,0,"lo",mask)
+        assert read_frame(mut socket).is_none()
+        assert read_frame(mut socket).is_none()
+        assert read_frame(mut socket) == .Some("hello")
+        http.ws_encode_frame_into(mut socket.rx,true,1,"hello",.None)
+        assert read_frame(mut socket).is_none() && socket.closing
+        socket.closing = false
+        http.ws_encode_frame_into(mut socket.rx,true,2,"hello",mask)
+        assert read_frame(mut socket).is_none() && socket.closing
+        assert (try std.json.decode<Client>(r#"{"type":"observer_state","v":2,"active":true,"extra":false}"#)).is_err()
+    }
+}
+
+@tag("postgres")
+test "chat backpressure survives reconnect while event replay spends no second permit" {
+    provide { crypto.Unaudited, std.sys.Host, tls.Disabled } {
+        let (db, _) = test_database(fixture)?
+        defer { db.close() }
+        let cfg = Config { bind: std.sys.SocketAddr.localhost(0), wire: transport()?, homes: [], origin: "https://staging.example", room: room() }
+        let svc = Service { config: cfg, hall: sample(), leading: true }
+        provide { std.sim.SimClockStore, std.sim.SimClock } {
+            let socket = Socket { number: 1, ip: "127.0.0.1", active_at: tick(), ping_at: tick()+20000 }
+            let line = std.json.encode(report(FIRST,"queue"))
+            svc.budgets.insert(FIRST.clone(),tick()+100000)
+            process_frame(mut db,mut svc,mut socket,0,line)?
+            assert socket.held == .Some(line.clone())
+            assert scalar(mut db,"SELECT count(*) FROM bridge_events")? == "0"
+            let next = Socket { number: 2, ip: "127.0.0.1", active_at: tick(), ping_at: tick()+20000 }
+            process_frame(mut db,mut svc,mut next,0,line)?
+            assert next.held == .Some(line.clone())
+            std.sys.Clock.sleep(std.time.millis(1000))
+            process_frame(mut db,mut svc,mut next,0,line)?
+            assert outcome(svc.hall,FIRST,FIRST).contains("accepted")
+            let msg = std.json.encode(notice(SECOND,.MemberJoined { player: "Marl" },""))
+            for _ in 0..15 { process_frame(mut db,mut svc,mut next,0,msg)? }
+            assert outcome(svc.hall,FIRST,SECOND).contains("pending")
+            assert svc.hall.limits.get("burst/$FIRST")?.len() == 1
+        }
+    }
+}
+
+@tag("postgres")
+test "the Discord insert rejects revoked, expired and relinked recipients in one batch" {
+    provide { crypto.Unaudited, std.sys.Host, tls.Disabled } {
+        let (db, _) = test_database(fixture)?
+        defer { db.close() }
+        let h = sample()
+        for p in h.peers {
+            let _ = rows(mut db,"INSERT INTO identity_links VALUES ($1,$2,'Silt')",[p.account.person.clone(),p.account.uuid.clone()])?
+            let _ = rows(mut db,"INSERT INTO minecraft_sessions VALUES(decode($1,'hex'),$2,now()-interval '1 day',now()+interval '1 day')",[p.digest.clone(),p.account.uuid.clone()])?
+        }
+        let _ = rows(mut db,"UPDATE minecraft_sessions SET revoked_at=now() WHERE minecraft_uuid=$1",[SECOND])?
+        let _ = rows(mut db,"UPDATE minecraft_sessions SET expires_at=now() WHERE minecraft_uuid=$1",[THIRD])?
+        let _ = rows(mut db,"UPDATE identity_links SET discord_user_id='32' WHERE minecraft_uuid=$1",[FOURTH])?
+        let msg = Incoming { person: "1", location: location("333"), text: "hello", sent: std.time.format_rfc3339(std.sys.Clock.wall()) }
+        ingest(mut db,mut h,room(),msg)?
+        let revoked = std.mem.take(mut h.revoked) ?? fail NotFound {}
+        enforce(mut h,revoked,tick())?
+        assert h.peers[0].close == 0 && !h.peers[0].tx.is_empty()
+        for i in 1..4 { assert h.peers[i].close == 4401 && h.peers[i].tx.is_empty() }
+    }
+}
+
+@tag("postgres")
+test "client text excludes zero bytes before any v2, v3 or HTTP handler" {
+    provide { crypto.Unaudited, std.sys.Host, tls.Disabled } {
+        let (db, svc) = test_database(open_room)?
+        defer { db.close() }
+        room_frame(mut db,mut svc,0,HI3)?
+        svc.hall.peers[0].tx.clear()
+        for v3 in [true,false] {
+            svc.hall.peers[0].v3 = v3
+            let socket = Socket { number: 1, ip: "127.0.0.1", active_at: tick(), ping_at: tick() }
+            let bad = if v3 { r#"{"type":"do","id":"a","action":"join","event":"\u0000"}"# }
+                else { std.json.encode(report(SECOND,"a\0b")) }
+            process_frame(mut db,mut svc,mut socket,0,bad)?
+            assert svc.hall.peers[0].tx.is_empty()
+            if !v3 { assert socket.closing }
+        }
+        assert scalar(mut db,"SELECT count(*) FROM room_requests")? == "0"
+        for path in ["/health/live?q=%00","/api/v3/images/%00"] {
+            assert routed(mut db,mut svc,path)?.status == 400
+        }
+        let raw = "GET /health/live HTTP/1.1\r\nHost: test\r\nX-Note: a\0b\r\n\r\n"
+        let scan: u64 = 0
+        let parsed = http.next_request(raw,mut scan,8192)
+        if parsed is .Whole { req } {
+            assert route(mut db,mut svc,req,raw,"127.0.0.1",1)?.status==400
+        } else { assert parsed is .Refused { .. } }
+        assert routed(mut db,mut svc,"/health/live")?.status == 200
+    }
+}
+
+@tag("postgres")
+test "data and constraint failures close one socket but schema failures still escape" {
+    provide { crypto.Unaudited, std.sys.Host, tls.Disabled } {
+        let (db, svc) = test_database(open_room)?
+        defer { db.close() }
+        room_frame(mut db,mut svc,0,HI3)?
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0),std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let client = std.sys.Net.connect(std.sys.SocketAddr.localhost(std.sys.Net.local_port(listener)?),.None)?
+        defer std.sys.Net.close_quiet(move client)
+        let fd = std.sys.Net.accept_nonblocking(listener)?
+        defer std.sys.Net.close_quiet(move fd)
+        let checked = true
+        for code in ["22021","23514","42P01"] {
+            let _ = db.simple_query("""
+                CREATE OR REPLACE FUNCTION pg_temp.reject_request() RETURNS trigger LANGUAGE plpgsql AS '
+                    BEGIN RAISE EXCEPTION USING ERRCODE = ''$code''; END';
+                CREATE OR REPLACE TRIGGER reject BEFORE INSERT ON room_requests
+                FOR EACH ROW EXECUTE FUNCTION pg_temp.reject_request()
+                """)?
+            let s = Socket { number: 1, ip: "127.0.0.1", active_at: tick(), ping_at: tick()+20000, upgraded: true, buffered: true }
+            http.ws_encode_frame_into(mut s.rx,true,1,r#"{"type":"do","id":"test","action":"swap"}"#,.Some([1,2,3,4]))
+            let result = try drive(mut db,mut svc,mut s,fd,mut checked,false)
+            if code == "42P01" { assert result is .Err(.Server(e)) && e.code == code }
+            else { assert result is .Ok(false) }
+            assert scalar(mut db,"SELECT 1")? == "1"
+        }
+    }
+}
+
+test "wire checks distinguish a JSON zero byte from a literal escaped backslash" {
+    assert !json_input("a\0b")
+    assert !json_input(r#"{"popup":[{"value":"\u0000"}]}"#)
+    assert !json_input(r#"{"\u0000":1}"#)
+    assert !json_input(r#"{"name":"\\u0000\\\u0000"}"#)
+    assert json_input(r#"{"name":"\\u0000"}"#)
+    assert !request_error("08006") && !request_error("42P01")
+    assert request_error("22003") && request_error("23505")
+}

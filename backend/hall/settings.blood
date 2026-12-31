@@ -1,0 +1,221 @@
+namespace hall
+
+@derive(Copy)
+priv enum Kind { Switch, Number, Choice, Role, Roles, Channel, Pings, Name, Aliases, Categories, Ignored, Applications }
+@derive(Copy)
+priv enum Who { Server, Editor }
+priv struct Setting {
+    key: str, topic: str, kind: Kind, label: str, help: str, placeholder: str = "",
+    who: Who = .Server, min: u64 = 1, max: u64 = 1, initial: Vec<str> = [], options: Vec<discord.Choice> = [],
+}
+
+priv struct Topic { value: str, label: str, emoji: str, fallback: str }
+
+priv fn topics(manager: bool, detail: bool = false, enabled: Vec<Feature> = []) -> Vec<Topic> {
+    let list = [Topic { value: "home", label: "Overview", emoji: "settings", fallback: "⚙️" }]
+    if manager {
+        list.push(Topic { value: "channels", label: "Channels", emoji: "chat", fallback: "💬" })
+        list.push(Topic { value: "roles", label: "Bridge roles", emoji: "shield", fallback: "🛡️" })
+        if enabled.contains(.Applications) { list.push(Topic { value: "applications", label: "Applications", emoji: "apply", fallback: "📨" }) }
+        if enabled.contains(.Guests) { list.push(Topic { value: "guests", label: "Guest passes", emoji: "guest", fallback: "🎟️" }) }
+        if enabled.contains(.Progression) { list.push(Topic { value: "progression", label: "Progression", emoji: "chart", fallback: "📈" }) }
+        if enabled.contains(.Audit) { list.push(Topic { value: "audit", label: "Audit log", emoji: "scroll", fallback: "📋" }) }
+        list.push(Topic { value: "access", label: "Settings access", emoji: "key", fallback: "🔑" })
+    }
+    list.push(Topic { value: "pings", label: "Role pings", emoji: "bell", fallback: "🔔" })
+    list.push(Topic { value: "history", label: "History", emoji: "scroll", fallback: "📜" })
+    if detail { list.push(Topic { value: "ping", label: "Role ping", emoji: "target", fallback: "🎯" }) }
+    list
+}
+
+priv fn catalog() -> Vec<Setting> {
+    [
+        Setting { key: "applications", topic: "applications", kind: .Applications, label: "Applications", help: "Tracks, channels and review settings" },
+        Setting { key: "bridge", placeholder: "Pick a channel", topic: "channels", kind: .Channel, label: "Guild chat", help: "Players and Discord talk here. Joins and rank changes too." },
+        Setting { key: "eco", placeholder: "Pick a channel", topic: "channels", kind: .Channel, label: "Guild log", help: "Bank, rewards, alliances and territory changes." },
+        Setting { key: "speakers", placeholder: "Pick speaker roles", topic: "roles", kind: .Roles, max: 25, label: "Bridge speakers", help: "Members with one of these roles can send chat to the game." },
+        Setting { key: "ranks", placeholder: "Pick rank roles", topic: "roles", kind: .Roles, max: 10, label: "Rank roles", help: "Unlock /link and /online. The highest coloured rank sets the badge." },
+        Setting { key: "hosts", placeholder: "Pick inviter roles", topic: "guests", kind: .Roles, min: 0, max: 10, label: "Who can invite", help: "These roles can issue, extend and end passes. Guests can use /link without a rank." },
+        Setting { key: "stay", topic: "guests", kind: .Number, min: 1, max: 30, initial: ["7"], label: "Longest stay in days", help: "Choose 1, 7 or 30 days. Extensions follow this limit too." },
+        Setting { key: "always", placeholder: "Pick guest roles", topic: "guests", kind: .Roles, min: 0, max: 10, label: "Always let in", help: "Linked players with these roles can visit without a pass for as long as they hold a role." },
+        Setting { key: "role_chat", topic: "guests", kind: .Switch, initial: ["off"], label: "Guild chat for these roles", help: "Share guild lines with guests admitted by Always let in." },
+        Setting { key: "guest_chat", topic: "guests", kind: .Switch, initial: ["off"], label: "Guild chat for passes", help: "Default for passes without a choice. An inviter can set this per pass with /guest." },
+        Setting { key: "record", topic: "progression", kind: .Switch, initial: ["off"], label: "Record play", help: "Track changes in visible guild stats. The first reading sets the starting point." },
+        Setting { key: "levels", topic: "progression", kind: .Switch, initial: ["off"], label: "Levels", help: "Earn XP for recorded play and Discord chat." },
+        Setting { key: "cards", topic: "progression", kind: .Switch, initial: ["off"], label: "Daily quests", help: "Offer up to three familiar activities. Each one pays once." },
+        Setting { key: "weekly", topic: "progression", kind: .Switch, initial: ["off"], label: "Weekly quests", help: "Finish a familiar activity or play on several days. Either earns one reward." },
+        Setting { key: "guild_quest", topic: "progression", kind: .Switch, initial: ["off"], label: "Guild quest", help: "Finish raids together each week. Everyone active earns the reward." },
+        Setting { key: "coins", topic: "progression", kind: .Switch, initial: ["off"], label: "Wallet", help: "Pay for completed quests. When off, show a tick." },
+        Setting { key: "events", topic: "progression", kind: .Switch, initial: ["off"], label: "Events", help: "Schedule guild activities with /event. Record play tracks who took part." },
+        Setting { key: "shop", topic: "progression", kind: .Switch, initial: ["off"], label: "Shop", help: "Buy and wear looks. Only players with the mod can see them." },
+        Setting { key: "paused", topic: "audit", kind: .Categories, min: 0, max: 14, label: "Paused categories", help: "Select everything to leave out. Clear to record all 14 categories.", placeholder: "All categories are recorded" },
+        Setting { key: "ignored", topic: "audit", kind: .Ignored, min: 0, max: 128, label: "Ignored channels", help: "Pick a channel to pause it or resume recording. Its threads follow it.", placeholder: "Pause or resume a channel" },
+        Setting { key: "editors", placeholder: "Pick editor roles", topic: "access", kind: .Roles, min: 0, max: 10, label: "Ping editors", help: "Can manage pings. Server managers keep full access." },
+        Setting { key: "pings", topic: "pings", kind: .Pings, min: 0, max: 20, who: .Editor, label: "Role pings", help: "Choose a role, then give it a shortcut." },
+        Setting { key: "role", placeholder: "Pick a role", topic: "ping", kind: .Role, who: .Editor, label: "Notify", help: "These shortcuts mention this role in guild chat." },
+        Setting { key: "who", placeholder: "Pick a rank or role", topic: "ping", kind: .Choice, who: .Editor, initial: ["everyone"], label: "Who can ping", help: "Home guilds only. Discord roles require a linked account." },
+        Setting { key: "on", topic: "ping", kind: .Switch, who: .Editor, initial: ["off"], label: "In-game ping", help: "When off, shortcuts stay plain text." },
+        Setting { key: "name", topic: "ping", kind: .Name, max: 40, who: .Editor, label: "Name", help: "A short display name, like Defender" },
+        Setting { key: "aliases", topic: "ping", kind: .Aliases, max: 5, who: .Editor, label: "Shortcuts", help: "def, defend" },
+        Setting { key: "person", topic: "ping", kind: .Number, min: 0, max: 300, who: .Editor, initial: ["30"], label: "Pause per person (seconds)", help: "Minimum time since this player pinged any role" },
+        Setting { key: "pause", topic: "ping", kind: .Number, min: 0, max: 600, who: .Editor, initial: ["120"], label: "Pause per role (seconds)", help: "Minimum time since anyone pinged this role" },
+    ]
+}
+
+@derive(std.Json)
+priv struct Values { fields: Map<str,Vec<str>> = Map.new() }
+@derive(std.Json)
+priv struct Document { forms: Map<str,std.json.Value> = Map.new(), @std.Json(omit_empty) applications: Option<std.json.Value> = .None, root: Values = Values {}, pings: Vec<Values> = [] }
+priv struct Book { progression: bool = false, guild: str = "", space: str = "pg_temp", revision: u64 = 0, doc: Document = Document {} }
+
+priv fn setting(key: str) -> Option<Setting> {
+    catalog().find { s => s.key == key }
+}
+
+priv fn values(v: Values, key: str) -> Vec<str> {
+    v.fields.get(key) ?? (setting(key) ?? return []).initial
+}
+
+priv fn one(v: Values, key: str) -> str {
+    values(v,key).get_cloned(0) ?? ""
+}
+
+priv fn seed(cfg: Config) -> Document {
+    let v = Values {}
+    if snowflake(cfg.room.channel) { v.fields.insert("bridge",[cfg.room.channel.clone()]) }
+    if snowflake(cfg.eco) && cfg.eco != cfg.room.channel { v.fields.insert("eco",[cfg.eco.clone()]) }
+    let roles: Vec<str> = []
+    for id in cfg.room.roles {
+        if snowflake(id) && id != cfg.room.guild && !roles.contains(id) { roles.push(id.clone()) }
+    }
+    if !roles.is_empty() { for key in ["ranks","speakers"] { v.fields.insert(key.clone(),roles.clone()) } }
+    if cfg.lab.is_some() && cfg.bench_levels { v.fields.insert("levels",["on"]) }
+    Document { root: v }
+}
+
+priv fn migrate(mut db: pg.Conn, space: str) needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+    if space == "hall" { let _ = db.simple_query("CREATE SCHEMA IF NOT EXISTS hall")? }
+    else if space != "pg_temp" { fail .Config("settings schema") }
+    let _ = db.simple_query("CREATE TABLE IF NOT EXISTS $space.migrations(version int PRIMARY KEY)")?
+    let version = scalar(mut db,"SELECT coalesce(max(version),0) FROM $space.migrations")?
+    if version == "2" { return }
+    if version == "0" {
+        let _ = db.simple_query("""
+            CREATE TABLE $space.settings(guild text PRIMARY KEY, rev bigint NOT NULL DEFAULT 0, doc jsonb NOT NULL);
+            CREATE TABLE $space.history(guild text, rev bigint, actor text NOT NULL, changed timestamptz NOT NULL DEFAULT now(),
+              key text NOT NULL, was jsonb NOT NULL, current_doc jsonb NOT NULL, summary text NOT NULL, PRIMARY KEY(guild,rev));
+            CREATE TABLE $space.ping_uses(event_id uuid, role_id text, guild text NOT NULL, person text NOT NULL,
+              account uuid NOT NULL, used_at timestamptz NOT NULL DEFAULT now(), PRIMARY KEY(event_id,role_id));
+            CREATE INDEX ON $space.ping_uses(guild,used_at);
+            INSERT INTO $space.migrations VALUES(1);
+            """)?
+    } else if version != "1" { fail .Config("unknown settings version") }
+    let _ = db.simple_query("""
+        ALTER TABLE $space.ping_uses ADD COLUMN notify_on integer NOT NULL DEFAULT 1;
+        INSERT INTO $space.migrations VALUES(2);
+        """)?
+}
+
+priv fn isolated_lab(cfg: Config) -> bool { cfg.lab.is_some() && !cfg.shared_lab }
+
+priv fn settings_space(cfg: Config) -> str { if isolated_lab(cfg) { "pg_temp" } else { "hall" } }
+
+priv fn reserved_channel(cfg: Config, doc: Document) -> bool {
+    for id in [one(doc.root,"bridge"),one(doc.root,"eco")] {
+        if !id.is_empty() && (id == cfg.audit_channel || id == cfg.territory_channel || id == cfg.check_channel) { return true }
+    }
+    false
+}
+
+priv fn load_book(mut db: pg.Conn, cfg: Config) -> Book needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+    let space = settings_space(cfg)
+    let guild = cfg.room.guild
+    let data = rows(mut db,"SELECT rev,doc FROM $space.settings WHERE guild=$1",[guild.clone()])?
+    if data.is_empty() { fail .Config("no settings") }
+    let doc = std.json.decode<Document>(data[0][1]) ?? fail .Codec("settings")
+    if reserved_channel(cfg,doc) { fail .Config("reserved channel") }
+    Book { progression: owns(cfg,.Progression), guild: guild.clone(), space, revision: std.num.parse_u64(data[0][0]) ?? fail .Codec("revision"), doc }
+}
+
+priv fn install_book(mut db: pg.Conn, cfg: Config) -> Book needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+    let space = settings_space(cfg)
+    db.tx<Book>({ mut tx: pg.Conn =>
+        migrate(mut tx,space)?
+        let _ = tx.simple_query("""
+            CREATE TABLE IF NOT EXISTS $space.gateway_starts(application text PRIMARY KEY, started timestamptz NOT NULL, spacing int NOT NULL);
+            CREATE TABLE IF NOT EXISTS $space.gateway_session(
+                application text PRIMARY KEY, guild text NOT NULL, intents bigint NOT NULL, session_id text NOT NULL,
+                resume_url text NOT NULL, seq bigint NOT NULL, commands bigint NOT NULL,
+                audit_needed bigint NOT NULL, seen timestamptz NOT NULL DEFAULT now())
+            """)?
+        install_room(mut tx,space)?
+        if owns(cfg,.Progression) { install_progression(mut tx,space)? }
+        if owns(cfg,.Guests) { install_guests(mut tx,space)? }
+        if owns(cfg,.Prune) { install_prune(mut tx,cfg)? }
+        if owns(cfg,.Applications) { install_access(mut tx,cfg)? }
+        let _ = rows(mut tx,"INSERT INTO $space.settings(guild,doc) VALUES($1,$2::jsonb) ON CONFLICT DO NOTHING",[cfg.room.guild.clone(),std.json.encode(seed(cfg))])?
+        let b = load_book(mut tx,cfg)?
+        if owns(cfg,.Applications) { import_applications(mut tx,mut b)? }
+        if owns(cfg,.Progression) { install_levels(mut tx,b,cfg.progression)? }
+        if owns(cfg,.Audit) {
+            install_audit(mut tx,AuditLog { guild: b.guild.clone(), channel: cfg.audit_channel.clone(), bot: cfg.application.clone(), ns: space.clone() })?
+            import_audit(mut tx,mut b)?
+        }
+        b
+    })?
+}
+
+priv fn elect_book(mut db: pg.Conn, cfg: Config) -> Option<Book> needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+    if !elect(mut db)? { return .None }
+    .Some(install_book(mut db,cfg)?)
+}
+
+priv fn commit_change(mut db: pg.Conn, b: Book, doc: Document, actor: str, key: str, summary: str) -> bool
+    needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+    let ns = b.space
+    scalar(mut db,"""
+        WITH previous AS (
+            SELECT * FROM $ns.settings WHERE guild=$1 AND rev=$2::bigint FOR UPDATE
+        ), saved AS (
+            UPDATE $ns.settings s SET rev=s.rev+1, doc=$3::jsonb FROM previous p
+            WHERE s.guild=p.guild AND s.rev=p.rev RETURNING s.rev,p.doc,s.doc AS current_doc
+        )
+        INSERT INTO $ns.history(guild,rev,actor,key,was,current_doc,summary)
+          SELECT $1,rev,$4,$5,doc,current_doc,$6 FROM saved RETURNING rev
+        """,[b.guild.clone(),"${b.revision}",std.json.encode(doc),actor.clone(),key.clone(),summary.clone()])? != ""
+}
+
+priv fn apply_book(mut svc: Service, move b: Book) {
+    let v = b.doc.root
+    if b.progression && !svc.hall.peers.is_empty() {
+        for key in ["levels","coins","cards","weekly","guild_quest"] {
+            if one(svc.hall.book.doc.root,key) != one(v,key) {
+                svc.hall.progress_due = true
+                svc.hall.retry_quests = true
+                if key == "levels" { svc.hall.people_due = 0 }
+            }
+        }
+    }
+    let guests = if owns(svc.config,.Guests) { values(v,"always") } else { [] }
+    let old = svc.hall.book.doc.root
+    if guests != svc.config.room.guest_roles || one(old,"role_chat") != one(v,"role_chat") || one(old,"guest_chat") != one(v,"guest_chat") {
+        svc.hall.revisit = true
+    }
+    svc.config.room.guest_roles = guests
+    let bridge = one(v,"bridge")
+    let eco = one(v,"eco")
+    let ranks = values(v,"ranks")
+    if svc.config.room.channel != bridge || svc.config.eco != eco || svc.config.room.roles != ranks {
+        svc.live.epoch += 1
+        svc.live.sync_at = 0
+        svc.live.routes.clear()
+        svc.live.bridge = Backoff {}
+        svc.live.economy = Backoff {}
+    }
+    svc.config.room.channel = bridge
+    svc.config.eco = eco
+    svc.config.room.roles = ranks
+    svc.config.room.speakers = .Some(values(v,"speakers"))
+    svc.live.events_at = if b.progression && one(v,"events")=="on" { 0 } else { std.u64.MAX }
+    svc.hall.book = move b
+}

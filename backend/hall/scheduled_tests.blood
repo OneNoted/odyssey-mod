@@ -1,0 +1,81 @@
+namespace hall
+
+@tag("postgres")
+test "A manager sets a picture and a join-only race from the shared event draft" {
+    provide { crypto.Unaudited, std.sys.Host, tls.Disabled } {
+        let (db, svc) = test_database(event_service)?
+        defer { db.close() }
+        let menu = signed(svc,"scheduled")
+        assert press(mut db,mut svc,menu)?.contains("Custom quest")
+        let create = signed(svc,"scheduled","new")
+        let modal = std.json.Value.parse(press(mut db,mut svc,create,["custom"])?)?
+        let form = string(modal,"custom_id")
+        let raw = """
+            {"type":5,"id":"2","token":"fake","application_id":"90","guild_id":"60","channel_id":"81","message":{"id":"3"},
+             "member":{"user":{"id":"1"},"permissions":"32"},"data":{"custom_id":"$form","components":[]}}
+            """
+        let i = discord.parse_interaction(raw,std.sys.Clock.now())?
+        i.components=popup_text([("name","Boat race"),("when","Tomorrow 20:00 UTC"),("ends","Tomorrow 21:00 UTC"),("reward","Normal")])
+        assert reply_text(event_interaction(mut db,mut svc,i,std.json.Value.parse(raw)?)?).contains("Activity and goal")
+        let cid = settings_cid(svc,"1") ?? fail NotFound {}
+        assert press(mut db,mut svc,cid.seal(1,"event","art/1")?,["ship"])?.contains("Boat race")
+        assert press(mut db,mut svc,cid.seal(1,"event","goal/1")?)?.contains("everyone who joins")
+        let terms = r#"[{"component":{"custom_id":"kind","values":["joined"]}},{"component":{"custom_id":"pay","value":"35"}},{"component":{"custom_id":"each","value":false}},{"component":{"custom_id":"join","value":false}}]"#
+        assert press(mut db,mut svc,cid.seal(1,"event","terms/1")?,[],terms)?.contains("Everyone who joins")
+        assert press(mut db,mut svc,cid.seal(1,"event","post/1")?)?.contains("scheduled")
+        let b = svc.hall.book.clone()
+        assert attend(mut db,b,"11","e1",true)?.is_empty()
+        assert attend(mut db,b,"12","e1",true)?.is_empty()
+        assert attend(mut db,b,"12","e1",false)?.is_empty()
+        assert event_list(mut db,b,"11")?.contains("ship")
+        let _ = db.simple_query("UPDATE event SET state='running',starts=now()-interval '1 hour',ends=now(),settle=now()")?
+        assert close_events(mut db,b)?==[["11","Boat race","35"]]
+        assert close_events(mut db,b)?.is_empty()
+    }
+}
+
+@tag("postgres")
+test "Personal goals separate players and require the whole reading after joining" {
+    provide { crypto.Unaudited, std.sys.Host, tls.Disabled } {
+        let (db, svc) = test_database(event_service)?
+        defer { db.close() }
+        let b = svc.hall.book
+        let _ = db.simple_query("""
+            INSERT INTO event(guild,creator,channel,interaction,version,template,label,icon,kind,goal,individual,must_join,starts,ends,settle,pay,state)
+              SELECT '60','1','81',n,1,'custom',n,'cave','cave',2,true,n='Join',now()-interval '1 hour',now()+interval '1 hour',now()+interval '3 hours',20,'running'
+              FROM unnest(array['Join','Auto']) n;
+            INSERT INTO event_person(event,person,joined) SELECT id,'11',now()-interval '35 minutes' FROM event;
+            INSERT INTO event_person(event,person,joined) SELECT id,'12',now()-interval '29 minutes' FROM event;
+            INSERT INTO gain(guild,account,home,joined,person,kind,amount,since,seen,for_events)
+              SELECT '60',account::uuid,'$HOME',1,person,'cave',units,now()-interval '30 minutes',now()-interval '28 minutes',true
+              FROM (VALUES('$FIRST','11',2),('$SECOND','12',2),('$FOURTH','13',1)) v(account,person,units)
+            """)?
+        let events = array(field(std.json.Value.parse(event_list(mut db,b,"11")?)?,"events"))
+        assert events.len()==2 && number(field(events[0],"goal"),"done")==2
+        let _ = db.simple_query("UPDATE event SET ends=now(),settle=now()")?
+        assert close_events(mut db,b)?.len()==3
+        assert scalar(mut db,"SELECT count(*) FROM event_person WHERE counted")?=="4"
+        assert scalar(mut db,"SELECT count(*) FROM event_person WHERE counted AND person='13'")?=="1"
+        assert rows(mut db,"SELECT person,reason FROM ledger ORDER BY person,reason")?==[["11","Auto"],["11","Join"],["12","Auto"]]
+    }
+}
+
+@tag("postgres")
+test "Shared goals add independent counters and take the busier mirrored account" {
+    provide { crypto.Unaudited, std.sys.Host, tls.Disabled } {
+        let (db, b) = test_database(test_book)?
+        defer { db.close() }
+        b.doc.root.fields.insert("coins",["on"])
+        let _ = db.simple_query("""
+            INSERT INTO event(guild,creator,channel,interaction,version,template,label,icon,kind,goal,starts,ends,settle,pay,state)
+              SELECT '60','1','81',k,1,'custom',k,'event',k,5,now()-interval '1 hour',now()-interval '10 minutes',now(),10,'running'
+              FROM unnest(array['cave','dungeon','quest','lootrun','war','raid','world']) k;
+            INSERT INTO gain(guild,account,home,joined,person,kind,amount,since,seen,for_events)
+              SELECT '60',account::uuid,'$HOME',1,'11',kind,units,now()-interval '30 minutes',now()-interval '28 minutes',true
+              FROM event CROSS JOIN (VALUES('$FIRST',2),('$SECOND',3)) v(account,units)
+            """)?
+        assert close_events(mut db,b)?.len()==4
+        assert rows(mut db,"SELECT reason FROM ledger ORDER BY reason")?==[["cave"],["dungeon"],["lootrun"],["quest"]]
+        assert scalar(mut db,"SELECT count(*) FROM event WHERE total=3")?=="3"
+    }
+}

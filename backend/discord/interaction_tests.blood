@@ -1,0 +1,204 @@
+namespace discord
+
+priv fn interaction(kind: u64, taken: u64) -> Interaction fails { Error } {
+    let member = r#"{"user":{"id":"3"},"roles":["4","5"]}"#
+    let d = r#"{"name":"settings","custom_id":"open","values":["one"],"components":[{"value":true}]}"#
+    let data = "{\"id\":\"1\",\"application_id\":\"2\",\"type\":$kind,\"token\":\"synthetic\",\"member\":$member,\"data\":$d}"
+    parse_interaction(data, taken)?
+}
+
+test "initial reply, followup and edits share the arrival deadline and never send bot auth" {
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed, Offline } {
+        let r = Rest.new(config())
+        defer { r.close() }
+        let i = interaction(2, std.sys.Clock.now())?
+        assert i.user.text() == "3" && i.roles.len() == 2 && i.values[0] == "one"
+        assert (try i.edit_original(r, "{}")) is .Err(.Malformed)
+        Fake.reply(204, "")
+        Fake.reply(200, "{}")
+        Fake.reply(200, r#"{"id":"7"}"#)
+        Fake.reply(200, "{}")
+        Fake.reply(204, "")
+        i.answer(r, .Defer { ephemeral: true })?
+        assert (try i.answer(r, .DeferUpdate)) is .Err(.Api { code: .Some(40060), sent: false, .. })
+        i.edit_original(r, r#"{"flags":32768,"components":[]}"#)?
+        let id = i.followup(r, r#"{"flags":4,"content":"hi"}"#, true)?
+        i.edit_followup(r, id, "{}")?
+        i.delete_original(r)?
+        let calls = Fake.requests()
+        assert calls.len() == 5
+        for c in calls { assert !c.headers.contains("authorization") }
+        assert calls[0].timeout.total_ms == 3000 && calls[0].timeout.connect_ms == 3000
+        assert calls[0].url.ends_with("/interactions/1/synthetic/callback")
+        let defer_data = field(sent_json(calls[0])?, "data")
+        assert number(defer_data, "flags")? == 64 && defer_data.len() == 1
+        assert calls[1].url.ends_with("/messages/@original")
+        assert number(sent_json(calls[2])?, "flags")? == 68
+        assert calls[3].url.ends_with("/messages/7")
+        std.sys.Clock.Test.advance(std.time.seconds(900))
+        assert (try i.edit_original(r, "{}")) is .Err(.TooLate { sent: false })
+        assert Fake.requests().len() == 5
+    }
+}
+
+test "queue, bucket and expiry consume three seconds, global bot limit does not" {
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed, Offline } {
+        let r = Rest.new(config())
+        defer { r.close() }
+        let i = interaction(2, std.sys.Clock.now())?
+        std.sys.Clock.Test.advance(std.time.millis(2990))
+        Fake.push(.RateLimited { retry_after_ms: 20, global: false })
+        let reply = Reply.Defer { ephemeral: false }
+        assert (try i.answer(r, reply)) is .Err(.TooLate { sent: false })
+        assert Fake.requests()[0].timeout.total_ms == 10
+        std.sys.Clock.Test.advance(std.time.millis(10))
+        assert (try i.answer(r, reply)) is .Err(.TooLate { sent: false })
+        assert Fake.requests().len() == 1
+        std.sys.Clock.Test.advance(std.time.millis(10))
+        Fake.push(.RateLimited { retry_after_ms: 60_000, global: true })
+        assert (try r.call(create())) is .Err(.RateLimited { .. })
+        let fresh = interaction(2, std.sys.Clock.now())?
+        Fake.reply(204, "")
+        fresh.answer(r, reply)?
+        assert Fake.requests().len() == 3
+    }
+}
+
+test "Discord 40060 is terminal, allows editing and does not echo the token" {
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed, Offline } {
+        let r = Rest.new(config())
+        defer { r.close() }
+        let i = interaction(3, std.sys.Clock.now())?
+        Fake.reply(400, r#"{"code":40060,"message":"synthetic"}"#)
+        let result = try i.answer(r, .DeferUpdate)
+        assert result is .Err(e) && !std.text.show(e).contains("synthetic")
+        Fake.reply(200, "{}")
+        i.edit_original(r, "{}")?
+        assert Fake.requests().len() == 2
+    }
+}
+
+test "message, update, deferred update, modal and autocomplete shapes" {
+    let i = interaction(3, 0)?
+    let body = r#"{"content":"@everyone","flags":32768}"#
+    let message = json<std.json.Value>(callback(i, .Message { body: body.clone(), ephemeral: true })?)?
+    assert number(message, "type")? == 4 && number(field(message, "data"), "flags")? == 32832
+    let update = json<std.json.Value>(callback(i, .Update { body })?)?
+    assert number(update, "type")? == 7
+    assert field(field(update, "data"), "allowed_mentions").encode() == r#"{"parse":[]}"#
+    assert callback(i, .DeferUpdate)? == "{\"type\":6}"
+    let form = components([Component.label("Why?", Component.input("why", .Paragraph, true))])?
+    let modal = Reply.Modal { title: "Test", custom_id: "form", components: form }
+    assert number(json<std.json.Value>(callback(i, modal)?)?, "type")? == 9
+    assert (try callback(interaction(5, 0)?, modal)) is .Err(.Malformed)
+    let autocomplete = interaction(4, 0)?
+    let choices = std.json.encode(Vec.filled<str>(26, "x"))
+    assert (try callback(autocomplete, .Autocomplete { choices })) is .Err(.TooLong)
+    let valid = Reply.Autocomplete { choices: r#"[{"name":"a","value":"1"}]"# }
+    assert number(json<std.json.Value>(callback(autocomplete, valid)?)?, "type")? == 8
+}
+
+test "custom ids reject every changed byte, key, purpose and wrong actor binding" {
+    let c = Cid.derive([1; 32], "guest/3")
+    let text = c.seal(1, "extend", "row:å")?
+    assert c.open(text) == .Some((1, "extend", "row:å"))
+    for i in 0..text.len() {
+        let bytes = std.bytes.of_str(text)
+        bytes[i] = if bytes[i] == 'a' { 'b' } else { 'a' }
+        assert c.open(std.text.from_utf8(bytes)?).is_none()
+    }
+    assert Cid.derive([1; 32], "guest/4").open(text).is_none()
+    assert Cid.derive([2; 32], "guest/3").open(text).is_none()
+    assert (try c.seal(1, "x", "a".repeat(64))) is .Err(.TooLong)
+    assert (try c.seal(2, "x", "")) is .Err(.Malformed)
+}
+
+test "builders preserve nested components, escape text, bound counts and enforce unique ids" {
+    let button = Component.button("go", "Go", 1, false)
+    let menu = Component.overflow([Component.action("other", "Other")])
+    let row = Component.row([button, menu])
+    let panel = Component.container([
+        Component.section([Component.text("A \"quoted\" title")], Component.thumbnail("attachment://a.png")),
+        Component.separator(true), Component.gallery(["attachment://b.jpg"]),
+        Component.collapsible("Earlier", [Component.file("build.jar"), row.clone()])
+    ], .Some(123))
+    let body = components([panel])?
+    assert body.contains("attachment://build.jar") && body.contains("\"groups\"")
+    let options: Vec<Choice> = [Choice { label: "a", value: "1" }, Choice { label: "b", value: "2" }]
+    for s in [Select.Strings(options.clone()), .Users, .Roles, .Channels, .Checkboxes(options.clone()), .Radio(options)] {
+        assert components([Component.label("Pick", Component.select("a", s))])?.contains("custom_id")
+    }
+    assert components([Component.label("Confirm", Component.checkbox("ok", true))])?.contains("default")
+    assert (try components([row.clone(), row])) is .Err(.Malformed)
+    assert (try components([Component.text("x".repeat(4000)), Component.text("a")])) is .Err(.TooLong)
+    assert (try components(Vec.filled<Component>(41, Component.text("ok")))) is .Err(.TooLong)
+}
+
+test "selects occupy their own row and link buttons use URLs" {
+    let row = Component.row([Component.select("a", .Users), Component.button("go", "Go", 2, false)])
+    assert (try components([row])) is .Err(.Malformed)
+    assert (try components([Component.button("go", "Go", 5, false)])) is .Err(.Malformed)
+    assert components([Component.link("https://example.org", "Open")])?.contains("\"url\"")
+}
+
+test "wrong-user modal, malformed roles and snowflakes" {
+    let form = interaction(5, 0)?
+    let secret: [u8; 32] = [7; 32]
+    let id = Cid.derive(secret, "apply/4").seal(1, "form", "12")?
+    assert Cid.derive(secret, "apply/${form.user.text()}").open(id).is_none()
+    for bad in ["", "+1", "-1", "0", "01", "18446744073709551616"] {
+        assert (try Id.from_str(bad)) is .Err(.Malformed)
+    }
+    let raw = r#"{"type":5,"id":"1","application_id":"2","member":{"user":{"id":"3"},"roles":[null]},"data":{},"token":"fake"}"#
+    assert (try parse_interaction(raw, 0)) is .Err(.Malformed)
+}
+
+test "one person's slow answer never holds up another's" {
+    provide { std.sys.Clock.Test } {
+        let limits = Limits {}
+        let deadline = std.sys.Clock.now() + 3000 * MS
+        for path in ["/interactions/1/a/callback", "/interactions/2/b/callback", "/webhooks/9/a", "/webhooks/9/b"] {
+            let target = route(.Post, path, true)?
+            assert acquire(mut limits, target, false, deadline, false)? is .Send { .. }
+        }
+        let again = route(.Post, "/interactions/1/a/callback", true)?
+        assert acquire(mut limits, again, false, deadline, false)? is .Wait(_)
+    }
+}
+
+test "an answer whose reply was lost can still be edited" {
+    for fault in [Fault.LostResponse, Fault.Timeout, Fault.ServerError] {
+        provide { std.sys.Clock.Test, std.sys.Random.Fixed, Offline } {
+            let r = Rest.new(config())
+            defer { r.close() }
+            let i = interaction(2, std.sys.Clock.now())?
+            Fake.push(fault)
+            assert (try i.answer(r, .Defer { ephemeral: true })).is_err()
+            Fake.reply(200, "{}")
+            i.edit_original(r, "{}")?
+            assert Fake.requests().len() == 2
+        }
+    }
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed, Offline } {
+        let r = Rest.new(config())
+        defer { r.close() }
+        let i = interaction(2, std.sys.Clock.now())?
+        for _ in 0..3 { Fake.push(.Disconnect) }
+        assert (try i.answer(r, .Defer { ephemeral: true })) is .Err(.Network { sent: false })
+        assert (try i.edit_original(r, "{}")) is .Err(.Malformed)
+    }
+}
+
+test "selects carry the current values in the format for each menu" {
+    let choices: Vec<Choice> = [Choice { label: "Any member", value: "all" }, Choice { label: "Captain", value: "captain" }]
+    let body = components([
+        Component.row([Component.select("room",.Channels,"Pick a channel",1,1,["51"])]),
+        Component.row([Component.select("roles",.Roles,"Pick roles",0,3,["61","62"])]),
+        Component.row([Component.select("rank",.Strings(choices),"Pick a rank",1,1,["captain"])]),
+        Component.row([Component.select("empty",.Roles,"Pick roles",0,3)]),
+    ])?
+    assert body.contains(r#""default_values":[{"id":"51","type":"channel"}]"#)
+    assert body.contains(r#""default_values":[{"id":"61","type":"role"},{"id":"62","type":"role"}]"#)
+    assert body.contains(r#""value":"all"},{"label":"Captain","value":"captain","default":true"#)
+    assert !body.contains(r#""default_values":[]"#)
+}

@@ -1,0 +1,53 @@
+namespace hall
+
+@tag("postgres")
+test "A manager sets rewards, activities and goals once and existing quests keep their terms" {
+    provide { crypto.Unaudited, std.sys.Host, tls.Disabled } {
+        let (db, svc) = test_database(event_service)?
+        defer { db.close() }
+        for key in ["cards","weekly","guild_quest"] { svc.hall.book.doc.root.fields.insert(key.clone(),["on"]) }
+        let b = svc.hall.book.clone()
+        let today = scalar(mut db,"SELECT (now() AT TIME ZONE 'UTC')::date||'T10:00:00Z'")?
+        let monday = scalar(mut db,"SELECT (date_trunc('week',now() AT TIME ZONE 'UTC')::date+7)||'T10:00:00Z'")?
+        let _ = db.simple_query("INSERT INTO counter VALUES('60','$FIRST','$HOME',1,'raid',10,'$today')")?
+        deal_cards(mut db,b,today,[FIRST],[FIRST])?
+        let hub = signed(svc,"quests")
+        assert press(mut db,mut svc,hub)?.contains("Daily")
+        assert !press(mut db,mut svc,hub,[],"","1","0")?.contains("Edit wording")
+        let daily = signed(svc,"quests","daily")
+        let modal = press(mut db,mut svc,daily)?
+        assert modal.contains("Activities")
+        let save = string(std.json.Value.parse(modal)?,"custom_id")
+        let form = r#"[{"component":{"custom_id":"pay","value":"17"}},{"component":{"custom_id":"active","values":["raid"]}}]"#
+        assert press(mut db,mut svc,save,[],form)?.contains("Saved")
+        assert press(mut db,mut svc,save,[],form)?.contains("Settings changed")
+        let activity = r#"[{"component":{"custom_id":"goal","value":"3"}},{"component":{"custom_id":"one","value":"One raid"}},{"component":{"custom_id":"many","value":"Finish {goal} raids"}}]"#
+        let raid = signed(svc,"qsave","raid")
+        assert press(mut db,mut svc,raid,[],activity)?.contains("Saved")
+        let weekly = r#"[{"component":{"custom_id":"pay","value":"65"}},{"component":{"custom_id":"factor","value":"2"}},{"component":{"custom_id":"days","value":"2"}},{"component":{"custom_id":"one","value":"Play on {goal} days"}}]"#
+        let week = signed(svc,"qsave","weekly")
+        assert !press(mut db,mut svc,week,[],weekly.replace("2","8"))?.contains("Saved")
+        assert press(mut db,mut svc,week,[],weekly)?.contains("Saved")
+        let shared = r#"[{"component":{"custom_id":"pay","value":"31"}},{"component":{"custom_id":"goal","value":"15"}},{"component":{"custom_id":"one","value":"Beat {goal} raids"}}]"#
+        let guild = signed(svc,"qsave","guild")
+        assert press(mut db,mut svc,guild,[],shared)?.contains("Saved")
+        let rates = svc.config.progression.clone()
+        rates.daily = 500
+        rates.cards.clear()
+        install_levels(mut db,b,rates)?
+        assert scalar(mut db,"SELECT count(*) FROM rules")?=="5"
+        let _ = db.simple_query("""
+            UPDATE counter SET seen='$monday';
+            INSERT INTO counter VALUES('60','$FIRST','$HOME',1,'war',5,'$monday')
+            """)?
+        deal_cards(mut db,b,monday,[FIRST],[FIRST])?
+        let _ = guild_quest(mut db,b,monday)?
+        assert rows(mut db,"SELECT goal,pay,label FROM card ORDER BY day")?==[["1","10","Complete a guild raid"],["3","17","Finish 3 raids"]]
+        assert rows(mut db,"SELECT goal,pay FROM week ORDER BY day")?==[["4","80"],["6","65"]]
+        assert rows(mut db,"SELECT goal,pay,label FROM guild_week")?==[["15","31","Beat 15 raids"]]
+        let tuesday = scalar(mut db,"SELECT '$monday'::timestamptz+interval '1 day'")?
+        let _ = finish_week(mut db,b,monday,"11")?
+        let _ = finish_week(mut db,b,tuesday,"11")?
+        assert rows(mut db,"SELECT coins,reason FROM ledger WHERE kind='weekly'")?==[["65","Play on 2 days"]]
+    }
+}

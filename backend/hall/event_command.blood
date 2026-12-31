@@ -1,0 +1,179 @@
+namespace hall
+
+priv fn event_command(cfg: Config) -> Command {
+    let choices: Vec<str> = []
+    cfg.progression.events.for_each { key, plan =>
+        choices.push("{\"name\":${std.json.encode(plan.name)},\"value\":${std.json.encode(key)}}")
+    }
+    choices.push(r#"{"name":"Cancel an event","value":"cancel"}"#)
+    Command { name: "event", action: .Feature(.Progression), manager: true, description: "Plan a guild event",
+        options: "[{\"type\":3,\"name\":\"template\",\"description\":\"What are we doing?\",\"required\":true,\"choices\":[${std.text.join(choices,",")}]}]" }
+}
+
+priv fn event_form(cid: discord.Cid, key: str, plan: EventPlan, zone: str) -> discord.Reply {
+    let sizes: Vec<discord.Choice> = []
+    for size in ["Small","Normal","Big"] {
+        sizes.push(discord.Choice { value: size.clone(), label: size.clone(), default: .Some(size=="Normal") })
+    }
+    let parts: Vec<discord.Component> = [
+        discord.Component.label("Name",discord.Component.input("name",.Short,true,plan.name,"",2,80)),
+        discord.Component.label("When ($zone)",discord.Component.input("when",.Short,true,"","Tomorrow 20:00 or 2027-01-03 20:00",10,70)),
+        if key=="custom" { discord.Component.label("Ends ($zone)",discord.Component.input("ends",.Short,true,"","2027-01-03 22:00",10,70)) }
+        else { discord.Component.label("Minutes",discord.Component.input("minutes",.Short,true,"${plan.minutes}","",1,5)) },
+        discord.Component.label("Reward",discord.Component.select("reward",.Radio(sizes),"",1,1,[],.Some(true))),
+        discord.Component.label("Ping",discord.Component.select("ping",.Roles,"No ping",0,1,[],.Some(false))),
+    ]
+    .Modal { custom_id: cid.seal(1,"event","form/$key") ?? "", title: plan.name.clone(),
+        components: discord.components(parts) ?? return applicant_note("Open /event again.") }
+}
+
+priv fn event_when(mut db: pg.Conn, text: str, zone: str) -> str needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+    let words = text.trim().split(" ")
+    if words.len()<2 || words.len()>3 { return "" }
+    let tz = if words.len()==3 { words[2].clone() } else { zone.clone() }
+    scalar(mut db,"""
+        WITH local AS (
+          SELECT (CASE lower($1) WHEN 'tomorrow' THEN ((now() AT TIME ZONE name)::date+1)::text
+            WHEN 'today' THEN (now() AT TIME ZONE name)::date::text ELSE $1 END)||' '||$2 AS stamp,name
+          FROM pg_timezone_names WHERE name=$3
+        ), parsed AS (
+          SELECT CASE WHEN stamp ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}$'
+            AND pg_input_is_valid(stamp,'timestamp') THEN stamp::timestamp AT TIME ZONE name END AS t FROM local
+        )
+        SELECT t FROM parsed WHERE t>now()+interval '1 minute' AND t<now()+interval '1 year'
+        """,[words[0].clone(),words[1].clone(),tz])?
+}
+
+priv fn event_draft(mut db: pg.Conn, svc: Service, i: discord.Interaction, cid: discord.Cid, key: str) -> discord.Reply
+    needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+    let bad = applicant_note("Check the event details and open /event again.")
+    let b = svc.hall.book
+    let ns = b.space
+    if !svc.config.progression.events.contains(key) { return bad }
+    let fields = popup_fields(i.components) ?? return bad
+    let label = string(fields.get_view("name") ?? return bad,"value").trim()
+    let when = string(fields.get_view("when") ?? return bad,"value")
+    let minutes = if key=="custom" { 1u64 } else { std.num.parse_u64(quest_value(fields,"minutes")) ?? return bad }
+    let ends = if key=="custom" { event_when(mut db,quest_value(fields,"ends"),svc.config.progression.zone)? } else { "" }
+    if key=="custom" && ends.is_empty() { return applicant_note("Choose an end in the next year.") }
+    if !safe_text(label,80) || label.char_count()<2 || minutes<1 || minutes>10080 { return bad }
+    let starts = event_when(mut db,when,svc.config.progression.zone)?
+    if starts.is_empty() { return applicant_note("Use a future time like Tomorrow 20:00.") }
+    let size = string(fields.get_view("reward") ?? return bad,"value")
+    let role = ""
+    if fields.get_view("ping") is .Some(input) {
+        let list = array(field(input,"values"))
+        if !list.is_empty() {
+            role = list[0].as_str() ?? return bad
+            if !snowflake(role) || role==b.guild || b.doc.pings.find_index({ p => one(p,"role")==role && one(p,"on")=="on" }).is_none() {
+                return applicant_note("Pick an enabled role from Role pings.")
+            }
+        }
+    }
+    let channel = i.channel ?? return bad
+    let draft = rows(mut db,"""
+        WITH expired AS (
+          DELETE FROM $ns.event WHERE guild=$1 AND state='draft' AND created<now()-interval '15 minutes'
+        ), rules AS (
+          SELECT version,doc->'events'->$2::text AS plan,(doc->'rewards'->>$3::text)::int AS pay
+          FROM $ns.rules WHERE guild=$1 AND (doc->'events')?$2::text ORDER BY version DESC LIMIT 1
+        ), times AS (
+          SELECT *, $4::timestamptz AS at, coalesce(nullif($12,'')::timestamptz,$4::timestamptz+make_interval(mins=>$5::int)) AS until FROM rules
+        )
+        INSERT INTO $ns.event(guild,template,creator,channel,interaction,label,role,version,icon,kind,goal,starts,ends,settle,pay)
+        SELECT $1,$2,$6,$7,$8,$9,nullif($10,''),version,plan->>'icon',plan->>'kind',(plan->>'goal')::bigint,at,until,
+          until+CASE WHEN plan->>'kind' IN ('raid','guild_xp') THEN interval '2 minutes' ELSE interval '2 hours' END,CASE WHEN $11::bool THEN pay ELSE 0 END
+        FROM times WHERE plan IS NOT NULL AND pay IS NOT NULL AND until>at
+        ON CONFLICT(interaction) DO UPDATE SET interaction=excluded.interaction
+        RETURNING id
+        """,[b.guild.clone(),key.clone(),size,starts,"$minutes",i.user.text(),channel.text(),i.id.text(),label.clone(),role.clone(),"${one(b.doc.root,"coins")=="on"}",ends])?
+    if draft.is_empty() { return bad }
+    event_preview(mut db,svc,i,cid,draft[0][0],false)?
+}
+
+priv fn event_interaction(mut db: pg.Conn, mut svc: Service, i: discord.Interaction, raw: std.json.Value) -> discord.Reply
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { pg.Error } {
+    let b = svc.hall.book
+    let ns = b.space
+    let expired = applicant_note("Open /event again.")
+    if one(b.doc.root,"events")!="on" { return applicant_note("Events are off.") }
+    let person = i.user.text()
+    if i.kind==3 && i.custom_id.starts_with("hall-event/") {
+        let path = i.custom_id.split("/")
+        if path.len()!=3 || !(path[1]=="join" || path[1]=="leave") { return expired }
+        let uuid = scalar(mut db,"SELECT minecraft_uuid FROM linked_accounts WHERE discord_user_id=$1 LIMIT 1",[person.clone()])?
+        let access = room_access(mut db,svc,uuid)?
+        if !event_access(access) { return applicant_note("Link a guild account first.") }
+        let join = path[1]=="join"
+        if !attend(mut db,b,person,path[2],join)?.is_empty() { return applicant_note("This event has ended.") }
+        if join && access.state=="guest" { return applicant_note("You're in. You can earn a reward. Only members add to the goal.") }
+        return applicant_note(if join { "You're in." } else { "You left the event." })
+    }
+    if !server_manager(raw) { return applicant_note("You need Manage Server.") }
+    let cid = settings_cid(svc,person) ?? return expired
+    if i.kind==2 {
+        let key = audit_option(field(field(raw,"data"),"options"),"template").as_str() ?? return expired
+        if key=="cancel" { return cancellation_menu(mut db,b,cid,0,false)? }
+        let plan = svc.config.progression.events.get_view(key) ?? return expired
+        return event_form(cid,key,plan,svc.config.progression.zone)
+    }
+    let .Some((1,"event",payload)) = cid.open(i.custom_id) else { return expired }
+    let action = payload.split_once("/") ?? return expired
+    if action.before is "art" | "picture" | "goal" | "terms" {
+        return event_options(mut db,svc,i,cid,action.before,action.after)?
+    }
+    if i.kind==3 && action.before=="page" {
+        return cancellation_menu(mut db,b,cid,std.num.parse_u64(action.after) ?? return expired,true)?
+    }
+    if i.kind==3 && action.before=="choose" && i.values.len()==1 && snowflake(i.values[0]) {
+        let name = scalar(mut db,"SELECT left(label,36) FROM $ns.event WHERE guild=$1 AND id::text=$2 AND state IN ('posted','running') AND ends>now()",
+            [b.guild.clone(),i.values[0].clone()])?
+        if name.is_empty() { return expired }
+        let reason = discord.Component.label("Reason",discord.Component.input("reason",.Short,true,"","",1,180))
+        return .Modal { custom_id: cid.seal(1,"event","cancel/${i.values[0]}") ?? return expired,
+            title: "Cancel $name", components: discord.components([reason]) ?? return expired }
+    }
+    if i.kind==5 && action.before=="cancel" {
+        let fields = popup_fields(i.components) ?? return expired
+        let key = action.after
+        let reason = string(fields.get_view("reason") ?? return expired,"value").trim()
+        if !snowflake(key) || !safe_text(reason,180) { return expired }
+        if !cancel_event(mut db,mut svc,key,reason,false)? { return applicant_note("That event is not open.") }
+        return applicant_note("Event cancelled.",true)
+    }
+    if i.kind==5 && action.before=="form" { return event_draft(mut db,svc,i,cid,action.after)? }
+    if i.kind!=3 || action.before!="post" { return expired }
+    let posted = scalar(mut db,"""
+        WITH ready AS (
+          UPDATE $ns.event SET state='posted',sync_at=now() WHERE $OPEN_DRAFT
+            RETURNING id
+        )
+        INSERT INTO $ns.event_post(event,phase) SELECT id,'invite' FROM ready RETURNING event
+        """,[b.guild.clone(),person.clone(),action.after.clone()])?
+    if posted.is_empty() { return expired }
+    svc.live.events_at = 0
+    applicant_note("Event scheduled.",true)
+}
+
+priv fn cancellation_menu(mut db: pg.Conn,b: Book,cid: discord.Cid,page: u64,update: bool) -> discord.Reply
+    needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+    let ns = b.space
+    let events = rows(mut db,"""
+        SELECT id,label,to_char(starts AT TIME ZONE 'UTC','Dy DD Mon YYYY, HH24:MI "UTC"')
+        FROM $ns.event WHERE guild=$1 AND state IN ('posted','running') AND ends>now()
+        ORDER BY starts,id LIMIT 26 OFFSET $2
+        """,[b.guild.clone(),"${page*25}"])?
+    if events.is_empty() { return applicant_note("No upcoming or running events.",update) }
+    let choices: Vec<discord.Choice> = []
+    for e in events {
+        if choices.len()==25 { break }
+        choices.push(discord.Choice { value: e[0].clone(),label: e[1].clone(),description: .Some(e[2].clone()) })
+    }
+    let picker = discord.Component.select(cid.seal(1,"event","choose/$page") ?? "",.Strings(choices),"Choose an event to cancel")
+    let parts: Vec<discord.Component> = [discord.Component.text("## Cancel an event"),discord.Component.row([picker])]
+    let nav: Vec<discord.Component> = []
+    if page>0 { nav.push(discord.Component.button(cid.seal(1,"event","page/${page-1}") ?? "","Previous",2,false)) }
+    if events.len()>25 { nav.push(discord.Component.button(cid.seal(1,"event","page/${page+1}") ?? "","Next",2,false)) }
+    if !nav.is_empty() { parts.push(discord.Component.row(nav)) }
+    applicant_reply(application_card(parts,0x8fb8e0),update)
+}

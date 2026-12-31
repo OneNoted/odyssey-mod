@@ -1,0 +1,151 @@
+namespace hall
+
+priv fn install_shop(mut db: pg.Conn,ns: str) needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+    let _ = db.simple_query("""
+        ALTER TABLE $ns.ledger ADD COLUMN IF NOT EXISTS item text;
+        ALTER TABLE $ns.profile ADD COLUMN IF NOT EXISTS wearing jsonb NOT NULL DEFAULT '{}';
+        CREATE OR REPLACE VIEW $ns.owned AS
+          SELECT l.guild,l.person,l.item FROM $ns.ledger l WHERE item IS NOT NULL AND reverses IS NULL
+          AND NOT EXISTS(SELECT FROM $ns.ledger u WHERE u.reverses=l.id);
+        CREATE TABLE IF NOT EXISTS $ns.shop_section(
+          guild text, slot text, label text NOT NULL, position int NOT NULL, PRIMARY KEY(guild,slot));
+        CREATE TABLE IF NOT EXISTS $ns.shop_item(
+          guild text, item text, slot text NOT NULL, label text NOT NULL, style jsonb NOT NULL,
+          price int CHECK(price BETWEEN 1 AND 1000000), position int NOT NULL, hidden boolean NOT NULL DEFAULT false,
+          listed timestamptz DEFAULT now(), ends timestamptz, copies int CHECK(copies>0), sold int NOT NULL DEFAULT 0, revision bigint NOT NULL DEFAULT 1,
+          PRIMARY KEY(guild,item));
+        CREATE INDEX IF NOT EXISTS shop_order ON $ns.shop_item(guild,position,item);
+        CREATE OR REPLACE VIEW $ns.offer AS
+          SELECT *,NOT hidden AND price IS NOT NULL AND (ends IS NULL OR ends>statement_timestamp())
+            AND (copies IS NULL OR sold<copies) AS available FROM $ns.shop_item;
+        CREATE OR REPLACE VIEW $ns.outfit AS
+          SELECT p.guild,p.person,jsonb_object_agg(l.slot,l.item) AS look
+          FROM $ns.profile p JOIN $ns.owned o USING(guild,person)
+          JOIN $ns.shop_item l USING(guild,item) WHERE p.wearing->>l.slot=l.item GROUP BY p.guild,p.person;
+        DROP VIEW IF EXISTS $ns.looks;
+        """)?
+}
+
+priv fn shop_action(mut db: pg.Conn,b: Book,person: str,frame: std.json.Value) -> str
+    needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+    if one(b.doc.root,"shop") != "on" { return "unavailable" }
+    let ns = b.space
+    let item = string(frame,"item")
+    let action = string(frame,"action")
+    if action == "wear" {
+        let slot = string(frame,"slot")
+        if !safe_text(slot,32) || frame.get_view("item").is_none() { return "unavailable" }
+        if field(frame,"item") is .Null {
+            let _ = rows(mut db,"UPDATE $ns.profile SET wearing=wearing-$3::text WHERE guild=$1 AND person=$2",
+                [b.guild.clone(),person.clone(),slot])?
+            return ""
+        }
+        let worn = scalar(mut db,"""
+            UPDATE $ns.profile p SET wearing=wearing||jsonb_build_object($3::text,$4::text)
+            WHERE guild=$1 AND person=$2 AND EXISTS(
+              SELECT FROM $ns.shop_item JOIN $ns.owned USING(guild,item)
+                WHERE guild=$1 AND person=$2 AND slot=$3 AND item=$4)
+            RETURNING person
+            """,[b.guild.clone(),person.clone(),slot,item])?
+        return if worn.is_empty() { "not_owned" } else { "" }
+    }
+    if action != "buy" || one(b.doc.root,"coins") != "on" { return "unavailable" }
+    let offer = rows(mut db,"""
+        SELECT (SELECT version FROM $ns.rules WHERE guild=$1 AND starts<=(now() AT TIME ZONE 'UTC')::date ORDER BY version DESC LIMIT 1),
+          price,label,EXISTS(SELECT FROM $ns.owned WHERE guild=$1 AND person=$2 AND item=$3),
+          coalesce((SELECT coins FROM $ns.profile WHERE guild=$1 AND person=$2 FOR UPDATE),0)>=price,revision
+          FROM $ns.offer WHERE guild=$1 AND item=$3 AND available FOR UPDATE
+        """,[b.guild.clone(),person.clone(),item.clone()])?
+    if offer.is_empty() { return "unavailable" }
+    let o = offer[0]
+    if o[3] == "t" { return "already_owned" }
+    if o[5] != "${number(frame,"revision")}" || o[1] != "${number(frame,"price")}" { return "offer_changed" }
+    if o[4] != "t" { return "too_expensive" }
+    let _ = rows(mut db,"""
+        WITH sale AS (UPDATE $ns.shop_item SET sold=sold+1 WHERE guild=$1 AND item=$7)
+        INSERT INTO $ns.ledger(guild,person,key,day,kind,reason,version,coins,item)
+          VALUES($1,$2,'buy/'||$3,(now() AT TIME ZONE 'UTC')::date,'buy',$4,$5::bigint,-$6::bigint,$7)
+        """,[b.guild.clone(),person.clone(),string(frame,"id"),o[2].clone(),o[0].clone(),o[1].clone(),item])?
+    ""
+}
+
+priv fn progression_list(mut db: pg.Conn,b: Book,person: str,path: str,before: str) -> str
+    needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+    if !b.progression || !snowflake(person) { return "" }
+    let ns = b.space
+    let coins = one(b.doc.root,"coins") == "on"
+    if path == "/api/v3/events" { return event_list(mut db,b,person)? }
+    if path == "/api/v3/looks" {
+        let ids = (before.strip_prefix("ids=") ?? return "").split(",")
+        if ids.is_empty() || ids.len()>20 { return "" }
+        for id in ids { if !safe_text(id,64) { return "" } }
+        return scalar(mut db,"""
+            SELECT jsonb_build_object('items',coalesce(jsonb_agg(jsonb_build_object(
+              'id',item,'kind',slot,'style',style,'revision',revision) ORDER BY item),'[]'))
+            FROM $ns.offer s WHERE guild=$1 AND item IN (SELECT jsonb_array_elements_text($2::jsonb))
+              AND (available OR EXISTS(SELECT FROM $ns.owned WHERE guild=$1 AND item=s.item))
+            """,[b.guild.clone(),std.json.encode(ids)])?
+    }
+    if path == "/api/v3/shop" {
+        let section = ""
+        let after = ""
+        if !before.is_empty() {
+            for (key,value) in http.parse_query_pairs(before) ?? return "" {
+                if !safe_text(value,64) { return "" }
+                if key=="section" && section.is_empty() { section = value.clone() }
+                else if key=="after" && after.is_empty() { after = value.clone() }
+                else { return "" }
+            }
+        }
+        let enabled = one(b.doc.root,"shop") == "on"
+        if section.is_empty() && !after.is_empty() { return "" }
+        return scalar(mut db,"""
+            WITH shelves AS (
+              SELECT slot AS key,label AS name,position AS n,CASE WHEN $5='' THEN 9 ELSE 20 END AS cap
+              FROM $ns.shop_section WHERE guild=$1 AND ($5='' OR slot=$5)
+            ), visible AS (
+              SELECT s.*,o.person IS NOT NULL AS owned,
+                available AND coalesce(listed>statement_timestamp()-interval '14 days',false) AS fresh
+              FROM $ns.offer s LEFT JOIN $ns.owned o ON o.guild=s.guild AND o.item=s.item AND o.person=$2
+              WHERE s.guild=$1 AND (available OR o.person IS NOT NULL)
+            ), members AS (
+              SELECT key,item,position,count(*) OVER(PARTITION BY key) AS total
+              FROM shelves JOIN visible ON key=slot OR (key='owned' AND owned) OR (key='new' AND fresh)
+            ), page AS (
+              SELECT *,row_number() OVER(PARTITION BY key ORDER BY position,item) AS rank
+              FROM members WHERE $6='' OR (position,item)>(SELECT position,item FROM $ns.shop_item WHERE guild=$1 AND item=$6)
+            ), summary AS (
+              SELECT n,key,jsonb_build_object('id',key,'label',name,'total',coalesce((SELECT total FROM members m WHERE m.key=s.key LIMIT 1),0),
+                'next',CASE WHEN count(*)>cap THEN max(item) FILTER(WHERE rank=cap) END,
+                'items',coalesce(jsonb_agg(item ORDER BY rank) FILTER(WHERE rank<=cap),'[]')) AS section
+              FROM shelves s LEFT JOIN page USING(key) GROUP BY n,key,name,cap HAVING EXISTS(SELECT FROM members m WHERE m.key=s.key)
+            )
+            SELECT jsonb_build_object('coins',CASE WHEN $3::bool THEN
+              coalesce((SELECT coins FROM $ns.profile WHERE guild=$1 AND person=$2),0) END,
+              'revision',(SELECT rev FROM $ns.settings WHERE guild=$1),
+              'sections',coalesce((SELECT jsonb_agg(section ORDER BY n,key) FROM summary),'[]'),
+              'items',coalesce(jsonb_agg(jsonb_strip_nulls(jsonb_build_object(
+                'id',item,'kind',slot,'text',label,'owned',owned,'new',fresh,'revision',revision,'style',style,
+                'ends_at',to_char(ends AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS"Z"'),
+                'remaining',CASE WHEN copies IS NOT NULL THEN greatest(0,copies-sold) END))
+                || jsonb_build_object('price',CASE WHEN $4::bool AND available THEN price END)
+                ORDER BY position,item),'[]'))
+            FROM visible WHERE item IN (SELECT item FROM page JOIN shelves USING(key) WHERE rank<=cap)
+            """,[b.guild.clone(),person.clone(),"$coins","${enabled && coins}",section,after])?
+    }
+    if path != "/api/v3/history" { return "" }
+    let cursor = std.i64.MAX
+    if !before.is_empty() {
+        if !before.starts_with("h") { return "" }
+        cursor = std.num.parse_i64(before[1..]) ?? return ""
+    }
+    scalar(mut db,"""
+        WITH page AS (
+          SELECT *,row_number() OVER(ORDER BY id DESC) n FROM $ns.ledger
+          WHERE guild=$1 AND person=$2 AND id<$3::bigint ORDER BY id DESC LIMIT 51
+        )
+        SELECT jsonb_build_object('more',count(*)>50,'rows',coalesce(jsonb_agg(jsonb_build_object(
+          'id','h'||id,'at',to_char(created AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS"Z"'),
+          'text',reason,'xp',xp,'coins',coins) ORDER BY id DESC) FILTER(WHERE n<=50),'[]')) FROM page
+        """,[b.guild.clone(),person.clone(),"$cursor"])?
+}

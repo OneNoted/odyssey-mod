@@ -1,0 +1,110 @@
+namespace hall
+
+@derive(Copy)
+priv enum CommandAction { Online, Link, Unlink, Settings, Feature(Feature) }
+
+priv struct Command { name: str, action: CommandAction, description: str, options: str = "[]", kind: u64 = 1, manager: bool = false }
+
+priv fn commands(cfg: Config) -> Vec<Command> {
+    let list = [Command { name: "online", action: .Online, description: "Show online guild members and connected mods",
+        options: r#"[{"name":"page","description":"Page number","type":4,"min_value":1}]"# }]
+    list.push(Command { name: "settings", action: .Settings, description: "Manage guild chat, permissions and role pings" })
+    if owns(cfg,.Guests) { list.push(guest_command()) }
+    if cfg.links.is_some() {
+        list.push(Command { name: "link", action: .Link, description: "Link your Wynncraft account" })
+        list.push(Command { name: "unlink", action: .Unlink, description: "Unlink your Wynncraft account" })
+    }
+    if !cfg.audit_channel.is_empty() { list.push(audit_command()) }
+    if owns(cfg,.Progression) && !cfg.progression.events.is_empty() { list.push(event_command(cfg)) }
+    rust_commands(mut list,cfg)
+    if !cfg.rust_schema { list.retain { c => if c.action is .Feature(f) { owns(cfg,f) } else { true } } }
+    list
+}
+
+priv fn register_commands(rest: discord.Rest, cfg: Config)
+    needs { discord.Transport, std.sys.Clock, std.sys.Random } fails { discord.Error } {
+    let path = "/applications/${cfg.application}/guilds/${cfg.room.guild}/commands"
+    let payload: Vec<str> = []
+    for cmd in commands(cfg) {
+        let header = "{\"type\":${cmd.kind},\"name\":${std.json.encode(cmd.name)}"
+        if cmd.kind == 3 { payload.push("$header}") } else {
+            let permission = if cmd.manager { "\"32\"" } else { "null" }
+            payload.push("$header,\"description\":${std.json.encode(cmd.description)},\"options\":${cmd.options},\"default_member_permissions\":$permission}")
+        }
+    }
+    let body = "[${std.text.join(payload,",")}]"
+    let _ = rest.call(discord.Request { method: .Put, path, body, repeat: .Never })?
+}
+
+priv fn interaction(mut db: pg.Conn, mut svc: Service, i: discord.Interaction, raw: std.json.Value) -> Option<ResponseJob>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } fails { pg.Error } {
+    if i.kind == 3 && i.app.text() == svc.config.application && control_feature(i.custom_id) == .Some(.Guests) {
+        if i.guild is .Some(server) && server.text() != svc.config.room.guild { return .None }
+        if owns(svc.config,.Guests) { return .Some(guest_job(i)) }
+        return .None
+    }
+    let guild = i.guild ?? return .None
+    if i.app.text() != svc.config.application || guild.text() != svc.config.room.guild { return .None }
+    if owns(svc.config,.Progression) && ((i.kind==2 && i.name=="event") ||
+        ((i.kind==3 || i.kind==5) && (i.custom_id.starts_with("v1.event.") || i.custom_id.starts_with("hall-event/")))) {
+        return .Some(ResponseJob { interaction: i.clone(), reply: .Some(event_interaction(mut db,mut svc,i,raw)?) })
+    }
+    if (i.kind == 3 || i.kind == 5) && control_feature(i.custom_id) is .Some(f) && !owns(svc.config,f) { return .None }
+    if (i.kind == 3 || i.kind == 5) && (i.custom_id.starts_with("v1.hub.") || i.custom_id.starts_with("odyssey_settings:")) {
+        let permissions = bits(field(raw,"member"),"permissions")
+        let reply = settings_action(mut db,mut svc,i,permissions)?
+        if reply is .DeferUpdate {
+            let file = shop_file(i,raw) ?? return .Some(ResponseJob { interaction: i.clone(), reply: .Some(applicant_note(SHOP_PICTURE)) })
+            return .Some(ResponseJob { interaction: i.clone(), feature: .Some(.Progression), upload: .Some((file,permissions)), reply: .Some(reply) })
+        }
+        return .Some(ResponseJob { interaction: i.clone(), reply: .Some(reply) })
+    }
+    if i.kind == 4 && i.name == "ffa" && owns(svc.config,.Territory) {
+        let (action,input) = ffa_option(i)
+        let choices = ffa_suggestions(places(mut db)?,action,input.as_str() ?? "")
+        return .Some(ResponseJob { interaction: i.clone(), reply: .Some(.Autocomplete { choices }) })
+    }
+    if i.kind == 3 && control_feature(i.custom_id) == .Some(.Territory) { return .Some(ffa_job(i,raw)) }
+    if i.kind == 3 && control_feature(i.custom_id) == .Some(.Panel) {
+        return .Some(panel_button_job(svc.config,i,raw))
+    }
+    if i.kind == 3 && control_feature(i.custom_id) == .Some(.Prune) {
+        return .Some(ResponseJob { interaction: i.clone(), feature: .Some(.Prune), reply: .Some(.DeferUpdate) })
+    }
+    let body = ""
+    if i.kind == 2 {
+        let list = commands(svc.config)
+        let .Some(index) = list.find_index({ cmd => cmd.name == i.name }) else { return .None }
+        if list[index].action is .Feature(f) && !owns(svc.config,f) { return .None }
+        let roles = i.roles.map { role => role.text() }
+        let eligible = ranked(svc.config.room,roles)
+        match list[index].action {
+            .Feature(.Guests) => return .Some(guest_request_job(mut db,svc,i,roles)?),
+            .Feature(.Prune) => return .Some(ResponseJob { interaction: i.clone(), feature: .Some(.Prune), reply: .Some(.Defer { ephemeral: true }) }),
+            .Feature(.Territory) => return .Some(ffa_job(i,raw)),
+            .Feature(.Audit) => return .Some(audit_job(mut db,mut svc,i,raw)?),
+            .Feature(_) => return .None,
+            .Settings => return .Some(ResponseJob { interaction: i.clone(), reply: .Some(settings_action(mut db,mut svc,i,bits(field(raw,"member"),"permissions"))?) }),
+            .Online => body = online_reply(svc,eligible,raw),
+            .Link => {
+                let .Some(cfg) = svc.config.links else { return .None }
+                let allowed = eligible || guest_role(svc.config.room,roles)
+                let pass = !allowed && owns(svc.config,.Guests) && !guest_until(mut db,svc.hall.book.space,i.user.text())?.is_empty()
+                body = link_button(mut db,svc,cfg,i.user.text(),allowed || pass)?
+            },
+            .Unlink => body = ask_unlink(mut svc,i.user.text())?,
+        }
+    } else if i.kind == 3 {
+        if i.custom_id.starts_with(svc.config.wire.item_prefix) { return item_reply(mut db,svc,i,raw)? }
+        if i.custom_id.starts_with("odyssey_unlink:") {
+            return .Some(ResponseJob { interaction: i.clone(), body: content("That confirmation expired. Run /unlink again.") })
+        }
+        let cid = private_controls(svc.config,i.user.text()) ?? return .None
+        let .Some((1,kind,value)) = cid.open(i.custom_id) else { return .None }
+        match kind {
+            "unlink" | "erase" | "forget" => body = confirm_unlink(mut db,mut svc,i.user.text(),kind,value)?,
+            _ => return .None,
+        }
+    } else { return .None }
+    .Some(ResponseJob { interaction: i.clone(), body })
+}

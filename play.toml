@@ -1,0 +1,5 @@
+[backend]
+build = ["bash", "ci/build-play"]
+output = ".build/play"
+sources = ["backend", "ci", "play.toml"]
+run = [".build/play-env/bin/python", "-Bu", "ci/play.py"]

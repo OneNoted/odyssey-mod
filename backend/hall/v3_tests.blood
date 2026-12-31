@@ -1,0 +1,980 @@
+namespace hall;
+
+priv const HI3: str = r#"{"type":"hello","mod":"1.0.0","minecraft":"26.4.1","after":0,"new":1}"#
+
+priv fn v3_out(mut p: Peer) -> Vec<std.json.Value> fails { Malformed, std.json.Bad } {
+    let list: Vec<std.json.Value> = []
+    while !p.tx.is_empty() {
+        let .Frame { frame, consumed } = http.ws_decode_frame(p.tx.view_of(),65536) else { fail Malformed { at: 0 } }
+        assert frame.fin && !frame.masked && frame.opcode == 1
+        list.push(std.json.Value.parse(std.bytes.to_str(frame.payload)?)?)
+        p.tx.consume(consumed)
+    }
+    list
+}
+
+priv fn v3_welcome(mut db: pg.Conn, mut svc: Service, i: u64) -> Vec<std.json.Value>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { pg.Error, Malformed, std.json.Bad } {
+    room_frame(mut db,mut svc,i,HI3)?
+    v3_out(mut svc.hall.peers[i])?
+}
+
+priv fn link_room_peers(mut db: pg.Conn, h: Hall)
+    needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error, Malformed } {
+    for p in h.peers {
+        let player = h.roster.players.get_view(p.account.uuid) ?? fail Malformed { at: 0 }
+        let _ = rows(mut db,"INSERT INTO identity_links VALUES($1,$2::uuid,$3)",[p.account.person.clone(),p.account.uuid.clone(),player.username.clone()])?
+        let _ = rows(mut db,"INSERT INTO minecraft_sessions(token_hash,minecraft_uuid,expires_at) VALUES(decode($1,'hex'),$2::uuid,now()+interval '1 hour')",[p.digest.clone(),p.account.uuid.clone()])?
+    }
+}
+
+priv fn open_room(mut db: pg.Conn) -> Service
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error, std.sys.IoError, Malformed } {
+    fixture(mut db)?
+    let svc = sandbox_service()?
+    svc.config.slug = "ridge"
+    svc.hall.peers[1].caps.push("chat_replies")
+    link_room_peers(mut db,svc.hall)?
+    svc.hall.peers[0].v3 = true
+    svc.hall.peers[0].active = false
+    svc.hall.peers[3].v3 = true
+    svc.hall.peers[3].active = false
+    svc
+}
+
+test "all v3 examples round trip and new keys do not break a client request" {
+    provide { std.sys.Host, tls.Disabled } {
+        let frames = v3_examples()?
+        for f in array(field(frames,"client")) {
+            if string(f,"type")=="do" { check_frame<Map<str,std.json.Value>>(f.encode())? }
+            else { check_frame<Request3>(f.encode())? }
+        }
+        for f in array(field(frames,"server")) {
+            match string(f,"type") {
+                "access" => check_frame<AccessFrame>(f.encode())?,
+                "people" => check_frame<PeopleFrame>(f.encode())?,
+                "chat" => check_frame<RoomChat>(f.encode())?,
+                "gone" => check_frame<Gone>(f.encode())?,
+                "ack" => check_frame<Ack>(f.encode())?,
+                _ => check_frame<Map<str,std.json.Value>>(f.encode())?,
+            }
+        }
+        for f in array(field(frames,"guest_presence")) {
+            if string(f,"type") == "access" { check_frame<AccessFrame>(f.encode())? }
+            else { check_frame<PeopleFrame>(f.encode())? }
+        }
+        for f in array(field(frames,"stale_roster")) { check_frame<AccessFrame>(f.encode())? }
+        let lists = field(frames,"https")
+        check_frame<TerritoryList>(field(lists,"GET /api/v3/territories").encode())?
+        check_frame<EmojiList>(field(lists,"GET /api/v3/emoji").encode())?
+        check_frame<Map<str,std.json.Value>>(lists.encode())?
+        assert std.json.decode<Request3>(HI3)? is .Hello { .. }
+    }
+}
+
+@tag("postgres")
+test "a stale roster pauses access without a person and restores the same member with a new grant" {
+    provide { crypto.Unaudited, std.sys.Host, tls.Disabled } {
+        let (db, svc) = test_database(open_room)?
+        defer { db.close() }
+        let steps = array(field(v3_examples()?,"stale_roster"))
+        assert steps.len()==3
+        assert same_json(v3_welcome(mut db,mut svc,0)?[0],steps[0])
+        svc.hall.roster.until = 0
+        refresh_room(mut db,mut svc)?
+        let paused = v3_out(mut svc.hall.peers[0])?
+        assert paused.len()==1 && same_json(paused[0],steps[1])
+        assert !svc.hall.peers[0].active && !in_room(svc.hall.peers[0].access)
+        svc.hall.roster.until = std.u64.MAX
+        refresh_room(mut db,mut svc)?
+        assert same_json(v3_out(mut svc.hall.peers[0])?[0],steps[2])
+    }
+}
+
+@tag("postgres")
+test "say is once across reconnects, goes to v2 and Discord and comes back as a reply" {
+    provide { crypto.Unaudited, std.sys.Host, tls.Disabled } {
+        let (db, svc) = test_database(open_room)?
+        defer { db.close() }
+        svc.hall.directory.emoji.insert("wave","<a:wave:200>")
+        let initial = v3_welcome(mut db,mut svc,0)?
+        assert initial.len()==3 && string(initial[0],"type")=="access" && string(initial[1],"type")=="people" && string(initial[2],"type")=="me"
+        assert number(field(initial[0],"relay"),"grant")>0
+        room_frame(mut db,mut svc,0,r#"{"type":"later","id":"z"}"#)?
+        assert svc.hall.peers[0].tx.is_empty()
+        let say = r#"{"type":"say","text":"hello :wave: @Gneiss","id":"chat1","new":true}"#
+        room_frame(mut db,mut svc,0,say)?
+        let out = v3_out(mut svc.hall.peers[0])?
+        assert out.len()==2 && string(out[0],"text")=="hello <a:wave:200> @Gneiss"
+        assert number(out[1],"seq")==number(out[0],"seq") && string(out[1],"id")=="chat1"
+        let legacy = v3_out(mut svc.hall.peers[1])?
+        assert legacy.len()==1 && std.json.decode<Server>(legacy[0].encode())? is .Chat { source: "discord", .. }
+        let (queued,_) = next_delivery(mut db,svc.hall,"bridge")?
+        let .Some(task) = queued else { fail NotFound {} }
+        assert task.message.username=="Quartz" && task.message.text.contains("<a:wave:200>")
+        record_channel(mut db,task,.Delivered("567"))?
+        let reply = Reference { verified: .Some(location("567")) }
+        ingest(mut db,mut svc.hall,room(),Incoming { person: "1", location: location("568"), text: "answer", sent: std.time.format_rfc3339(std.sys.Clock.wall()), reply: .Some(reply) })?
+        let answer = v3_out(mut svc.hall.peers[0])?
+        assert answer.len()==1 && string(field(answer[0],"reply"),"id")==string(out[0],"id")
+        let old = v3_out(mut svc.hall.peers[1])?
+        assert string(field(old[0],"reply"),"content").contains("hello")
+        svc.hall.peers[0].hello = false
+        let resumed = v3_welcome(mut db,mut svc,0)?
+        assert resumed.len()==5 && number(resumed[3],"seq")<number(resumed[4],"seq")
+        room_frame(mut db,mut svc,0,say)?
+        let replayed = v3_out(mut svc.hall.peers[0])?
+        assert replayed.len()==1 && same_json(replayed[0],out[1])
+        assert scalar(mut db,"SELECT count(*) FROM room_messages")?=="2"
+        remove_messages(mut db,mut svc.hall,room(),std.json.Value.parse(r#"{"guild_id":"60","channel_id":"80","id":"567"}"#)?)?
+        let gone = v3_out(mut svc.hall.peers[0])?
+        assert gone.len()==1 && string(gone[0],"type")=="gone" && string(gone[0],"id")==string(out[0],"id")
+        resume_room(mut db,mut svc.hall.peers[0],"pg_temp",svc.hall.directory,0)?
+        let left = v3_out(mut svc.hall.peers[0])?
+        assert left.len()==1 && !left[0].encode().contains("hello")
+    }
+}
+@tag("postgres")
+test "walk every guest frame across welcome, relay, reply, deletion, resume and pass expiry" {
+    provide { crypto.Unaudited, std.sys.Host, tls.Disabled } {
+        let (db, svc) = test_database(open_room)?
+        defer { db.close() }
+        let h = svc.hall.roster.players.remove(FIRST) ?? fail NotFound {}
+        h.server = .Some("WC_SECRET")
+        svc.hall.roster.players.insert(FIRST.clone(),move h)
+        let _ = svc.hall.roster.players.remove(FOURTH)
+        svc.config.features = [.Guests]
+        svc.hall.book.doc = seed(svc.config)
+        svc.hall.directory.members.insert("4",Member { name: "Jasper", roles: [] })
+        install_guests(mut db,"pg_temp")?
+        let _ = rows(mut db,"INSERT INTO guest_passes(person,officer,expires,reason) VALUES ('4','1',now()+interval '1 day','Visit')")?
+        let welcome = v3_welcome(mut db,mut svc,0)?
+        assert welcome[1].encode().contains("WC_SECRET")
+        room_frame(mut db,mut svc,0,r#"{"type":"say","id":"s","text":"old_channel"}"#)?
+        room_frame(mut db,mut svc,3,HI3)?
+        let grant = number(field(welcome[0],"relay"),"grant")
+        let observation = "{\"type\":\"line\",\"id\":\"l\",\"grant\":$grant,\"author\":\"Quartz\",\"text\":\"secret_guild\"}"
+        room_frame(mut db,mut svc,0,observation)?
+        room_frame(mut db,mut svc,3,observation)?
+        let _ = rows(mut db,"UPDATE room_messages SET discord='88' WHERE data->'chat'->>'source'='guild'")?
+        let ref = Reference { verified: .Some(location("88")) }
+        let sent = std.time.format_rfc3339(std.sys.Clock.wall())
+        let msg = Incoming { person: "1", text: "nice", sent, location: location("89"), reply: .Some(ref) }
+        ingest(mut db,mut svc.hall,room(),msg)?
+        let member = v3_out(mut svc.hall.peers[0])?
+        assert member[member.len()-1].encode().contains("secret_guild")
+        room_frame(mut db,mut svc,3,r#"{"type":"say","id":"gs","text":"guest_chat"}"#)?
+        assert scalar(mut db,"SELECT post->>'username' FROM room_messages WHERE post->>'avatar'=$1",[FOURTH])?=="[Guest] Jasper"
+        let list = v3_out(mut svc.hall.peers[3])?
+        assert list.len()==7
+        assert string(list[0],"state")=="guest" && field(list[0],"guild_chat").as_bool()==.Some(false)
+        assert string(list[1],"type")=="people" && string(list[2],"type")=="me"
+        assert string(list[3],"reason")=="no_relay"
+        assert field(list[4],"reply").len()==1 && !string(field(list[4],"reply"),"id").is_empty()
+        assert string(list[5],"text")=="guest_chat" && string(list[6],"id")=="gs"
+        svc.hall.peers[3].hello = false
+        let replay = v3_welcome(mut db,mut svc,3)?
+        assert replay.len()==5
+        remove_messages(mut db,mut svc.hall,room(),std.json.Value.parse(r#"{"guild_id":"60","channel_id":"80","ids":["88","89"]}"#)?)?
+        let deleted = v3_out(mut svc.hall.peers[3])?
+        assert deleted.len()==1 && string(deleted[0],"id")==string(list[4],"id")
+        let (poll, bus) = test_bus()?
+        defer close_test_bus(mut poll,move bus)?
+        let due = Timers { heartbeat: std.u64.MAX, roster: std.u64.MAX, cleanup: std.u64.MAX, presentation: std.u64.MAX }
+        let sockets: Vec<Socket> = []
+        let _ = rows(mut db,"UPDATE guest_passes SET expires=now()")?
+        report_back(bus,.Guests)
+        work(mut db,mut svc,mut due,bus,mut sockets)?
+        room_frame(mut db,mut svc,0,r#"{"type":"say","id":"after","text":"after_expiry"}"#)?
+        let final = v3_out(mut svc.hall.peers[3])?
+        assert final.len()==2 && string(final[0],"state")=="none"
+        assert string(final[1],"type")=="notice" && string(final[1],"code")=="guest_ended"
+        assert string(final[1],"text").contains("guest pass ended")
+        refresh_room(mut db,mut svc)?
+        assert v3_out(mut svc.hall.peers[3])?.is_empty()
+        for frames in [move list,move replay,move deleted,move final] {
+            for frame in frames {
+                let wire = frame.encode()
+                for secret in ["WC_SECRET","old_channel","secret_guild","after_expiry","\"world\"","\"relay\"","\"guild\"","\"event\""] {
+                    assert !wire.contains(secret)
+                }
+            }
+        }
+        assert scalar(mut db,"SELECT count(*) FROM bridge_events WHERE source='wynn'")?=="1"
+        let _ = rows(mut db,"INSERT INTO guest_passes(person,officer,expires,reason) VALUES ('4','1',now()+interval '2 days','Return')")?
+        report_back(bus,.Guests)
+        work(mut db,mut svc,mut due,bus,mut sockets)?
+        let visit = v3_out(mut svc.hall.peers[3])?
+        assert visit.len()==3 && field(visit[0],"guild_chat").as_bool()==.Some(false)
+        let original = svc.hall.book.clone()
+        let enabled = original.clone()
+        enabled.doc.root.fields.insert("guest_chat",["on"])
+        apply_book(mut svc,move enabled)
+        assert svc.hall.revisit && deadline(svc,due,tick())==0
+        work(mut db,mut svc,mut due,bus,mut sockets)?
+        let renewed = v3_out(mut svc.hall.peers[3])?
+        assert renewed.len()==3 && field(renewed[0],"guild_chat").as_bool()==.Some(true)
+        for frame in renewed { assert !frame.encode().contains("WC_SECRET") }
+        room_frame(mut db,mut svc,0,observation.replace("secret_guild","allowed").replace("\"l\"","\"l2\""))?
+        let allowed = v3_out(mut svc.hall.peers[3])?
+        assert allowed.len()==1 && string(allowed[0],"text")=="allowed"
+        room_frame(mut db,mut svc,0,observation.replace("secret_guild","queued").replace("\"l\"","\"l3\""))?
+        assert !svc.hall.peers[3].tx.is_empty()
+        apply_book(mut svc,move original)
+        work(mut db,mut svc,mut due,bus,mut sockets)?
+        let stopped = v3_out(mut svc.hall.peers[3])?
+        assert stopped.len()==3 && field(stopped[0],"guild_chat").as_bool()==.Some(false)
+        for frame in stopped { assert !frame.encode().contains("queued") }
+        svc.hall.directory.connected = false
+        refresh_room(mut db,mut svc)?
+        let offline = v3_out(mut svc.hall.peers[3])?
+        assert offline.len()==1 && string(offline[0],"state")=="none"
+        svc.hall.directory.connected = true
+        refresh_room(mut db,mut svc)?
+        assert string(v3_out(mut svc.hall.peers[3])?[0],"state")=="guest"
+        report_back(bus,.Gateway(.Dispatch { kind: "GUILD_MEMBER_REMOVE", seq: 1, arrived_ns: std.sys.Clock.now(),
+            data: r#"{"guild_id":"60","user":{"id":"4"}}"# }))
+        work(mut db,mut svc,mut due,bus,mut sockets)?
+        let departed = v3_out(mut svc.hall.peers[3])?
+        assert departed.len()==1 && string(departed[0],"state")=="none"
+    }
+}
+
+@tag("postgres")
+test "a pass ending while Discord is offline is explained once when membership returns" {
+    provide { crypto.Unaudited, std.sys.Host, tls.Disabled } {
+        let (db, svc) = test_database(open_room)?
+        defer { db.close() }
+        let _ = svc.hall.roster.players.remove(FOURTH)
+        svc.config.features = [.Guests]
+        svc.hall.directory.members.insert("4",Member { name: "Jasper", roles: [] })
+        install_guests(mut db,"pg_temp")?
+        let _ = rows(mut db,"INSERT INTO guest_passes(person,officer,expires,reason) VALUES ('4','1',now()+interval '1 day','Visit')")?
+        assert string(v3_welcome(mut db,mut svc,3)?[0],"state")=="guest"
+        svc.hall.directory.connected = false
+        refresh_room(mut db,mut svc)?
+        let paused = v3_out(mut svc.hall.peers[3])?
+        assert paused.len()==1 && string(paused[0],"state")=="none"
+        let _ = rows(mut db,"DELETE FROM guest_passes")?
+        refresh_room(mut db,mut svc)?
+        assert svc.hall.peers[3].tx.is_empty()
+        svc.hall.directory.connected = true
+        refresh_room(mut db,mut svc)?
+        let resumed = v3_out(mut svc.hall.peers[3])?
+        assert resumed.len()==1 && string(resumed[0],"code")=="guest_ended"
+        refresh_room(mut db,mut svc)?
+        assert svc.hall.peers[3].tx.is_empty()
+    }
+}
+
+@tag("postgres")
+test "relay needs a current grant, same guild and roster author, and requests one picture from one session" {
+    provide { crypto.Unaudited, std.sys.Host, tls.Disabled } {
+        let (db, svc) = test_database(open_room)?
+        defer { db.close() }
+        room_frame(mut db,mut svc,0,HI3)?
+        room_frame(mut db,mut svc,3,HI3)?
+        let before = v3_out(mut svc.hall.peers[0])?
+        let _ = v3_out(mut svc.hall.peers[3])?
+        let old = number(field(before[0],"relay"),"grant")
+        let player = svc.hall.roster.players.get(THIRD)?
+        retire(mut svc.hall,HOME,player)
+        refresh_peer(mut db,mut svc,0)?
+        let changed = v3_out(mut svc.hall.peers[0])?
+        let grant = number(field(changed[0],"relay"),"grant")
+        assert grant>old
+        room_frame(mut db,mut svc,0,"{\"type\":\"line\",\"id\":\"x\",\"grant\":$old,\"author\":\"Quartz\",\"text\":\"stale\"}")?
+        room_frame(mut db,mut svc,0,"{\"type\":\"line\",\"id\":\"y\",\"grant\":$grant,\"guild\":\"$AWAY\",\"author\":\"Quartz\",\"text\":\"other\"}")?
+        room_frame(mut db,mut svc,0,"{\"type\":\"line\",\"id\":\"z\",\"grant\":$grant,\"author\":\"Jasper\",\"text\":\"outside\"}")?
+        room_frame(mut db,mut svc,0,"{\"type\":\"event\",\"id\":\"bad\",\"grant\":$grant,\"event\":{\"type\":\"member_joined\",\"player\":\"Jasper\"}}")?
+        let denied = v3_out(mut svc.hall.peers[0])?
+        assert denied.len()==4
+        for answer in denied { assert field(answer,"ok").as_bool()==.Some(false) }
+        assert scalar(mut db,"SELECT count(*) FROM bridge_events")?=="0"
+        assert svc.hall.recent.is_empty()
+        let input = Request3.Line { id: "image", grant, author: "Quartz", text: "[Sword]",
+            items: [Shared { kind: "wynncraft", name: "Sword", encoded: "[Sword]", color: 77 }] }
+        room_frame(mut db,mut svc,0,std.json.encode(input))?
+        let out = v3_out(mut svc.hall.peers[0])?
+        assert out.len()==1 && string(out[0],"type")=="ack"
+        let id = string(out[0],"image")
+        assert valid_id(id)
+        let chats = v3_out(mut svc.hall.peers[3])?
+        assert chats.len()==1 && string(chats[0],"id")==id && number(chats[0],"seq")==number(out[0],"seq")
+        let bytes = std.enc.base64_decode_vec(PNG,.Standard)?
+        assert picture(mut db,svc,id,hash("2"),SECOND,bytes)?.status==401
+        let raw = std.bytes.Bytes.new()
+        raw.push_str("PUT /api/v3/images/$id HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer 1\r\nContent-Type: image/png\r\nContent-Length: ${bytes.len()}\r\n\r\n")
+        raw.push_bytes(bytes)
+        let scan: u64 = 0
+        let .Whole { req } = http.next_request(raw.view_of(),mut scan,65536) else { fail NotFound {} }
+        assert route(mut db,mut svc,req,raw.view_of(),"127.0.0.1",7)?.status==200
+        assert picture(mut db,svc,id,hash("1"),FIRST,bytes)?.status==401
+        let item = Item { kind: "wynncraft", name: "Sword", encoded: "[Sword]", color: 77, png: .Some(PNG) }
+        observe(mut db,mut svc.hall,1,preview(SECOND,"[Sword]",item))?
+        assert scalar(mut db,"SELECT item_image_sources->0->>'reporter' FROM bridge_events")?==FIRST
+        let post = claim(mut db,svc.hall)? ?? fail NotFound {}
+        let (body,files) = payload(post.message,"item:")
+        assert files.len()==1 && files[0].mime=="image/png" && files[0].name=="item-0.png"
+        assert body.contains("attachment://item-0.png") && body.contains("Sword")
+        assert decoded(std.enc.base64_str(files[0].bytes,.Standard),false).is_some()
+        room_frame(mut db,mut svc,0,std.json.encode(input))?
+        assert same_json(v3_out(mut svc.hall.peers[0])?[0],out[0])
+        assert scalar(mut db,"SELECT count(*) FROM bridge_events")?=="1"
+    }
+}
+@tag("postgres")
+test "v3 handshake uses the branding slug, session, frame limits and private emoji validators" {
+    provide { crypto.Unaudited, std.sys.Host, tls.Disabled } {
+        let (db, svc) = test_database(open_room)?
+        defer { db.close() }
+        let base = " HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer 1\r\n"
+        let headers = "GET /api/v3/ws${base}Upgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Protocol: ridge.v3\r\n\r\n"
+        let scan: u64 = 0
+        let .Whole { req } = http.next_request(headers,mut scan,8192) else { fail NotFound {} }
+        let res = route(mut db,mut svc,req,headers,"127.0.0.1",7)?
+        assert res.status==101 && res.body.contains("Sec-WebSocket-Protocol: ridge.v3")
+        assert svc.hall.peers[4].tx.is_empty()
+        let first = v3_welcome(mut db,mut svc,4)?
+        assert string(first[0],"state")=="member"
+        let tx = Socket { number: 7, ip: "127.0.0.1", active_at: tick(), ping_at: tick()+20000 }
+        let mask: Option<[u8;4]> = .Some([12,34,56,78])
+        let data = "x".repeat(4097)
+        http.ws_encode_frame_into(mut tx.rx,false,1,data,mask)
+        http.ws_encode_frame_into(mut tx.rx,true,0,data,mask)
+        assert read_frame(mut tx,8192).is_none() && !tx.closing
+        assert read_frame(mut tx,8192).is_none() && tx.closing
+        emoji_list(mut svc.hall.directory,std.json.Value.parse(r#"{"emojis":[{"id":"11","name":"wave","animated":true}]}"#)?)
+        assert expand_emoji(svc.hall.directory,"<a:wave:11> :wave:")=="<a:wave:11> <a:wave:11>"
+        let get = "GET /api/v3/emoji${base}\r\n"
+        scan = 0
+        let .Whole { req: read } = http.next_request(get,mut scan,8192) else { fail NotFound {} }
+        let response = route(mut db,mut svc,read,get,"127.0.0.1",8)?
+        assert response.status==200 && response.body.contains("\"animated\":true")
+        let cached = "GET /api/v3/emoji${base}If-None-Match: \"${hash(response.body)}\"\r\n\r\n"
+        scan = 0
+        let .Whole { req: again } = http.next_request(cached,mut scan,8192) else { fail NotFound {} }
+        assert route(mut db,mut svc,again,cached,"127.0.0.1",9)?.status==304
+        let _ = rows(mut db,"UPDATE minecraft_sessions SET revoked_at=now()")?
+        assert route(mut db,mut svc,again,cached,"127.0.0.1",10)?.status==401
+        recheck(mut db,mut svc.hall)?
+        assert svc.hall.peers[4].close==4401
+    }
+}
+
+@tag("postgres")
+test "a recent reply loses the original text and author at the source's expiry" {
+    provide { crypto.Unaudited, std.sys.Host, tls.Disabled } {
+        let (db, svc) = test_database(open_room)?
+        defer { db.close() }
+        let old = scalar(mut db,"""
+            SELECT to_char((now()-interval '24 hours') AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"')
+            """)?
+        let target = RoomMessage { chat: RoomChat { id: FIRST, source: "channel", from: .Some("1"), text: "yesterday", sent_at: old } }
+        target.chat.seq = save_message(mut db,"pg_temp",target)?
+        let reply = RoomMessage { chat: RoomChat { id: SECOND, source: "channel", from: .Some("2"), text: "today",
+            sent_at: std.time.format_rfc3339(std.sys.Clock.wall()) } }
+        quote_message(mut reply,target.chat)
+        let _ = save_message(mut db,"pg_temp",reply)?
+        let list = v3_welcome(mut db,mut svc,0)?
+        let quote = field(list[list.len()-1],"reply")
+        assert string(quote,"id")==FIRST && quote.len()==1
+        expire_room(mut db,"pg_temp")?
+        assert scalar(mut db,"SELECT count(*) FROM room_messages")?=="1"
+        assert scalar(mut db,"SELECT data->'chat'->'reply'->>'id' FROM room_messages")?==FIRST
+        assert scalar(mut db,"SELECT (data->'chat'->'reply' ?| ARRAY['text','from'])::text FROM room_messages")?=="false"
+    }
+}
+
+@tag("postgres")
+test "replay keeps the newest messages that fit after queued frames and reports a gap first" {
+    provide { crypto.Unaudited, std.sys.Host, tls.Disabled } {
+        let (db, svc) = test_database(open_room)?
+        defer { db.close() }
+        room_frame(mut db,mut svc,0,HI3)?
+        let m = RoomMessage { chat: RoomChat { text: "hello", from: .Some("1"), source: "discord", sent_at: std.time.format_rfc3339(std.sys.Clock.wall()) } }
+        let _ = rows(mut db,"""
+            INSERT INTO room_messages(id,sent,data)
+            SELECT gen_random_uuid(),now(),jsonb_set($1::jsonb,'{chat,text}',to_jsonb(repeat('界',2000))) FROM generate_series(1,200)
+            """,[std.json.encode(m)])?
+        let queued = scalar(mut db,"SELECT to_json(repeat('a',50000))::text")?
+        send(mut svc.hall.peers[0],queued)
+        resume_room(mut db,mut svc.hall.peers[0],"pg_temp",svc.hall.directory,0)?
+        assert svc.hall.peers[0].close==0 && svc.hall.peers[0].tx.len()<=1048576
+        let list = v3_out(mut svc.hall.peers[0])?
+        assert list.len()>5 && list.len()<205 && string(list[4],"code")=="gap"
+        for i in 5..list.len() { assert number(list[i],"seq")==201+i-list.len() }
+    }
+}
+
+@tag("postgres")
+test "resume reports a gap before the latest two hundred visible messages and skips expired rows" {
+    provide { crypto.Unaudited, std.sys.Host, tls.Disabled } {
+        let (db, svc) = test_database(open_room)?
+        defer { db.close() }
+        let m = RoomMessage { chat: RoomChat { text: "hello", from: .Some("1"), source: "channel", sent_at: std.time.format_rfc3339(std.sys.Clock.wall()) } }
+        let _ = rows(mut db,"INSERT INTO room_messages(id,sent,data) SELECT gen_random_uuid(),now(),$1::jsonb FROM generate_series(1,205)",[std.json.encode(m)])?
+        let _ = rows(mut db,"UPDATE room_messages SET sent=now()-interval '11 minutes' WHERE seq=205")?
+        let list = v3_welcome(mut db,mut svc,0)?
+        assert list.len()==204 && string(list[3],"code")=="gap"
+        for i in 4..204 { assert number(list[i],"seq")==i+1 }
+        resume_room(mut db,mut svc.hall.peers[0],"pg_temp",svc.hall.directory,203)?
+        let one = v3_out(mut svc.hall.peers[0])?
+        assert one.len()==2 && string(one[0],"code")=="gap" && number(one[1],"seq")==204
+        let _ = rows(mut db,"UPDATE room_messages SET sent=now()-interval '25 hours'")?
+        expire_room(mut db,"pg_temp")?
+        assert scalar(mut db,"SELECT count(*) FROM room_messages")?=="0"
+    }
+}
+priv fn refuses_reports(mut db: pg.Conn, mut svc: Service, i: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { pg.Error, Malformed, std.json.Bad } {
+    let _ = v3_out(mut svc.hall.peers[i])?
+    for id in ["hello","new"] {
+        room_frame(mut db,mut svc,i,"{\"type\":\"line\",\"id\":\"$id\",\"grant\":0,\"author\":\"Quartz\",\"text\":\"private\"}")?
+        room_frame(mut db,mut svc,i,"{\"type\":\"event\",\"id\":\"$id\",\"grant\":1,\"event\":{\"type\":\"member_joined\",\"player\":\"Quartz\"}}")?
+        let replies = v3_out(mut svc.hall.peers[i])?
+        assert replies.len()==2
+        for reply in replies {
+            assert string(reply,"id")==id && string(reply,"reason")=="no_relay" && field(reply,"ok").as_bool()==.Some(false)
+        }
+    }
+    assert svc.hall.recent.is_empty()
+    assert scalar(mut db,"SELECT count(*) FROM bridge_events WHERE source='wynn'")?=="0"
+    assert scalar(mut db,"SELECT count(*) FROM room_messages")?=="1"
+    assert scalar(mut db,"SELECT count(*) FROM room_requests")?=="1"
+}
+
+@tag("postgres")
+test "a guest can speak in the shared room but cannot relay a line or an event even with guild chat on" {
+    provide { crypto.Unaudited, std.sys.Host, tls.Disabled } {
+        let (db, svc) = test_database(open_room)?
+        defer { db.close() }
+        let _ = svc.hall.roster.players.remove(FOURTH)
+        svc.config.features = [.Guests]
+        svc.hall.book.doc.root.fields.insert("guest_chat",["on"])
+        svc.hall.directory.members.insert("4",Member { name: "Jasper", roles: [] })
+        install_guests(mut db,"pg_temp")?
+        let _ = rows(mut db,"INSERT INTO guest_passes(person,officer,expires,reason) VALUES ('4','1',now()+interval '1 day','Visit')")?
+        room_frame(mut db,mut svc,3,HI3)?
+        assert svc.hall.peers[3].access.guild_chat
+        room_frame(mut db,mut svc,3,r#"{"type":"say","id":"hello","text":"shared"}"#)?
+        refuses_reports(mut db,mut svc,3)?
+    }
+}
+
+@tag("postgres")
+test "an unlinked session joins via a home main, gets no relay on the alt and loses access as soon as the main leaves" {
+    provide { crypto.Unaudited, std.sys.Host, tls.Disabled } {
+        let (db, _) = test_database(fixture)?
+        defer { db.close() }
+        let svc = sandbox_service()?
+        let digest = room_token(mut db,AWAY)?
+        let .Some(account) = v3_session(mut db,digest)? else { fail NotFound {} }
+        svc.hall.peers.push(Peer { number: 7, digest, account: account.clone(), guild: "", version: "", v3: true })
+        let first = v3_welcome(mut db,mut svc,4)?
+        assert first.len()==1 && string(first[0],"state")=="unlinked"
+        recheck(mut db,mut svc.hall)?
+        assert svc.hall.peers[4].close==0
+        let _ = rows(mut db,"INSERT INTO identity_links VALUES ('11',$1,'Quartz')",[FIRST])?
+        let _ = rows(mut db,"INSERT INTO accounts(minecraft_uuid,discord_user_id,minecraft_username,is_main) VALUES ($1,'11','Shale',false)",[AWAY])?
+        refresh_room(mut db,mut svc)?
+        let linked = v3_out(mut svc.hall.peers[4])?
+        assert string(linked[0],"state")=="member" && field(linked[0],"accounts").len()==2 && field(linked[0],"relay").is_null()
+        assert linked[0].get_view("guild").is_none()
+        room_frame(mut db,mut svc,4,r#"{"type":"say","id":"hello","text":"alt online"}"#)?
+        assert scalar(mut db,"SELECT post->>'username' FROM room_messages")?=="Shale"
+        refuses_reports(mut db,mut svc,4)?
+        let departed = svc.hall.roster.players.get(FIRST)?
+        retire(mut svc.hall,HOME,departed)
+        assert svc.hall.peers[4].tx.is_empty()
+        refresh_room(mut db,mut svc)?
+        let lost = v3_out(mut svc.hall.peers[4])?
+        assert lost.len()==1 && string(lost[0],"state")=="none"
+        let _ = rows(mut db,"UPDATE room_tokens SET expires_at=now()")?
+        recheck(mut db,mut svc.hall)?
+        assert svc.hall.peers[4].close==4401
+    }
+}
+
+@tag("postgres")
+test "one event and one ack per request across v2 and v3 observers" {
+    provide { crypto.Unaudited, std.sys.Host, tls.Disabled } {
+        let (db, svc) = test_database(open_room)?
+        defer { db.close() }
+        let initial = v3_welcome(mut db,mut svc,0)?
+        let grant = number(field(initial[0],"relay"),"grant")
+        let report = "{\"type\":\"event\",\"id\":\"mine\",\"grant\":$grant,\"event\":{\"type\":\"bank_deposit\",\"player\":\"Quartz\",\"count\":2,\"item\":\"Slate\",\"extra\":1},\"actor\":\"Quartz\"}"
+        room_frame(mut db,mut svc,0,report)?
+        room_frame(mut db,mut svc,0,report)?
+        assert svc.hall.peers[0].tx.is_empty()
+        observe(mut db,mut svc.hall,1,notice(SECOND,.BankDeposit { player: "Quartz", count: 2, item: "Slate" },"Quartz"))?
+        let confirmed = v3_out(mut svc.hall.peers[0])?
+        assert confirmed.len()==1 && field(confirmed[0],"ok").as_bool()==.Some(true)
+        assert scalar(mut db,"SELECT count(*) FROM guild_activity")?=="1"
+        assert scalar(mut db,"SELECT count(*) FROM bridge_event_observers")?=="2"
+        room_frame(mut db,mut svc,0,report)?
+        assert same_json(confirmed[0],v3_out(mut svc.hall.peers[0])?[0])
+    }
+}
+@tag("postgres")
+test "a member on an alt can ping as that person, a guest can only name a player, and retries do not ping" {
+    provide { crypto.Unaudited, std.sys.Host, tls.Disabled } {
+        let (db, svc) = test_database(ping_service)?
+        defer { db.close() }
+        let _ = rows(mut db,"INSERT INTO identity_links VALUES ('1',$1,'Quartz'),('4',$2,'Jasper')",[FIRST,FOURTH])?
+        let _ = rows(mut db,"INSERT INTO accounts(minecraft_uuid,discord_user_id,minecraft_username,is_main) VALUES ($1,'1','Shale',false)",[AWAY])?
+        let _ = rows(mut db,"INSERT INTO room_tokens(token_hash,minecraft_uuid) VALUES(decode($1,'hex'),$2),(decode($3,'hex'),$4)",[hash("alt"),AWAY,hash("visitor"),FOURTH])?
+        let _ = svc.hall.roster.players.remove(FOURTH)
+        assert autocomplete_pings(mut db,svc.hall,"Bearer visitor")?.status==401
+        assert autocomplete_pings(mut db,svc.hall,"Bearer alt")?.body.contains("Defense")
+        svc.hall.peers[3].v3 = true
+        svc.hall.peers[3].hello = true
+        let guest = RoomAccess { state: "guest", person: "4", until: "2099-01-03T00:00:00Z",
+            accounts: [OwnAccount { uuid: FOURTH, name: "Jasper", main: true }] }
+        apply_access_frame(mut db,mut svc,3,guest,.Some(0))?
+        room_frame(mut db,mut svc,3,r#"{"type":"say","id":"a","text":"@def @Quartz @everyone @here"}"#)?
+        let (one,_) = next_delivery(mut db,svc.hall,"bridge")?
+        let .Some(visitor) = one else { fail NotFound {} }
+        assert visitor.message.allowed_roles.is_empty() && visitor.message.allowed_users==["1"]
+        assert visitor.message.username=="[Guest] Jasper"
+        record_channel(mut db,visitor,.Delivered("423"))?
+        let account = Account { uuid: AWAY, person: "1" }
+        svc.hall.peers.push(Peer { number: 9, account, digest: hash("alt"), v3: true, guild: "", version: "" })
+        room_frame(mut db,mut svc,4,HI3)?
+        room_frame(mut db,mut svc,4,r#"{"type":"say","id":"a","text":"@def"}"#)?
+        let (two,_) = next_delivery(mut db,svc.hall,"bridge")?
+        let .Some(accepted) = two else { fail NotFound {} }
+        assert accepted.message.username=="Shale" && accepted.message.avatar==AWAY
+        assert accepted.message.allowed_roles==["43"]
+        let _ = rows(mut db,"UPDATE room_messages SET retry_at=now() WHERE post IS NOT NULL")?
+        let (three,_) = next_delivery(mut db,svc.hall,"bridge")?
+        let .Some(retry) = three else { fail NotFound {} }
+        assert retry.readback && retry.message.allowed_roles.is_empty() && retry.message.taken.contains("423")
+        record_channel(mut db,retry,.Delivered("424"))?
+        record_channel(mut db,accepted,.Delivered("425"))?
+        assert scalar(mut db,"SELECT discord FROM room_messages WHERE id=$1::uuid",[accepted.message.event_id.clone()])?=="424"
+        room_frame(mut db,mut svc,4,r#"{"type":"say","id":"b","text":"Missed the switch"}"#)?
+        let _ = rows(mut db,"UPDATE room_messages SET sent=now()-interval '16 minutes' WHERE post IS NOT NULL")?
+        let (queued,_) = next_delivery(mut db,svc.hall,"bridge")?
+        let .Some(stale) = queued else { fail NotFound {} }
+        assert stale.expired && !stale.readback
+        record_channel(mut db,stale,.Permanent)?
+        assert scalar(mut db,"SELECT count(*) FROM room_messages WHERE retry_at IS NOT NULL")?=="0"
+    }
+}
+@tag("postgres")
+test "successful actions refresh me on both accounts and wear publishes only the look" {
+    provide { crypto.Unaudited, std.sys.Host, tls.Disabled } {
+        let db = local_database()?
+        defer { db.close() }
+        let svc = sandbox_service()?
+        svc.hall.book = test_book(mut db)?
+        sample_shop(mut db)?
+        svc.hall.book.doc.root.fields.insert("shop",["on"])
+        svc.hall.book.doc.root.fields.insert("coins",["on"])
+        let _ = rows(mut db,"INSERT INTO accounts(minecraft_uuid,discord_user_id,minecraft_username,is_main) VALUES ($1,'11','Gneiss',false)",[SECOND])?
+        let _ = rows(mut db,"INSERT INTO identity_links VALUES ('3',$1,'Basalt')",[THIRD])?
+        let _ = rows(mut db,"INSERT INTO ledger(guild,person,day,key,kind,reason,version,coins) VALUES($1,'11',current_date,'test','card','Award',1,600)",[svc.hall.book.guild.clone()])?
+        for i in 0..3 {
+            svc.hall.peers[i].v3 = true
+            let _ = v3_welcome(mut db,mut svc,i)?
+        }
+        let clear = example_action("wear","c7")?.encode()
+        room_frame(mut db,mut svc,0,clear)?
+        let initial = v3_out(mut svc.hall.peers[0])?
+        assert initial.len()==2 && string(initial[1],"type")=="me"
+        assert same_json(initial[1],v3_out(mut svc.hall.peers[1])?[0])
+        assert svc.hall.peers[2].tx.is_empty()
+        room_frame(mut db,mut svc,0,clear)?
+        assert v3_out(mut svc.hall.peers[0])?.len()==1 && svc.hall.peers[1].tx.is_empty()
+        svc.hall.people_due = std.u64.MAX
+        room_frame(mut db,mut svc,1,r#"{"type":"do","id":"order","action":"buy","item":"name-dawn","revision":1,"price":600}"#)?
+        assert svc.hall.people_due==std.u64.MAX && svc.hall.peers[2].tx.is_empty()
+        assert number(v3_out(mut svc.hall.peers[0])?[0],"coins")==0
+        assert v3_out(mut svc.hall.peers[1])?.len()==2
+        room_frame(mut db,mut svc,0,example_action("wear","c6")?.encode())?
+        assert svc.hall.people_due==0 && svc.hall.peers[2].tx.is_empty()
+        update_people(mut db,mut svc.hall,tick())?
+        let public = v3_out(mut svc.hall.peers[2])?
+        assert public.len()==1 && string(public[0],"type")=="people"
+        assert public[0].encode().contains("name-dawn") && !public[0].encode().contains("coins")
+    }
+}
+@tag("postgres")
+test "guild quotes follow guest chat access both live and on resume" {
+    provide { crypto.Unaudited, std.sys.Host, tls.Disabled } {
+        let (db, svc) = test_database(open_room)?
+        defer { db.close() }
+        let sent = std.time.format_rfc3339(std.sys.Clock.wall())
+        let source = RoomMessage { chat: RoomChat { id: FIRST, source: "guild", guild: .Some(HOME), text: "guild line", sent_at: sent.clone() } }
+        source.chat.seq = save_message(mut db,"pg_temp",source)?
+        let reply = RoomMessage { chat: RoomChat { id: SECOND, source: "discord", text: "reply", sent_at: sent.clone() } }
+        quote_message(mut reply,source.chat)
+        reply.chat.seq = save_message(mut db,"pg_temp",reply)?
+        let guest = svc.hall.peers[3].clone()
+        guest.access = RoomAccess { state: "guest", person: "4", until: "2099-01-03T00:00:00Z" }
+        for enabled in [false,true] {
+            guest.access.guild_chat = enabled
+            deliver_room(mut guest,reply,svc.hall.directory)
+            resume_room(mut db,mut guest,"pg_temp",svc.hall.directory,source.chat.seq)?
+            let frames = v3_out(mut guest)?
+            assert frames.len()==2
+            for frame in frames {
+                let quote = field(frame,"reply")
+                assert string(quote,"id")==FIRST
+                if enabled { assert string(quote,"text")=="guild line" }
+                else { assert quote.len()==1 }
+            }
+        }
+        guest.floor = source.chat.seq
+        deliver_room(mut guest,reply,svc.hall.directory)
+        assert field(v3_out(mut guest)?[0],"reply").len()==1
+    }
+}
+
+@tag("postgres")
+test "say refuses a Discord overflow after emoji and role expansion without spending the ping" {
+    provide { crypto.Unaudited, std.sys.Host, tls.Disabled } {
+        let (db, svc) = test_database(ping_service)?
+        defer { db.close() }
+        let _ = rows(mut db,"INSERT INTO identity_links VALUES ('1',$1,'Quartz')",[FIRST])?
+        svc.hall.peers[0].v3 = true
+        svc.hall.directory.emoji.insert("ok","<a:ok:910000000000000056>")
+        let _ = v3_welcome(mut db,mut svc,0)?
+        let raw = Request3.Say { id: "raw", text: "é".repeat(401), reply_to: .None }
+        room_frame(mut db,mut svc,0,std.json.encode(raw))?
+        assert string(v3_out(mut svc.hall.peers[0])?[0],"reason")=="too_long"
+        let edge = "${":ok:".repeat(79)}${"😀".repeat(9)} @def"
+        for text in ["$edge!","short"] {
+            room_frame(mut db,mut svc,0,std.json.encode(Request3.Say { id: "over", text: text.clone(), reply_to: .None }))?
+            let refused = v3_out(mut svc.hall.peers[0])?
+            assert refused.len()==1 && string(refused[0],"reason")=="too_long"
+        }
+        assert scalar(mut db,"SELECT count(*) FROM room_messages")?=="0"
+        assert scalar(mut db,"SELECT count(*) FROM ping_uses")?=="0"
+        assert svc.hall.peers[1].tx.is_empty()
+        room_frame(mut db,mut svc,0,std.json.encode(Request3.Say { id: "fits", text: edge.clone(), reply_to: .None }))?
+        let frames = v3_out(mut svc.hall.peers[0])?
+        assert frames.len()==2 && string(frames[0],"text")==expand_emoji(svc.hall.directory,edge)
+        let (queued,_) = next_delivery(mut db,svc.hall,"bridge")?
+        let .Some(task) = queued else { fail NotFound {} }
+        assert std.utf16.utf8_to_utf16(task.message.text).len()==2000
+        assert task.message.text.ends_with("<@&43>") && task.message.allowed_roles==["43"]
+    }
+}
+
+@tag("postgres")
+test "Discord pictures need no attachment label in v3 and expanded names fit the server limit" {
+    provide { crypto.Unaudited, std.sys.Host, tls.Disabled } {
+        let (db, svc) = test_database(open_room)?
+        defer { db.close() }
+        let _ = v3_welcome(mut db,mut svc,0)?
+        let sent = std.time.format_rfc3339(std.sys.Clock.wall())
+        let picture = std.json.Value.parse("""
+            {"id":"101","author":{"id":"1"},"guild_id":"60","channel_id":"80","timestamp":"$sent","content":"",
+             "attachments":[{"filename":"sun.png","url":"https://cdn.discordapp.com/attachments/1/2/sun.png","content_type":"image/png","size":720}]}
+            """)?
+        let msg = receive(svc.hall.directory,room(),picture,false) ?? fail NotFound {}
+        ingest(mut db,mut svc.hall,room(),msg)?
+        let chat = v3_out(mut svc.hall.peers[0])?[0]
+        assert field(chat,"text").as_str()==.Some("") && field(chat,"files").len()==1
+        assert string(v3_out(mut svc.hall.peers[1])?[0],"content")=="[1 attachment]"
+        svc.hall.directory.labels.insert("98","a".repeat(40))
+        let long = std.json.Value.parse("""
+            {"id":"102","author":{"id":"1"},"guild_id":"60","channel_id":"80","timestamp":"$sent","content":"${"<@&98>".repeat(100)}"}
+            """)?
+        let message = receive(svc.hall.directory,room(),long,false) ?? fail NotFound {}
+        ingest(mut db,mut svc.hall,room(),message)?
+        let line = string(v3_out(mut svc.hall.peers[0])?[0],"text")
+        assert line.char_count()==4000 && line.ends_with("…")
+        resume_room(mut db,mut svc.hall.peers[0],"pg_temp",svc.hall.directory,0)?
+        let replay = v3_out(mut svc.hall.peers[0])?
+        assert same_json(chat,replay[0]) && string(replay[1],"text")==line
+    }
+}
+
+test "all v3 chat sources respect the code point limit even for older messages" {
+    provide { std.sim.SimClockStore, std.sim.SimClock } {
+        let p = sample().peers[0].clone()
+        p.v3 = true
+        p.access = RoomAccess { state: "member", person: "1", guild_chat: true }
+        for source in ["guild","channel","discord"] {
+            let chat = RoomChat { seq: 1, source: source.clone(), text: "😀".repeat(4000), sent_at: "" }
+            if source=="guild" { chat.guild = .Some(AWAY) }
+            deliver_room(mut p,RoomMessage { chat: chat.clone() },Directory {})
+            assert string(v3_out(mut p)?[0],"text")==chat.text
+            chat.text.push("!")
+            deliver_room(mut p,RoomMessage { chat },Directory {})
+            let line = string(v3_out(mut p)?[0],"text")
+            assert line.char_count()==4000 && line.ends_with("…")
+        }
+    }
+}
+
+@tag("postgres")
+test "one room refresh keeps unchanged grants, renews just the changed guild and closes revoked sessions" {
+    provide { crypto.Unaudited, std.sys.Host, tls.Disabled } {
+        let (db, svc) = test_database(open_room)?
+        defer { db.close() }
+        for i in [0u64,3u64] {
+            let _ = v3_welcome(mut db,mut svc,i)?
+        }
+        let first = svc.hall.peers[0].epoch
+        let other = svc.hall.peers[3].epoch
+        refresh_names(mut svc.hall)
+        refresh_room(mut db,mut svc)?
+        assert svc.hall.peers[0].tx.is_empty() && svc.hall.peers[3].tx.is_empty()
+        let player = svc.hall.roster.players.get(THIRD)?
+        retire(mut svc.hall,HOME,player)
+        refresh_room(mut db,mut svc)?
+        let updates = v3_out(mut svc.hall.peers[0])?
+        assert updates.len()==1
+        let relay = field(updates[0],"relay")
+        assert number(relay,"grant")>first
+        assert field(relay,"roster").encode()==r#"["Gneiss","Quartz"]"#
+        assert svc.hall.peers[3].tx.is_empty() && svc.hall.peers[3].epoch==other
+        let moved = svc.hall.roster.players.remove(FIRST) ?? fail NotFound {}
+        moved.guild = svc.hall.roster.guilds.get(AWAY)?
+        svc.hall.roster.players.insert(FIRST.clone(),move moved)
+        refresh_names(mut svc.hall)
+        refresh_room(mut db,mut svc)?
+        let change = v3_out(mut svc.hall.peers[0])?[0]
+        assert string(change,"guild")==AWAY && string(field(change,"relay"),"guild")==AWAY
+        let _ = rows(mut db,"UPDATE minecraft_sessions SET revoked_at=now() WHERE minecraft_uuid IN ($1::uuid,$2::uuid)",[SECOND,FOURTH])?
+        send(mut svc.hall.peers[3],"queued")
+        refresh_room(mut db,mut svc)?
+        assert svc.hall.peers[1].close==4401 && svc.hall.peers[3].close==4401
+        assert svc.hall.peers[3].tx.is_empty() && svc.hall.peers[0].close==0
+    }
+}
+
+@tag("postgres")
+test "levels, cards and coins settings refresh me on each linked socket in the same poll cycle" {
+    provide { crypto.Unaudited, std.sys.Host, tls.Disabled } {
+        let db = local_database()?
+        defer { db.close() }
+        let svc = sandbox_service()?
+        let initial = test_book(mut db)?
+        initial.doc.root.fields.insert("coins",["on"])
+        initial.doc.root.fields.insert("cards",["on"])
+        apply_book(mut svc,move initial)
+        svc.live.sync_at = std.u64.MAX
+        let _ = rows(mut db,"INSERT INTO accounts(minecraft_uuid,discord_user_id,minecraft_username,is_main) VALUES ($1,'11','Gneiss',false)",[SECOND])?
+        for i in 0..3 {
+            svc.hall.peers[i].v3 = true
+            let _ = v3_welcome(mut db,mut svc,i)?
+        }
+        let (poll, bus) = test_bus()?
+        defer close_test_bus(mut poll,move bus)?
+        let due = Timers { heartbeat: std.u64.MAX, roster: std.u64.MAX, cleanup: std.u64.MAX, presentation: std.u64.MAX }
+        let sockets: Vec<Socket> = []
+        for key in ["levels","coins","cards"] {
+            let part = if key=="levels" { "level" } else if key=="cards" { "quests" } else { key.clone() }
+            for setting in ["off","on"] {
+                let b = svc.hall.book.clone()
+                b.doc.root.fields.insert(key.clone(),[setting.clone()])
+                apply_book(mut svc,move b)
+                assert deadline(svc,due,tick())==0
+                work(mut db,mut svc,mut due,bus,mut sockets)?
+                let current = std.json.Value.parse(me(mut db,svc.hall.book,"11")?)?
+                assert field(current,part).is_null()==(setting=="off")
+                for i in 0..2 {
+                    let updates = v3_out(mut svc.hall.peers[i])?
+                    assert same_json(updates[0],current)
+                    assert updates.len()==(if key=="levels" { 2u64 } else { 1u64 })
+                    if key=="levels" { assert string(updates[1],"type")=="people" }
+                }
+                assert svc.hall.peers[2].tx.is_empty() && svc.hall.peers[3].tx.is_empty()
+                assert !svc.hall.progress_due
+            }
+        }
+    }
+}
+
+test "shared chat frames still check each recipient and a mention only pings its target" {
+    provide { std.sim.SimClockStore, std.sim.SimClock } {
+        let h = sample()
+        for p in mut h.peers {
+            p.v3 = true
+            p.access = RoomAccess { state: "member", person: p.account.person.clone(), guild_chat: true }
+        }
+        let line = RoomMessage { chat: RoomChat { seq: 1, source: "guild", guild: .Some(AWAY), text: "hello", sent_at: "" } }
+        h.peers[1].floor = 1
+        h.peers[2].access.guild_chat = false
+        send_chat(mut h,line)
+        assert v3_out(mut h.peers[0])?.len()==1
+        for i in 1..4 { assert h.peers[i].tx.is_empty() }
+        line.chat.seq = 2
+        line.users.push("2")
+        send_chat(mut h,line)
+        assert field(v3_out(mut h.peers[0])?[0],"ping").is_null()
+        assert field(v3_out(mut h.peers[1])?[0],"ping").as_bool()==.Some(true)
+        assert h.peers[2].tx.is_empty() && h.peers[3].tx.is_empty()
+    }
+}
+
+@tag("postgres")
+test "sharing guild chat starts at the last opt-in even for a disconnected guest" {
+    provide { crypto.Unaudited, std.sys.Host, tls.Disabled } {
+        let (db, svc) = test_database(guest_setup)?
+        defer { db.close() }
+        let guest = svc.hall.peers[3].clone()
+        guest.v3 = true
+        guest.hello = true
+        guest.access = RoomAccess { state: "guest", person: "4", until: "2099-01-03T00:00:00Z",
+            accounts: [OwnAccount { uuid: FOURTH, name: "Jasper", main: true }] }
+        guest_visit(mut db,mut guest,"pg_temp")?
+        let sent = std.time.format_rfc3339(std.sys.Clock.wall())
+        let old = RoomMessage { chat: RoomChat { id: FIRST, source: "guild", guild: .Some(HOME), text: "hidden", sent_at: sent.clone() } }
+        old.chat.seq = save_message(mut db,"pg_temp",old)?
+        let reply = RoomMessage { chat: RoomChat { id: SECOND, source: "discord", text: "public", sent_at: sent.clone() } }
+        quote_message(mut reply,old.chat)
+        let _ = save_message(mut db,"pg_temp",reply)?
+        let toggle = signed(svc,"set","guest_chat")
+        let _ = press(mut db,mut svc,toggle)?
+        guest.access.guild_chat = true
+        guest.guild = ""
+        let fresh = old.clone()
+        fresh.chat.id = THIRD
+        fresh.chat.text = "shared"
+        let _ = save_message(mut db,"pg_temp",fresh)?
+        guest_visit(mut db,mut guest,"pg_temp")?
+        resume_room(mut db,mut guest,"pg_temp",svc.hall.directory,0)?
+        let frames = v3_out(mut guest)?
+        assert frames.len()==2 && string(frames[0],"text")=="public" && string(frames[1],"text")=="shared"
+        assert field(frames[0],"reply").len()==1
+        svc.hall.peers[3] = move guest
+        say(mut db,mut svc.hall,3,AWAY,"try","reply",.Some(FIRST))?
+        assert string(v3_out(mut svc.hall.peers[3])?[0],"reason")=="unknown_message"
+        for _ in 0..2 {
+            let switch = signed(svc,"set","guest_chat")
+            let _ = press(mut db,mut svc,switch)?
+        }
+        guest_visit(mut db,mut svc.hall.peers[3],"pg_temp")?
+        resume_room(mut db,mut svc.hall.peers[3],"pg_temp",svc.hall.directory,0)?
+        assert v3_out(mut svc.hall.peers[3])?.len()==1
+    }
+}
+
+@tag("postgres")
+test "a refused channel delivery keeps its pings until an uncertain send" {
+    provide { crypto.Unaudited, std.sys.Host, tls.Disabled } {
+        let (db, svc) = test_database(ping_service)?
+        defer { db.close() }
+        let _ = rows(mut db,"INSERT INTO identity_links VALUES ('1',$1,'Quartz'),('2',$2,'Gneiss')",[FIRST,SECOND])?
+        svc.hall.directory.members.insert("2",Member { name: "Gneiss", roles: [] })
+        svc.hall.peers[0].v3 = true
+        room_frame(mut db,mut svc,0,HI3)?
+        room_frame(mut db,mut svc,0,r#"{"type":"say","id":"chat","text":"@def @Gneiss"}"#)?
+        for result in [Receipt.Retry(2),.MissingWebhook,.Retry(1),.Unknown,.Retry(1)] {
+            let _ = rows(mut db,"UPDATE room_messages SET retry_at=now() WHERE post IS NOT NULL")?
+            let (queued,_) = next_delivery(mut db,svc.hall,"bridge")?
+            let .Some(job) = queued else { fail NotFound {} }
+            if job.number<=4 {
+                assert !job.readback
+                assert job.message.allowed_roles==["43"]
+                assert job.message.allowed_users==["2"]
+            } else {
+                assert job.readback && job.message.allowed_roles.is_empty() && job.message.allowed_users.is_empty()
+            }
+            record(mut db,job,result)?
+        }
+        assert scalar(mut db,"SELECT count(*) FROM ping_uses")?=="1"
+    }
+}
+
+@tag("postgres")
+test "queued channel pings respect current rank and settings on first delivery and after a refusal" {
+    provide { crypto.Unaudited, std.sys.Host, tls.Disabled } {
+        let (db, svc) = test_database(ping_service)?
+        defer { db.close() }
+        let _ = rows(mut db,"INSERT INTO identity_links VALUES ('1',$1,'Quartz')",[FIRST])?
+        svc.hall.peers[0].v3 = true
+        room_frame(mut db,mut svc,0,HI3)?
+        let rank = signed(svc,"set","who")
+        let _ = press(mut db,mut svc,rank,["42"])?
+        room_frame(mut db,mut svc,0,r#"{"type":"say","id":"a","text":"@def"}"#)?
+        assert scalar(mut db,"SELECT post->'allowed_roles'->>0 FROM room_messages")?=="43"
+        let user = svc.hall.directory.members.remove("1") ?? fail NotFound {}
+        let (first,_) = next_delivery(mut db,svc.hall,"bridge")?
+        let .Some(job) = first else { fail NotFound {} }
+        assert job.message.allowed_roles.is_empty()
+        record(mut db,job,.Retry(1))?
+        svc.hall.directory.members.insert("1",user)
+        svc.hall.book.doc.pings[0].fields.insert("on",["off"])
+        let _ = rows(mut db,"UPDATE room_messages SET retry_at=now()")?
+        let (again,_) = next_delivery(mut db,svc.hall,"bridge")?
+        let .Some(retry) = again else { fail NotFound {} }
+        assert retry.message.allowed_roles.is_empty()
+    }
+}
+
+@tag("postgres")
+test "a guest, a former member and a speaker without a rank keep their names through a restart" {
+    provide { crypto.Unaudited, std.sys.Host, tls.Disabled } {
+        let (db, svc) = test_database(open_room)?
+        defer { db.close() }
+        let _ = svc.hall.roster.players.remove(FOURTH)
+        svc.config.features = [.Guests]
+        install_guests(mut db,"pg_temp")?
+        let _ = rows(mut db,"INSERT INTO guest_passes(person,officer,expires,reason) VALUES ('4','1',now()+interval '1 day','Visit')")?
+        svc.hall.directory.members.insert("4",Member { name: "Violet", roles: [] })
+        svc.hall.directory.members.insert("1",Member { name: "[Miner] Birch", roles: ["42"] })
+        svc.hall.directory.labels.insert("72","Speaker")
+        svc.hall.directory.members.insert("7",Member { name: "Chime", roles: ["72"] })
+        svc.config.room.speakers = .Some(["72","42"])
+        let original = v3_welcome(mut db,mut svc,0)?
+        assert !original[1].encode().contains("Violet") && !original[1].encode().contains("Chime")
+        room_frame(mut db,mut svc,3,HI3)?
+        assert svc.hall.people_due==0
+        room_frame(mut db,mut svc,3,r#"{"type":"say","id":"guest","text":"first"}"#)?
+        room_frame(mut db,mut svc,0,r#"{"type":"say","id":"member","text":"second"}"#)?
+        let sent = std.time.format_rfc3339(std.sys.Clock.wall())
+        for person in ["1","7"] {
+            ingest(mut db,mut svc.hall,svc.config.room,Incoming { person: person.clone(), location: location("80$person"), text: "hello", sent: sent.clone() })?
+        }
+        let live = v3_out(mut svc.hall.peers[0])?
+        assert string(live[0],"author")=="Violet" && string(live[1],"author")=="Birch"
+        let guest = v3_out(mut svc.hall.peers[3])?
+        let speaker = guest[guest.len()-1]
+        assert string(speaker,"author")=="Chime" && string(speaker,"from")=="7"
+        assert !guest[1].encode().contains("Chime")
+        for key in ["account","accounts","role","world","guild","look"] { assert field(speaker,key).is_null() }
+        let fresh = sandbox_service()?
+        fresh.hall.directory = Directory { connected: true }
+        let _ = fresh.hall.roster.players.remove(FOURTH)
+        let _ = fresh.hall.roster.players.remove(FIRST)
+        refresh_names(mut fresh.hall)
+        fresh.hall.peers[1].v3 = true
+        room_frame(mut db,mut fresh,1,HI3)?
+        let frames = v3_out(mut fresh.hall.peers[1])?
+        assert frames.len()==7
+        let names = ["Violet","Birch","Birch","Chime"]
+        for i in 0..names.len() {
+            assert !frames[1].encode().contains(names[i])
+            assert string(frames[3+i],"author")==names[i]
+            let line = std.json.decode<RoomChat>(frames[3+i].encode())?
+            assert legacy_quote(fresh.hall,line).author.is_none()
+        }
+    }
+}
+
+@tag("postgres")
+test "a full Discord message with a 64 character name and ten files fits one v3 frame" {
+    provide { crypto.Unaudited, std.sys.Host, tls.Disabled } {
+        let (db, svc) = test_database(open_room)?
+        defer { db.close() }
+        let _ = v3_welcome(mut db,mut svc,0)?
+        let name = "🌘".repeat(64)
+        svc.hall.directory.members.insert("1",Member { name: name.clone(), roles: ["42"] })
+        let msg = Incoming { person: "1", location: location("322"), text: "line", original: "😀".repeat(4000), sent: std.time.format_rfc3339(std.sys.Clock.wall()) }
+        for _ in 0..10 {
+            msg.files.push(Media { url: "https://cdn.discordapp.com/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", name: "💎".repeat(256), type: "a".repeat(128), size: 1024 })
+        }
+        ingest(mut db,mut svc.hall,room(),msg)?
+        assert svc.hall.peers[0].close==0
+        let line = v3_out(mut svc.hall.peers[0])?[0]
+        assert string(line,"author")==name && string(line,"text")==msg.original
+        assert field(line,"files").len()==10 && line.encode().len()<=65536
+    }
+}

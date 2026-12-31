@@ -1,0 +1,26 @@
+namespace discord
+
+@derive(Copy, Eq, Hash, Show)
+pub struct Id { priv raw: u64 }
+
+pub fn Id.from_str(text: str) -> Id fails { Error } {
+    let raw = std.num.parse_u64(text) ?? fail Error.Malformed
+    if raw == 0 || "$raw" != text { fail .Malformed }
+    Id { raw }
+}
+
+pub fn Id.text(id: Id) -> str { "${id.raw}" }
+
+priv fn optional_id(value: std.json.Value) -> Option<Id> fails { Error } {
+    if value.is_null() { return .None }
+    .Some(Id.from_str(value.as_str() ?? "")?)
+}
+
+priv fn valid_segment(text: str) -> bool {
+    if text.is_empty() || text == "." || text == ".." { return false }
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if !std.text.is_ascii_alnum(b) && b != '-' && b != '_' && b != '.' { return false }
+    }
+    true
+}

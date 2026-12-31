@@ -1,0 +1,31 @@
+namespace hall;
+
+
+priv fn seed_lab(mut db: pg.Conn)
+    needs { std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error, std.sys.IoError, Malformed } {
+    let _ = db.simple_query(std.sys.Fs.read_text("backend/hall/schema_test.sql")?)?
+    let cast = std.sys.Env.var("LAB_CAST") ?? fail Malformed { at: 0 }
+    let _ = rows(mut db,"""
+        INSERT INTO identity_links(discord_user_id,minecraft_uuid,minecraft_username)
+          SELECT id,uuid,name FROM jsonb_to_recordset($1::jsonb) AS p(id text,uuid uuid,name text)
+        """,[cast])?
+    let _ = rows(mut db,"""
+        INSERT INTO minecraft_sessions(token_hash,minecraft_uuid,expires_at)
+          SELECT sha256(convert_to('play-'||minecraft_uuid,'UTF8')), minecraft_uuid, now()+interval '3 hours'
+          FROM identity_links
+        """)?
+}
+
+priv fn control(mut db: pg.Conn, mut svc: Service, path: str) -> Response
+    needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+    if path == "/lab/roster/refresh" {
+        svc.refresh = true
+        return Response { status: 200, body: "{}" }
+    }
+    let body = scalar(mut db,"""
+        SELECT coalesce(json_agg(e),'[]') FROM (SELECT event_id,source,canonical_minecraft_name,
+          source_discord_id,discord_webhook_message_id,delivery_state,created_at
+          FROM bridge_events ORDER BY created_at DESC LIMIT 100) e
+        """)?
+    Response { status: 200, body }
+}

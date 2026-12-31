@@ -1,0 +1,141 @@
+namespace hall
+
+test "metric names follow the guild slug without punctuation or injected samples" {
+    assert metric_prefix("odyssey")? == "odyssey"
+    assert metric_prefix("grove-2")? == "grove_2"
+    assert (try metric_prefix("grove\nother")).is_err()
+}
+
+@tag("postgres")
+test "public version works without automation while only direct internal scrapes get metrics" {
+    provide { crypto.Unaudited, std.sys.Host, tls.Disabled } {
+        let db = local_database()?
+        defer { db.close() }
+        let prefix = metric_prefix("ridge-watch")?
+        let svc = sandbox_service()?
+        svc.config.tree = .Some("example")
+        svc.config.proxies = proxy_ranges("10.1.0.0/16")?
+        let raw = "GET /metrics HTTP/1.1\r\nHost: localhost\r\n\r\n"
+        let scan: u64 = 0
+        let .Whole { req } = http.next_request(raw,mut scan,8192) else { fail NotFound {} }
+        let passed = "GET /metrics HTTP/1.1\r\nHost: localhost\r\nX-Forwarded-For: 192.0.2.3\r\n\r\n"
+        let mark: u64 = 0
+        let .Whole { req: through } = http.next_request(passed,mut mark,8192) else { fail NotFound {} }
+        for lead in [false,true] {
+            svc.leading = lead
+            assert routed(mut db,mut svc,"/api/v1/version")?.body == r#"{"tree":"example"}"#
+            assert routed(mut db,mut svc,"/metrics","","127.0.0.1")?.status == 404
+            assert route(mut db,mut svc,req,raw,"192.0.2.3",9)?.status == 404
+            assert route(mut db,mut svc,through,passed,"10.1.0.5",9)?.status == 404
+            assert svc.api_job.is_none()
+            assert route(mut db,mut svc,req,raw,"10.1.0.5",9)?.status == 0
+            let job = std.mem.take(mut svc.api_job) ?? fail NotFound {}
+            let m = job.metrics ?? fail NotFound {}
+            let response = metrics_response(prefix,m,42,.Some(""))
+            assert response.headers.contains("text/plain") && response.body.contains("ridge_watch_leader ${gauge(lead)}\n")
+            assert response.body.contains("ridge_watch_last_discord_event_timestamp_seconds 42\n")
+            assert metrics_response(prefix,m,0,.None).body.contains("ridge_watch_database_ready 0\n")
+        }
+    }
+}
+
+@tag("postgres")
+test "one scrape counts unique players and pending and failed deliveries across all three ledgers" {
+    provide { crypto.Unaudited, std.sys.Host, tls.Disabled } {
+        let db = local_database()?
+        defer { db.close() }
+        let _ = db.simple_query("""
+            CREATE TEMP TABLE bridge_events(accepted_at timestamptz,delivery_state text);
+            CREATE TEMP TABLE audit_log_events(occurred_at timestamptz,delivery_state text);
+            CREATE TEMP TABLE territory_transitions(observed_at timestamptz,delivery_state text);
+            INSERT INTO bridge_events VALUES(now()+interval '1 minute','retry'),(now(),'failed'),(now()+interval '1 minute','pending');
+            INSERT INTO audit_log_events VALUES(now()-interval '6 days','rejected'),(now(),'delivered');
+            INSERT INTO territory_transitions VALUES(now()+interval '1 minute','pending')
+            """)?
+        let prefix = metric_prefix("ridge-watch")?
+        let svc = sandbox_service()?
+        svc.hall.peers[0].close = 1000
+        svc.hall.peers[1].account.uuid = THIRD
+        svc.live.restarts = 2
+        let _ = scrape(mut svc,9)
+        let job = svc.api_job ?? fail NotFound {}
+        let m = job.metrics ?? fail NotFound {}
+        let response = metrics_response(prefix,m,7,.Some(delivery_metrics(mut db,prefix)?))
+        assert response.body.contains("ridge_watch_connected_players 2\n") && response.body.contains("ridge_watch_gateway_restarts_total 2\n")
+        assert response.body.contains("ridge_watch_pending_deliveries 3\n") && response.body.contains("ridge_watch_failed_deliveries 2\n")
+        assert response.body.contains("ridge_watch_oldest_pending_delivery_seconds 0\n")
+        let _ = db.simple_query("DELETE FROM bridge_events; DELETE FROM territory_transitions")?
+        assert delivery_metrics(mut db,prefix)?.contains("ridge_watch_pending_deliveries 0\n")
+    }
+}
+
+@tag("postgres")
+test "a full release queue cannot delay a metrics scrape" {
+    provide { crypto.Unaudited, std.sys.Host, tls.Disabled, std.tasks.PoolTasks } {
+        let svc = sandbox_service()?
+        svc.leading = false
+        let (poll, bus) = test_bus()?
+        defer close_test_bus(mut poll,move bus)?
+        for n in 0..8 {
+            assert enqueue_api(bus,AutomationRequest { number: n, deadline: tick()+90000, token: std.Redacted.new("fixture") })
+        }
+        let _ = scrape(mut svc,9)
+        let job = std.mem.take(mut svc.api_job) ?? fail NotFound {}
+        let deadline = job.deadline
+        assert enqueue_api(bus,move job)
+        let port = std.num.parse_u16(std.sys.Env.var("HALL_TEST_PORT") ?? "55481")?
+        let connection = pg.Config { host: "127.0.0.1", port, user: "hall", database: "postgres", sslmode: .Disable }
+        scope {
+            let worker = fork { metrics_worker(bus,svc.config.metric_prefix,connection) }
+            let reply = try bus.updates.recv()
+            bus.stop.store(true,.Release)
+            std.tasks.scope_token().cancel()
+            std.tasks.Task.cancel(move worker)
+            let .Ok(.Automation { number, result }) = reply else { fail NotFound {} }
+            assert number == 9 && result.status == 200 && result.body.contains("_database_ready 1")
+            assert tick() < deadline && bus.automation.len() == 8
+        }
+    }
+}
+
+@tag("postgres")
+test "sign-ins count each final outcome once with fixed labels even when no session succeeded" {
+    provide { crypto.Unaudited, std.sys.Host, tls.Disabled } {
+        let (db, _) = test_database(fixture)?
+        defer { db.close() }
+        let svc = sandbox_service()?
+        svc.hall.peers.clear()
+        let c = challenge(mut db,"192.0.2.1")?
+        let body = std.json.encode(Complete { challenge_id: c.challenge_id.clone(), username: "Quartz", client_nonce: .Some(NONCE) })
+        assert chunked_post(mut db,mut svc,COMPLETE_V3,body)?.proof is .Some(.Minecraft { v3: true, .. })
+        assert svc.sign_ins.is_empty()
+        assert chunked_post(mut db,mut svc,COMPLETE_V3,body)?.status==401
+        assert chunked_post(mut db,mut svc,COMPLETE_PATH,"{}")?.status==400
+        let (poll, bus) = test_bus()?
+        defer close_test_bus(mut poll,move bus)?
+        let due = Timers { heartbeat: std.u64.MAX, roster: std.u64.MAX, cleanup: std.u64.MAX, presentation: std.u64.MAX }
+        let waiting = Socket { number: 7, ip: "192.0.2.1", active_at: tick(), ping_at: tick(), waiting: true, login: true }
+        let sockets: Vec<Socket> = [waiting.clone()]
+        report_back(bus,.Login { number: 7, result: .Ok(.None), v3: true })
+        work(mut db,mut svc,mut due,bus,mut sockets)?
+        let _ = scrape(mut svc,8)
+        let job = std.mem.take(mut svc.api_job) ?? fail NotFound {}
+        let samples = metrics_response("ridge",job.metrics ?? fail NotFound {},0,.None).body
+        assert samples.contains("# TYPE ridge_sign_ins_total counter\n")
+        assert samples.contains("ridge_sign_ins_total{result=\"completed\",reason=\"ok\"} 0\n")
+        for reason in ["challenge_invalid","invalid_request","proof_invalid"] {
+            assert samples.contains("ridge_sign_ins_total{result=\"refused\",reason=\"$reason\"} 1\n")
+        }
+        assert !samples.contains("Quartz") && !samples.contains(waiting.ip) && !samples.contains(c.challenge_id)
+        sockets = [waiting.clone()]
+        report_back(bus,.Login { number: 7, result: .Ok(.Some(Joined { name: "Quartz", id: FIRST })), v3: true })
+        work(mut db,mut svc,mut due,bus,mut sockets)?
+        assert svc.sign_ins.get("ok")?==1
+        svc.config.features = [.Automation]
+        let reply = chunked_post(mut db,mut svc,"/api/v1/automations/news/messages/test","release bytes",
+            "Authorization: Bearer fixture\r\nContent-Type: multipart/form-data; boundary=example\r\n")?
+        assert reply.status==0 && svc.sign_ins.len()==4
+        let release = svc.api_job ?? fail NotFound {}
+        assert release.post && std.bytes.to_str(release.body.view_of())?=="release bytes"
+    }
+}

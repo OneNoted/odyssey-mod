@@ -1,0 +1,144 @@
+namespace hall
+
+@tag("postgres")
+test "A weekly quest uses the first daily four times and pays once through either route" {
+    provide { crypto.Unaudited, std.sys.Host, tls.Disabled } {
+        for days in [true,false] {
+            let (db, b) = test_database(test_book)?
+            defer { db.close() }
+            b.doc.root.fields.insert("cards",["on"])
+            b.doc.root.fields.insert("weekly",["on"])
+            b.doc.root.fields.insert("coins",["on"])
+            b.doc.root.fields.insert("levels",["off"])
+            let monday = scalar(mut db,"SELECT date_trunc('week',now() AT TIME ZONE 'UTC')::date")?
+            let at = "${monday}T10:00:00Z"
+            let _ = db.simple_query("""
+                INSERT INTO counter VALUES('60','$FIRST','$HOME',1,'raid',10,'$at');
+                INSERT INTO gain(guild,account,home,joined,person,kind,amount,since,seen)
+                  VALUES('60','$FIRST','$HOME',1,'11','raid',2,'$at'::timestamptz-interval '2 days','$at'::timestamptz-interval '1 day');
+                """)?
+            cards_on_roster(mut db,b,at,[FIRST],[FIRST])?
+            assert rows(mut db,"SELECT goal,label FROM card")?==[["2","Complete 2 guild raids"]]
+            assert rows(mut db,"SELECT goal,label FROM week")?==[["8","Complete 8 guild raids"]]
+            let n = if days { 2u64 } else { 8u64 }
+            let _ = db.simple_query("""
+                INSERT INTO gain(guild,account,home,joined,person,kind,amount,since,seen,for_weekly)
+                  SELECT '60',account::uuid,'$HOME',1,'11','raid',amount,'$at'::timestamptz-interval '2 minutes','$at',true
+                  FROM (VALUES('$FIRST',1),('$SECOND',$n)) v(account,amount)
+                """)?
+            cards_on_roster(mut db,b,at,[FIRST],[FIRST])?
+            for offset in 0..5 {
+                let sent = scalar(mut db,"SELECT '$at'::timestamptz+$offset*interval '1 day'")?
+                for _ in 0..2 { settle_levels(mut db,b,"11",sent)? }
+            }
+            assert rows(mut db,"SELECT kind,coins FROM ledger")?==[["weekly","80"]]
+            let quests = array(field(std.json.Value.parse(me(mut db,b,"11")?)?,"quests"))
+            let quest = quests.find({ q => string(q,"kind")=="weekly" }) ?? fail NotFound {}
+            assert string(quest,"state")=="paid" && number(quest,"done")==n && number(quest,"coins")==80
+            assert number(field(quest,"other"),"done")== (if days { 4u64 } else { 1u64 })
+            assert number(field(quest,"other"),"goal")==4 && string(field(quest,"other"),"text")=="Be around on 4 days"
+            assert !progression_do(mut db,b,"11",std.json.Value.parse(r#"{"type":"do","id":"swap","action":"swap","card":"w1"}"#)?)?.contains("\"ok\":true")
+        }
+    }
+}
+
+@tag("postgres")
+test "Weekly alone offers four days without visible stats and never converts a tick into coins" {
+    provide { crypto.Unaudited, std.sys.Host, tls.Disabled } {
+        let (db, b) = test_database(test_book)?
+        defer { db.close() }
+        b.doc.root.fields.insert("weekly",["on"])
+        b.doc.root.fields.insert("levels",["off"])
+        let monday = scalar(mut db,"SELECT date_trunc('week',now() AT TIME ZONE 'UTC')::date")?
+        let at = "${monday}T10:00:00Z"
+        cards_on_roster(mut db,b,at,[FIRST])?
+        assert scalar(mut db,"SELECT count(*) FROM card")?=="0"
+        assert rows(mut db,"SELECT kind,goal,label FROM week")?==[["presence","4","Be around on 4 days"]]
+        for offset in 0..4 {
+            let sent = scalar(mut db,"SELECT '$at'::timestamptz+$offset*interval '1 day'")?
+            settle_levels(mut db,b,"11",sent)?
+        }
+        b.doc.root.fields.insert("coins",["on"])
+        cards_on_roster(mut db,b,at,[FIRST])?
+        let q = array(field(std.json.Value.parse(me(mut db,b,"11")?)?,"quests"))[0]
+        assert string(q,"state")=="finished" && number(q,"done")==4
+        assert field(q,"coins").is_null() && field(q,"other").is_null()
+        assert rows(mut db,"SELECT count(*),sum(coins) FROM ledger")?==[["1","0"]]
+    }
+}
+
+@tag("postgres")
+test "Sunday gains seen on Monday finish only the old week and a paused interval earns nothing" {
+    provide { crypto.Unaudited, std.sys.Host, tls.Disabled } {
+        let (db, b) = test_database(test_book)?
+        defer { db.close() }
+        b.doc.root.fields.insert("weekly",["on"])
+        b.doc.root.fields.insert("coins",["on"])
+        let h = sample()
+        h.book = b.clone()
+        for (at,raids) in [("2026-12-27T23:58Z",50i64),("2026-12-28T00:02Z",54)] {
+            let r = sample_roster("00",raids)?
+            r.refreshed_at = at.clone()
+            r.readings[0].stats.retain { kind,_ => kind=="raid" }
+            progress_roster(mut db,mut h,r)?
+            progress_roster(mut db,mut h,r)?
+        }
+        assert rows(mut db,"SELECT day,units,days FROM week_progress ORDER BY day")?==[["2026-12-21","4","1"],["2026-12-28","0","0"]]
+        assert rows(mut db,"SELECT coins FROM ledger WHERE kind='weekly'")?==[["80"]]
+        let _ = db.simple_query("""
+            INSERT INTO history(guild,rev,actor,key,changed,was,current_doc,summary)
+              VALUES('60',1,'1','weekly/0','2026-12-28T00:03Z','{}','{}','Turn on')
+            """)?
+        let late = sample_roster("00",58)?
+        late.refreshed_at = "2026-12-28T00:04Z"
+        progress_roster(mut db,mut h,late)?
+        assert scalar(mut db,"SELECT units FROM week_progress WHERE day='2026-12-28'")?=="0"
+    }
+}
+
+@tag("postgres")
+test "An unchanged last reading sends a new me as yesterday leaves settlement" {
+    provide { crypto.Unaudited, std.sys.Host, tls.Disabled } {
+        let db = local_database()?
+        defer { db.close() }
+        let h = sample()
+        h.book = test_book(mut db)?
+        h.book.doc.root.fields.insert("cards",["on"])
+        h.peers[0].v3 = true
+        h.peers[0].account.person = "11"
+        h.peers[0].access = RoomAccess { state: "member",person: "11" }
+        deal_test_day(mut db,h.book,1)?
+        let day = scalar(mut db,"SELECT (now() AT TIME ZONE 'UTC')::date")?
+        let _ = db.simple_query("""
+            INSERT INTO card(guild,person,day,slot,version,kind,goal,label,icon,pay)
+              VALUES('60','11','$day',1,1,'raid',1,'Complete a raid','raid',10)
+            """)?
+        assert me(mut db,h.book,"11")?.contains("settling")
+        let r = sample_roster("00",5)?
+        r.refreshed_at = "${day}T08:00:00Z"
+        progress_roster(mut db,mut h,r)?
+        progress_roster(mut db,mut h,r)?
+        let frames = v3_out(mut h.peers[0])?
+        assert frames.len()==1 && string(frames[0],"type")=="me" && field(frames[0],"quests").len()==1
+        assert scalar(mut db,"SELECT count(*) FROM gain")?=="0"
+    }
+}
+
+@tag("postgres")
+test "A restart settles a recorded weekly gain on the next unchanged roster" {
+    provide { crypto.Unaudited, std.sys.Host, tls.Disabled } {
+        let (db, b) = test_database(test_book)?
+        defer { db.close() }
+        b.doc.root.fields.insert("weekly",["on"])
+        b.doc.root.fields.insert("coins",["on"])
+        let first = sample_roster("00",50)?
+        first.readings[0].stats.retain { kind,_ => kind=="raid" }
+        let _ = record_roster(mut db,b,first)?
+        cards_on_roster(mut db,b,first.refreshed_at,[FIRST],[FIRST])?
+        let _ = record_roster(mut db,b,sample_roster("02",54)?)?
+        let h = sample()
+        h.book = b.clone()
+        for minute in ["04","06"] { progress_roster(mut db,mut h,sample_roster(minute,54)?)? }
+        assert rows(mut db,"SELECT kind,coins FROM ledger")?==[["weekly","80"]]
+    }
+}

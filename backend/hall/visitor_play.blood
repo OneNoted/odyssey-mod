@@ -1,0 +1,105 @@
+namespace hall
+
+priv const OUTSIDE: str = "00000000-0000-0000-0000-000000000000"
+
+priv struct PlayerBudget {
+    last: Map<str,u64> = Map.new(),
+    guilds: Map<str,str> = Map.new(),
+    resume: u64 = 0,
+}
+
+priv fn outside_accounts(h: Hall) -> Map<str,i64> needs { std.sys.Clock } {
+    let accounts: Map<str,i64> = Map.new()
+    if !h.book.progression || one(h.book.doc.root,"record")!="on" || tick()>=h.roster.until { return accounts }
+    for p in h.peers {
+        if p.v3 && p.hello && p.close==0 && p.admitted>0 && in_room(p.access) && p.account.person==p.access.person
+            && !h.roster.players.contains(p.account.uuid) && !accounts.contains(p.account.uuid) {
+            accounts.insert(p.account.uuid.clone(),p.admitted)
+        }
+    }
+    accounts
+}
+
+priv fn player_checks(mut db: pg.Conn, h: Hall) -> Map<str,i64>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { pg.Error } {
+    let accounts = outside_accounts(h)
+    if h.book.progression {
+        let retained = rows(mut db,"""
+            SELECT account FROM ${h.book.space}.counter WHERE guild=$1 AND home='$OUTSIDE'
+            GROUP BY account HAVING $2::bool OR max(seen)<=now()-interval '1 day'
+            """,[h.book.guild.clone(),"${one(h.book.doc.root,"record")!="on"}"])?
+        for row in retained {
+            if !h.roster.players.contains(row[0]) && !accounts.contains(row[0]) { accounts.insert(row[0].clone(),0) }
+        }
+    }
+    accounts
+}
+
+priv fn sample_outside(mut budget: PlayerBudget, mut roster: Roster, accounts: Map<str,i64>, lab: Option<u16>)
+    needs { http.Client, std.sys.Clock } {
+    let now = tick()
+    let ids = accounts.keys()
+    ids.sort_by_key { id => if (accounts.get(id) ?? 0)==0 { std.u64.MAX } else { budget.last.get(id) ?? 0 } }
+    budget.last.retain { _, at => at+86400000>now }
+    let origin = if lab is .Some(port) { "http://127.0.0.1:$port" } else { "https://api.wynncraft.com" }
+    let count = 0u64
+    for id in ids {
+        if count==4 || tick()<budget.resume { break }
+        let admitted = accounts.get(id) ?? continue
+        if roster.players.contains(id) || !valid_id(id) { continue }
+        let pause = if admitted==0 { 86400000u64 } else { 300000u64 }
+        if budget.last.get_view(id) is .Some(at) && at+pause>now { continue }
+        budget.last.insert(id.clone(),now)
+        let _ = budget.guilds.remove(id)
+        count += 1
+        let result = request("$origin/v3/player/$id") ?? break
+        if result.status==429 || (std.num.parse_u64(result.headers.get("RateLimit-Remaining") ?? "") ?? 50)<=5 {
+            let retry = std.num.parse_u64(result.headers.get("Retry-After") ?? "") ?? 0
+            let reset = std.num.parse_u64(result.headers.get("RateLimit-Reset") ?? "") ?? 0
+            budget.resume = tick()+1000*std.num.min(86400u64,std.num.max(60u64,std.num.max(retry,reset)))
+        }
+        if result.status!=200 || !json_input(result.body) { continue }
+        let raw = result.text() ?? continue
+        let json = std.json.Value.parse(raw) ?? continue
+        if (pg.decode_uuid(string(json,"uuid")) ?? continue).text()!=id { continue }
+        if admitted>0 && (try pg.decode_uuid(string(field(json,"guild"),"uuid"))) is .Ok(guild) {
+            budget.guilds.insert(id.clone(),guild.text())
+        }
+        let profile = std.json.decode<Profile>(raw) ?? continue
+        let r = reading(profile,id,OUTSIDE,1)
+        r.admitted = admitted
+        if r.admitted==0 && !r.hidden { continue }
+        let _ = r.stats.remove("guild_xp")
+        let _ = r.stats.remove("war")
+        let _ = r.stats.remove("raid")
+        if !r.hidden && profile.globalData is .Some(data) { measure(mut r,"raid",field(field(data,"raids"),"total")) }
+        roster.visitors.push(move r)
+    }
+    if count>0 { budget.resume = std.num.max(budget.resume,tick()+60000) }
+    budget.guilds.retain { id, _ =>
+        (accounts.get(id) ?? 0)>0 && !roster.players.contains(id) && (budget.last.get(id) ?? 0)+ROSTER_TTL_MS>now
+    }
+    roster.outside_guilds = budget.guilds.clone()
+}
+
+priv fn accept_outside(mut db: pg.Conn, svc: Service, mut fresh: Roster)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { pg.Error } {
+    if fresh.visitors.is_empty() { return }
+    let accounts = outside_accounts(svc.hall)
+    for r in fresh.visitors {
+        if fresh.players.contains(r.account) { continue }
+        if r.hidden {
+            fresh.readings.push(r.clone())
+            continue
+        }
+        if r.admitted==0 || (accounts.get(r.account) ?? 0)!=r.admitted { continue }
+        let access = room_access(mut db,svc,r.account)?
+        if in_room(access) && svc.hall.peers.find_index({ p => p.account.uuid==r.account && p.admitted==r.admitted
+            && p.account.person==access.person && p.access==access }).is_some() {
+            let accepted = r.clone()
+            accepted.invited = event_access(access)
+            fresh.readings.push(move accepted)
+        }
+    }
+    fresh.visitors.clear()
+}

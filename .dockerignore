@@ -1,0 +1,8 @@
+*
+!backend/
+!branding.toml
+!protocol/
+**/*.md
+**/.env*
+**/.build/
+!hall

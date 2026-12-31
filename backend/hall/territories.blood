@@ -1,0 +1,175 @@
+namespace hall
+
+@derive(std.Json)
+priv struct Holding {
+    territory: str, acquired: Option<str> = .None, uuid: Option<str> = .None, name: Option<str> = .None,
+    prefix: Option<str> = .None, hq: Option<bool> = .None, location: Option<Bounds> = .None,
+    works: Works = Works {},
+}
+
+@derive(std.Json)
+priv struct Works {
+    @std.Json(omit_empty) treasury: Option<u64> = .None, @std.Json(omit_empty) defences: Option<u64> = .None,
+    @std.Json(omit_empty) base: Vec<u64> = [], @std.Json(omit_empty) production: Vec<u64> = [], @std.Json(omit_empty) stored: Vec<u64> = [], @std.Json(omit_empty) limit: Vec<u64> = [],
+}
+
+priv fn grade(value: std.json.Value) -> Option<u64> {
+    match value.as_str() ?? "" {
+        "VERY_LOW" => .Some(0), "LOW" => .Some(1), "MEDIUM" => .Some(2), "HIGH" => .Some(3), "VERY_HIGH" => .Some(4), _ => .None,
+    }
+}
+
+priv fn territory_works(entry: std.json.Value) -> Works {
+    let works = Works { treasury: grade(field(entry,"treasury")), defences: grade(field(entry,"defences")) }
+    let based = true
+    for item in array(field(entry,"resources")) {
+        let at: u64 = match string(item,"type") {
+            "EMERALD" => 0, "ORE" => 1, "WOOD" => 2, "FISH" => 3, "CROP" => 4, _ => continue,
+        }
+        let rate = field(item,"generation").as_u64() ?? continue
+        let stock = field(item,"stored").as_u64() ?? continue
+        let most = field(item,"limit").as_u64() ?? continue
+        if works.production.is_empty() {
+            works.base = Vec.filled(5,0)
+            works.production = Vec.filled(5,0)
+            works.stored = Vec.filled(5,0)
+            works.limit = Vec.filled(5,0)
+        }
+        if field(item,"baseGeneration").as_u64() is .Some(usual) { works.base[at] = std.num.min(usual,1000000000) } else { based = false }
+        works.production[at] = std.num.min(rate,1000000000)
+        works.stored[at] = std.num.min(stock,1000000000)
+        works.limit[at] = std.num.min(most,1000000000)
+    }
+    if !based { works.base = [] }
+    works
+}
+
+priv fn territory_list(raw: str) -> Vec<Holding> fails { Malformed } {
+    let bad = Malformed { at: 0 }
+    if raw.len() > 4194304 { fail bad }
+    if !json_input(raw) { fail bad }
+    let data = std.json.Value.parse(raw) ?? fail bad
+    let .Object { keys, values } = data else { fail bad }
+    if keys.len() == 0 || keys.len() > 4096 { fail bad }
+    let seen: Set<str> = Set.new()
+    let list: Vec<Holding> = []
+    for n in 0..keys.len() {
+        let name = keys[n]
+        if name.len() > 100 || !safe_text(name,100) || name.trim().is_empty() || !seen.insert(name.clone()) { fail bad }
+        let entry = values[n]
+        let guild = entry.get("guild") ?? fail bad
+        let date = entry.get("acquired") ?? fail bad
+        let row = Holding { territory: name.clone() }
+        if !date.is_null() {
+            let time = date.as_str() ?? fail bad
+            let _ = std.time.parse_rfc3339(time)?
+            row.acquired = .Some(time)
+        }
+        if !guild.is_null() {
+            let id = guild.get("uuid") ?? fail bad
+            let title = guild.get("name") ?? fail bad
+            let tag = guild.get("prefix") ?? fail bad
+            if !id.is_null() || !title.is_null() || !tag.is_null() {
+                let uuid = pg.decode_uuid(id.as_str() ?? fail bad) ?? fail bad
+                let full = title.as_str() ?? fail bad
+                let prefix = tag.as_str() ?? fail bad
+                if !safe_text(full,64) || !safe_text(prefix,64) || full.trim().is_empty() || prefix.trim().is_empty() { fail bad }
+                row.uuid = .Some(uuid.text())
+                row.name = .Some(full)
+                row.prefix = .Some(prefix)
+                row.hq = field(entry,"hq").as_bool()
+                let hq = string(guild,"hq")
+                if row.hq.is_none() && !hq.is_empty() { row.hq = .Some(hq == name) }
+            }
+        }
+        row.location = territory_bounds(field(entry,"location"))
+        row.works = territory_works(entry)
+        list.push(move row)
+    }
+    list
+}
+
+priv const APPLY_TERRITORIES: str = """
+    WITH seen AS MATERIALIZED (
+      SELECT * FROM jsonb_to_recordset($1::jsonb) AS s(territory text,uuid uuid,name text,prefix text,
+        acquired timestamptz,hq boolean,location jsonb)
+    ), accepted AS MATERIALIZED (
+      SELECT s.*,o.guild_uuid AS old_id,o.guild_name AS old_name,o.guild_prefix AS old_prefix,
+        o.is_hq AS old_hq,o.acquired_at AS old_time,o.territory IS NOT NULL AS known,
+        o.guild_uuid IN (SELECT value::uuid FROM jsonb_array_elements_text($2::jsonb)) AS was_home,
+        s.uuid IN (SELECT value::uuid FROM jsonb_array_elements_text($2::jsonb)) AS home
+      FROM seen s LEFT JOIN territory_owners o USING(territory)
+      WHERE (acquired IS NULL OR acquired<=now()+interval '15 minutes')
+        AND (o.territory IS NULL OR CASE WHEN uuid IS NOT DISTINCT FROM o.guild_uuid
+          THEN acquired IS NULL OR o.acquired_at IS NULL OR acquired>=o.acquired_at
+          ELSE acquired IS NOT NULL AND (o.acquired_at IS NULL OR acquired>o.acquired_at) END)
+    ), owners AS (
+      INSERT INTO territory_owners AS o(territory,guild_uuid,guild_name,guild_prefix,acquired_at,observed_at,is_hq,location)
+      SELECT territory,uuid,name,prefix,coalesce(acquired,old_time),now(),
+        CASE WHEN uuid IS NOT DISTINCT FROM old_id AND coalesce(acquired,old_time) IS NOT DISTINCT FROM old_time
+          THEN coalesce(hq,old_hq) ELSE hq END,location FROM accepted
+      ON CONFLICT(territory) DO UPDATE SET guild_uuid=excluded.guild_uuid,guild_name=excluded.guild_name,
+        guild_prefix=excluded.guild_prefix,acquired_at=excluded.acquired_at,is_hq=excluded.is_hq,
+        observed_at=now(),location=coalesce(excluded.location,o.location)
+      WHERE o.observed_at<now()-interval '1 hour' OR (o.guild_uuid,o.guild_name,o.guild_prefix,o.acquired_at,o.is_hq,o.location)
+        IS DISTINCT FROM (excluded.guild_uuid,excluded.guild_name,excluded.guild_prefix,excluded.acquired_at,
+          excluded.is_hq,coalesce(excluded.location,o.location))
+    ), totals AS (
+      SELECT id,count(*)::int AS num FROM (
+        SELECT uuid AS id FROM accepted UNION ALL SELECT guild_uuid FROM territory_owners o
+        WHERE NOT EXISTS(SELECT FROM accepted a WHERE a.territory=o.territory)
+        AND (observed_at>=now()-interval '1 day' OR territory IN (SELECT territory FROM seen))
+      ) t GROUP BY id
+    ), retired AS (
+      DELETE FROM territory_owners WHERE observed_at<now()-interval '1 day' AND territory NOT IN (SELECT territory FROM seen)
+    )
+    INSERT INTO territory_transitions(territory,change,previous_guild_uuid,previous_guild_name,previous_guild_prefix,
+      previous_guild_territories,current_guild_uuid,current_guild_name,current_guild_prefix,current_guild_territories,
+      acquired_at,observed_at,alert_role_id,previous_hq,current_hq,ffa_at_capture,previous_acquired_at)
+    SELECT a.territory,CASE WHEN home AND was_home THEN 'transfer' WHEN home THEN 'gain' ELSE 'loss' END,
+      old_id,old_name,old_prefix,CASE WHEN old_id IS NOT NULL THEN coalesce(prev.num,0) END,
+      uuid,name,prefix,CASE WHEN uuid IS NOT NULL THEN coalesce(cur.num,0) END,acquired,now(),
+      CASE WHEN was_home AND home IS NOT TRUE AND f.territory IS NULL THEN nullif($3,'') END,
+      old_hq,hq,f.territory IS NOT NULL,CASE WHEN old_id IS NOT NULL THEN old_time END
+    FROM accepted a LEFT JOIN totals prev ON prev.id=old_id LEFT JOIN totals cur ON cur.id=uuid
+    LEFT JOIN territory_ffa f USING(territory)
+    WHERE known AND old_id IS DISTINCT FROM uuid AND (home OR was_home) ORDER BY acquired,a.territory
+    RETURNING transition_id,territory
+    """
+
+priv fn capture_territories(mut db: pg.Conn, ticket: str, list: Vec<Holding>, homes: Vec<str>, role: str) -> u64
+    needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+    if homes.is_empty() || list.is_empty() { return 0 }
+    db.tx<u64>({ mut tx: pg.Conn =>
+        let _ = tx.simple_query("LOCK TABLE territory_owners IN SHARE ROW EXCLUSIVE MODE")?
+        let current = scalar(mut tx,"""
+            INSERT INTO territory_list_watermark AS w(ticket) VALUES($1)
+            ON CONFLICT(singleton) DO UPDATE SET ticket=excluded.ticket WHERE w.ticket<excluded.ticket RETURNING ticket
+            """,[ticket.clone()])?
+        if current.is_empty() { return 0u64 }
+        let changes = rows(mut tx,APPLY_TERRITORIES,[std.json.encode(list),std.json.encode(homes),role.clone()])?
+        if !changes.is_empty() {
+            let atlas = places(mut tx)?
+            for change in changes {
+                if section(atlas,change[1]) is .Some(viewport) {
+                    let _ = rows(mut tx,"UPDATE territory_transitions SET map_section=$2::jsonb WHERE transition_id=$1",
+                        [change[0].clone(),std.json.encode(viewport)])?
+                }
+            }
+        }
+        changes.len()
+    })?
+}
+
+priv fn poll_territories(mut db: pg.Conn, cfg: Config, homes: Vec<str>, alarm: AuditAlarm) -> Vec<Holding>
+    needs { std.sys.Net, std.sys.Poll, http.Client, tls.Tls } fails { pg.Error } {
+    let ticket = scalar(mut db,"SELECT nextval('territory_list_tickets')")?
+    let origin = if cfg.lab is .Some(port) { "http://127.0.0.1:$port" } else { "https://api.wynncraft.com" }
+    let req = http.ClientRequest.get("$origin/v3/guild/list/territory").with_max_response_bytes(4194304)
+    req.timeout = http.ClientTimeout { total_ms: 10000 }
+    let res = http.Client.execute(req) ?? fail .Io("territories")
+    if res.status != 200 { fail .Io("territories") }
+    let list = territory_list(res.text() ?? "") ?? fail .Codec("territories")
+    if capture_territories(mut db,ticket,list,homes,cfg.alert_role)? > 0 { arm_audit(alarm,0) }
+    list
+}

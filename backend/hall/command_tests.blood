@@ -1,0 +1,307 @@
+namespace hall
+
+priv fn sandbox_service() -> Service needs { std.sys.Fs } fails { Malformed } {
+    let cfg = Config { bind: std.sys.SocketAddr.localhost(0), wire: transport()?, homes: [], origin: PORTAL,
+        room: room(), links: .Some(sandbox_links()?), application: "90", brand: "Ridge" }
+    Service { config: cfg, hall: sample(), leading: true }
+}
+
+priv fn command(mut db: pg.Conn, mut svc: Service, name: str, actor: str = "1", button_id: str = "", role: str = "42",
+    guild: str = "60", app: str = "90") -> Option<ResponseJob>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } fails { pg.Error } {
+    let kind = if button_id.is_empty() { 2u64 } else { 3u64 }
+    let raw = """
+        {"id":"3","application_id":"$app","guild_id":"$guild","token":"fake","type":$kind,
+        "member":{"user":{"id":"$actor"},"roles":["$role"]},"data":{"name":"$name","custom_id":"$button_id"}}
+        """
+    let i = discord.parse_interaction(raw,std.sys.Clock.now()) ?? fail .Codec("interaction")
+    interaction(mut db,mut svc,i,std.json.Value.parse(raw) ?? fail .Codec("json"))?
+}
+
+test "command registration has one owner per name and leaves other features alone" {
+    provide { std.sys.Host, tls.Disabled, discord.Offline } {
+        let svc = sandbox_service()?
+        let rest = test_bot()?
+        defer rest.close()
+        assert commands(svc.config).len() == 4
+        svc.config.features = [.Prune]
+        assert commands(svc.config).len() == 6
+        svc.config.features = []
+        svc.config.rust_schema = true
+        assert commands(svc.config).len() == 6
+        svc.config.audit_channel = "98"
+        svc.config.territory_channel = "99"
+        discord.Fake.reply(200,"[]")
+        register_commands(rest,svc.config)?
+        let requests = discord.Fake.requests()
+        assert requests.len() == 1 && requests[0].method is .Put
+        assert requests[0].url.ends_with("/applications/90/guilds/60/commands")
+        let .Json { data } = requests[0].body else { fail NotFound {} }
+        let payload = std.json.decode<Vec<std.json.Value>>(data)?
+        let names: Set<str> = Set.new()
+        for cmd in payload {
+            let name = string(cmd,"name")
+            assert names.insert(name.clone())
+            assert (string(cmd,"default_member_permissions") == "32") == (name == "prune-access" || name == "audit-log")
+            assert (number(cmd,"type") == 3) == (name == "Territory details")
+        }
+        assert names.len() == 9
+        for name in ["link","unlink","settings","online","prune","prune-access","audit-log","ffa","Territory details"] {
+            assert names.contains(name)
+        }
+    }
+}
+
+@tag("postgres")
+test "Discord sends a private link to ranked members only and limits them to five in ten minutes" {
+    provide { crypto.Unaudited, std.sys.Host, tls.Disabled, discord.Offline } {
+        let svc = sandbox_service()?
+        let rest = test_bot()?
+        defer rest.close()
+        let (db, _) = test_database(fixture)?
+        defer { db.close() }
+        assert command(mut db,mut svc,"unknown")?.is_none()
+        assert command(mut db,mut svc,"link","1","","42","61")?.is_none()
+        assert command(mut db,mut svc,"link","1","","42","60","91")?.is_none()
+        let denied = command(mut db,mut svc,"link","1","","17")? ?? fail NotFound {}
+        assert denied.body.contains("role") && !denied.body.contains("url")
+        assert scalar(mut db,"SELECT count(*) FROM link_attempts")? == "0"
+        let job = command(mut db,mut svc,"link")? ?? fail NotFound {}
+        assert job.body.contains("only for you")
+        discord.Fake.reply(204,"")
+        acknowledge(rest,mut job)?
+        let .Json { data } = discord.Fake.requests()[0].body else { fail NotFound {} }
+        assert number(field(std.json.Value.parse(data)?,"data"),"flags") == 64
+        let token = between(data,"$PORTAL/link/","\"")
+        assert nonce(token)?.len() == 32
+        assert open_link(mut db,token,"cookie","state")?
+        for _ in 0..4 { assert !issue_link(mut db,"1")?.is_empty() }
+        assert (command(mut db,mut svc,"link")? ?? fail NotFound {}).body.contains("Too many")
+        assert !issue_link(mut db,"2")?.is_empty()
+        let _ = rows(mut db,"UPDATE link_attempts SET created_at=now()-interval '11 minutes'")?
+        assert !issue_link(mut db,"1")?.is_empty()
+    }
+}
+
+@tag("postgres")
+test "unlink confirms one sealed button for its actor and revokes live sessions" {
+    provide { crypto.Unaudited, std.sys.Host, tls.Disabled, discord.Offline } {
+        let svc = sandbox_service()?
+        let (db, _) = test_database(fixture)?
+        defer { db.close() }
+        let pick = selection(mut db,"1",FIRST)?
+        assert link_account(mut db,pick)? == 200
+        let _ = rows(mut db,"INSERT INTO minecraft_sessions(token_hash,minecraft_uuid,expires_at) VALUES(decode($1,'hex'),$2,now()+interval '1 hour')",[hash("1"),FIRST])?
+        presentations(mut db,mut svc.hall)?
+        assert svc.hall.entries.contains(FIRST)
+        let prompt = command(mut db,mut svc,"unlink")? ?? fail NotFound {}
+        let marker = "\"custom_id\":\""
+        let id = between(prompt.body,marker,"\"")
+        assert id.starts_with("v1.unlink.")
+        assert command(mut db,mut svc,"","2",id)?.is_none()
+        assert command(mut db,mut svc,"","1","${id}x")?.is_none()
+        let old = svc.confirmations.remove("1") ?? fail NotFound {}
+        svc.confirmations.insert("1",Confirmation { digest: old.digest.clone(), expires: tick() })
+        assert (command(mut db,mut svc,"","1",id)? ?? fail NotFound {}).body.contains("expired")
+        assert session(mut db,hash("1"))?.is_some()
+        let again = command(mut db,mut svc,"unlink")? ?? fail NotFound {}
+        let fresh = between(again.body,marker,"\"")
+        assert fresh != id
+        assert (command(mut db,mut svc,"","1","odyssey_unlink:prior")? ?? fail NotFound {}).body.contains("Run /unlink again.")
+        assert session(mut db,hash("1"))?.is_some()
+        assert (command(mut db,mut svc,"","1",id)? ?? fail NotFound {}).body.contains("expired")
+        assert (command(mut db,mut svc,"","1",fresh)? ?? fail NotFound {}).body.contains("unlinked")
+        assert (command(mut db,mut svc,"","1",fresh)? ?? fail NotFound {}).body.contains("expired")
+        assert !svc.hall.entries.contains(FIRST) && svc.hall.peers[0].close == 4401
+        assert session(mut db,hash("1"))?.is_none()
+    }
+}
+
+priv fn routed(mut db: pg.Conn, mut svc: Service, target: str, cookie: str = "", ip: str = "192.0.2.1", method: str = "GET",
+    forwarded: str = "192.0.2.7") -> Response
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } fails { pg.Error } {
+    let raw = "$method $target HTTP/1.1\r\nHost: stage.example\r\nCookie: __Host-hall_link=$cookie\r\nX-Forwarded-For: $forwarded\r\n\r\n"
+    let scan: u64 = 0
+    let .Whole { req } = http.next_request(raw,mut scan,8192) else { fail .Codec("request") }
+    route(mut db,mut svc,req,raw,ip,7)?
+}
+
+@tag("postgres")
+test "the IP budget spans all browser steps and ignores untrusted forwarding" {
+    provide { crypto.Unaudited, std.sys.Host, tls.Disabled } {
+        let svc = sandbox_service()?
+        let (db, _) = test_database(fixture)?
+        defer { db.close() }
+        for n in 0u64..30 { assert routed(mut db,mut svc,"/link/$n")?.status == 401 }
+        let busy = routed(mut db,mut svc,CALLBACK)?
+        assert_browser(busy)
+        assert busy.status == 429
+        svc.config.proxies = proxy_ranges("127.0.0.0/8")?
+        assert routed(mut db,mut svc,PICKER,"","127.0.0.1")?.status == 400
+        assert routed(mut db,mut svc,"/health/live")?.status == 200
+        for path in ["/api/v1/auth/minecraft/challenge","/api/v1/auth/minecraft/complete"] {
+            for _ in 0..10 { assert routed(mut db,mut svc,path,"","192.0.2.1","POST")?.status != 429 }
+            assert routed(mut db,mut svc,path,"","192.0.2.1","POST","192.0.2.9")?.status == 429
+            for client in ["192.0.2.8","192.0.2.9"] {
+                for _ in 0..10 { assert routed(mut db,mut svc,path,"","127.0.0.1","POST",client)?.status != 429 }
+                assert routed(mut db,mut svc,path,"","127.0.0.1","POST",client)?.status == 429
+            }
+        }
+    }
+}
+
+priv fn chunked_post(mut db: pg.Conn, mut svc: Service, path: str, data: str, headers: str = "") -> Response
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } fails { pg.Error } {
+    let s = Socket { number: 7, ip: "192.0.2.1", active_at: 0, ping_at: 0 }
+    s.rx.push_str("POST $path HTTP/1.1\r\nHost: stage.example\r\n${headers}Transfer-Encoding: chunked\r\n\r\n")
+    http.encode_chunk(mut s.rx,data[0..1])
+    assert read_request(mut db,mut svc,mut s,8192)?.is_none()
+    http.encode_chunk(mut s.rx,data[1..])
+    http.encode_final_chunk(mut s.rx)
+    read_request(mut db,mut svc,mut s,8192)? ?? fail .Codec("incomplete")
+}
+
+@tag("postgres")
+test "a sign-in starts when a proxy turns its empty body into chunks" {
+    provide { crypto.Unaudited, std.sys.Host, tls.Disabled } {
+        let svc = sandbox_service()?
+        let (db, _) = test_database(fixture)?
+        defer { db.close() }
+        let rest = "HTTP/1.1\r\nHost: stage.example\r\nTransfer-Encoding: chunked\r\n\r\n"
+        let start = "POST /api/v1/auth/minecraft/challenge $rest"
+        let socket = Socket { number: 7, ip: "192.0.2.1", active_at: 0, ping_at: 0 }
+        socket.rx.push_str(start)
+        assert read_request(mut db,mut svc,mut socket,8192)?.is_none()
+        socket.rx.push_str("0\r\n")
+        assert read_request(mut db,mut svc,mut socket,8192)?.is_none()
+        socket.rx.push_str("\r\n")
+        assert (read_request(mut db,mut svc,mut socket,8192)? ?? fail NotFound {}).status == 200
+        assert svc.sign_ins.is_empty()
+        for raw in ["${start}1\r\nx\r\n0\r\n\r\n","POST /api/v1/auth/minecraft/complete ${rest}0\r\n\r\n",
+            "POST /api/v3/auth/minecraft/complete ${rest}2001\r\n"] {
+            let bad = Socket { number: 8, ip: "192.0.2.1", active_at: 0, ping_at: 0 }
+            bad.rx.push_str(raw)
+            assert (read_request(mut db,mut svc,mut bad,8192)? ?? fail NotFound {}).status == 400
+        }
+        assert svc.sign_ins.get("framing")?==2 && svc.sign_ins.get("invalid_request")?==1
+        assert chunked_post(mut db,mut svc,CHALLENGE_PATH,"{}")?.status==200
+    }
+}
+
+@tag("postgres")
+test "a waiting mod retries after a worker finishes linking and receives a hashed session" {
+    provide { crypto.Unaudited, std.sys.Host, tls.Disabled, discord.Offline, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let svc = sandbox_service()?
+        svc.hall.peers.clear()
+        let (db, _) = test_database(fixture)?
+        defer { db.close() }
+        let rest = test_bot()?
+        defer rest.close()
+        let ip = "192.0.2.1"
+        let first = challenge(mut db,ip)?
+        let form = Complete { challenge_id: first.challenge_id.clone(), username: "Quartz", client_nonce: .Some(NONCE) }
+        let server = proof(svc.config.wire.proof_domain,PORTAL,first,nonce(NONCE)?)?
+        http.ClientStubCtrl.on(.Get,.Target { target: "/session/minecraft/hasJoined?username=Quartz&serverId=$server" },
+            200,std.json.encode(Joined { name: "Quartz", id: FIRST }))
+        assert complete(mut db,ip,PORTAL,svc.config.wire,svc.hall.roster,std.json.encode(form))?.body.contains("identity_not_linked")
+        let job = command(mut db,mut svc,"link")? ?? fail NotFound {}
+        let token = between(job.body,"$PORTAL/link/","\"")
+        let start = routed(mut db,mut svc,"/link/$token")?
+        let cookie = between(start.headers,"__Host-hall_link=",";")
+        let state = between(start.headers,"&state=","&")
+        let callback = routed(mut db,mut svc,"$CALLBACK?state=$state&code=fake-code",cookie)?
+        let oauth_job = callback.proof ?? fail NotFound {}
+        assert routed(mut db,mut svc,"/health/live")?.status == 200
+        assert http.ClientStubCtrl.request_count() == 1
+        let (poll, bus) = test_bus()?
+        defer close_test_bus(mut poll,move bus)?
+        let due = Timers {}
+        let waiting = Socket { number: 7, ip: ip.clone(), active_at: tick(), ping_at: tick(), waiting: true }
+        let sockets: Vec<Socket> = [waiting.clone()]
+        stub_wynn()
+        report_back(bus,verify_identity(rest,svc.config,oauth_job))
+        work(mut db,mut svc,mut due,bus,mut sockets)?
+        assert sockets[0].tx.to_str()?.starts_with("HTTP/1.1 303")
+        let page = routed(mut db,mut svc,PICKER,cookie)?
+        let csrf = between(page.body,"name=\"csrf\" value=\"","\"")
+        let cfg = svc.config.links ?? fail NotFound {}
+        let choice = chunked_post(mut db,mut svc,PICKER,"profile_uuid=$FIRST&csrf=$csrf",
+            "Cookie: __Host-hall_link=$cookie\r\nContent-Type: application/x-www-form-urlencoded\r\n")?
+        discord.Fake.reply(200,r#"{"user":{"id":"1","username":"tansy"},"roles":["42"]}"#)
+        sockets = [waiting.clone()]
+        report_back(bus,verify_identity(rest,svc.config,choice.proof ?? fail NotFound {}))
+        work(mut db,mut svc,mut due,bus,mut sockets)?
+        assert sockets[0].tx.to_str()?.starts_with("HTTP/1.1 200")
+        assert svc.hall.entries.contains(FIRST)
+        assert discord.Fake.requests().len() == 1
+        assert visit(mut db,cfg,PICKER,cookie,"POST","profile_uuid=$FIRST&csrf=$csrf")?.status == 400
+        assert discord.Fake.requests().len() == 1
+        let next = challenge(mut db,ip)?
+        form.challenge_id = next.challenge_id.clone()
+        form.username = "Claimed"
+        let correct = proof(svc.config.wire.proof_domain,PORTAL,next,nonce(NONCE)?)?
+        http.ClientStubCtrl.on(.Get,.Target { target: "/session/minecraft/hasJoined?username=Claimed&serverId=$correct" },
+            200,std.json.encode(Joined { name: "Agate", id: FIRST }))
+        let retry = chunked_post(mut db,mut svc,COMPLETE_PATH,std.json.encode(form))?
+        assert svc.sign_ins.is_empty()
+        sockets = [waiting.clone()]
+        report_back(bus,verify_identity(rest,svc.config,retry.proof ?? fail NotFound {}))
+        work(mut db,mut svc,mut due,bus,mut sockets)?
+        let wire = sockets[0].tx.to_str()?
+        assert wire.starts_with("HTTP/1.1 200") && !wire.contains("minecraft_username") && !wire.contains("guild")
+        let login = std.json.decode<Session>(wire.split("\r\n\r\n")[1])?
+        assert svc.sign_ins.get("ok")?==1
+        assert login.minecraft_uuid == FIRST && session(mut db,hash(login.token))?.is_some()
+        assert scalar(mut db,"SELECT encode(token_hash,'hex') FROM minecraft_sessions")? == hash(login.token)
+        assert scalar(mut db,"SELECT minecraft_username FROM identity_links")? == "Agate"
+        assert svc.hall.entries.get(FIRST)?.minecraft_username == "Agate"
+    }
+}
+
+@tag("postgres")
+test "a stalled Discord lookup and a full link queue leave mod sign-in available" {
+    provide { crypto.Unaudited, std.sys.Host, tls.Disabled, std.tasks.PoolTasks } {
+        let (db, _) = test_database(fixture)?
+        defer { db.close() }
+        let _ = rows(mut db,"INSERT INTO identity_links VALUES ('1',$1,'Quartz')",[FIRST])?
+        let svc = sandbox_service()?
+        let server = std.sys.Net.listen(svc.config.bind,std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move server)
+        std.sys.Net.set_nonblocking(server,true)?
+        let port = std.sys.Net.local_port(server)?
+        let rest = discord.Rest.loopback(discord.Id.from_str("60")?,discord.Id.from_str("90")?,port)
+        defer rest.close()
+        let (poll, bus) = test_bus(.Some(port))?
+        defer close_test_bus(mut poll,move bus)?
+        let cfg = svc.config.clone()
+        cfg.lab = .Some(port)
+        let held = Vec.new_linear<std.os.Fd>()
+        defer { held.drain_with { move fd: std.os.Fd => std.sys.Net.close_quiet(move fd) } }
+        let query = Proof.Link { number: 1, task: .Check(selection(mut db,"1",FIRST)?) }
+        let job = ProofJob { room: cfg.room.clone(), proof: query, deadline: tick()+45000 }
+        let mod = Proof.Minecraft { number: 2, username: "Quartz", server: "test", v3: false }
+        let result: Option<Update> = .None
+        scope {
+            let a = fork { login_worker(bus,rest,cfg,bus.links) }
+            let b = fork { login_worker(bus,rest,cfg,bus.proofs) }
+            assert enqueue_proof(bus,job.clone())
+            assert (next_call(server,mut held,false) ?? "").contains("/guilds/60/members/1")
+            for _ in 0..8 { assert enqueue_proof(bus,job.clone()) }
+            assert !enqueue_proof(bus,job.clone())
+            assert enqueue_proof(bus,ProofJob { room: cfg.room.clone(), proof: mod, deadline: tick()+15000 })
+            assert (next_call(server,mut held,false) ?? "").contains("/session/minecraft/hasJoined")
+            let data = std.json.encode(Joined { name: "Quartz", id: FIRST })
+            let reply = "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: ${data.len()}\r\n\r\n$data"
+            let _ = try std.sys.Net.send(held.view_linear()[1],reply)
+            let ready: Vec<std.sys.PollEvent> = []
+            let _ = try std.sys.Poll.wait(mut poll,mut ready,.Some(1000000000))
+            result = bus.updates.try_recv().ok()
+            bus.stop.store(true,.Release)
+            std.tasks.scope_token().cancel()
+            std.tasks.Task.cancel(move a)
+            std.tasks.Task.cancel(move b)
+        }
+        let .Some(.Login { number: 2, result: login, v3: false }) = result else { fail NotFound {} }
+        assert finish_login(mut db,svc.config.wire,svc.hall.roster,login)?.status == 200
+    }
+}

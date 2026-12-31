@@ -1,0 +1,121 @@
+namespace hall
+
+@derive(std.Json)
+priv struct Bounds { start: Vec<i64>, end: Vec<i64> }
+
+@derive(std.Json)
+priv struct Plot { bounds: Bounds, prefix: Option<str>, color: Vec<u8> }
+
+@derive(std.Json)
+priv struct Section { focus: Plot, neighbours: Vec<Plot> = [] }
+
+priv struct Place { name: str, prefix: str, hq: bool, ffa: bool, plot: Option<Plot> = .None, area_name: str = "Awaiting map data" }
+
+priv fn valid_bounds(b: Bounds) -> bool {
+    if b.start.len() != 2 || b.end.len() != 2 { return false }
+    for i in 0..2 {
+        let x = if i == 0 { b.start[0] } else { b.end[0] }
+        let z = if i == 0 { b.start[1] } else { b.end[1] }
+        if !(x >= -2560 && x < 2048 && z >= -6144 && z < 0) && !(x >= -1536 && x < -512 && z >= -6656 && z < -5632) { return false }
+    }
+    for i in 0..2 { if b.start[i] == b.end[i] || (b.start[i]-b.end[i]).abs() > 1024 { return false } }
+    true
+}
+
+priv fn territory_bounds(value: std.json.Value) -> Option<Bounds> {
+    let b = std.json.decode<Bounds>(value.encode()) ?? return .None
+    if valid_bounds(b) { .Some(b) } else { .None }
+}
+
+priv fn middle(b: Bounds, axis: u64) -> i64 { (b.start[axis]+b.end[axis]) >> 1 }
+
+priv fn area_name(b: Bounds) -> str {
+    let x = middle(b,0)
+    let z = middle(b,1)
+    if z <= -5800 { return "Realm of Light" }
+    if x >= 900 && z <= -4900 { return "Molten Heights" }
+    if x >= 800 && z <= -4000 { return "Sky Islands" }
+    if x >= 150 && z <= -4250 { return "Canyon of the Lost" }
+    if x >= -600 && z <= -4250 { return "Cinfras" }
+    if x <= -1450 && z <= -5150 { return "Olux" }
+    if x <= -1300 && z <= -4250 { return "Llevigar" }
+    if z <= -4900 { return "Dark Forest" }
+    if z <= -4250 { return "Light Forest" }
+    if x <= -1150 && z >= -3700 && z <= -2350 { return "Corkus" }
+    if z <= -2300 { return "Ocean" }
+    if x <= -1000 { return "Fruma" }
+    if x >= 520 && z >= -1130 { return "Silent Expanse" }
+    if x >= 800 { return "Almuj & Rymek" }
+    if x <= -350 && z >= -1050 { return "Troms" }
+    if z >= -1150 { return "Nesaak" }
+    if x <= -350 { return "Ragni" }
+    if z <= -1800 { "Nemract" } else { "Detlas" }
+}
+
+priv fn guild_rgb(name: str, color: str) -> u32 {
+    std.num.parse_u32(color) ?? (std.hash.crc32(name)>>8)
+}
+
+priv fn places(mut db: pg.Conn) -> Vec<Place> needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+    let result: Vec<Place> = []
+    let all = rows(mut db,"""
+        SELECT territory,location,guild_prefix,is_hq,f.territory IS NOT NULL,rgb,guild_name
+        FROM territory_owners FULL JOIN territory_ffa f USING(territory)
+        LEFT JOIN territory_guild_colors USING(guild_uuid) ORDER BY territory
+        """)?
+    for row in all {
+        let place = Place { name: row[0].clone(), prefix: row[2].clone(), hq: row[3] == "t", ffa: row[4] == "t" }
+        if territory_bounds(std.json.Value.parse(row[1]) ?? .Null) is .Some(b) {
+            let color: Vec<u8> = [136,148,167]
+            if !row[2].is_empty() {
+                let rgb = guild_rgb(row[6],row[5])
+                color = [(rgb>>16).to_u8(),((rgb>>8)&255).to_u8(),(rgb&255).to_u8()]
+            }
+            place.area_name = area_name(b)
+            place.plot = .Some(Plot { bounds: b.clone(), prefix: if row[2].is_empty() { .None } else { .Some(row[2].clone()) }, color })
+        }
+        result.push(move place)
+    }
+    result
+}
+
+priv fn span(b: Bounds, axis: u64) -> i64 { std.num.max(b.start[axis],b.end[axis])-std.num.min(b.start[axis],b.end[axis]) }
+priv fn scale(b: Bounds) -> i64 { std.num.max(220i64,std.num.max(span(b,0)*3/2,span(b,1)*7/3)) }
+
+priv fn section(atlas: Vec<Place>, name: str) -> Option<Section> {
+    let index = atlas.find_index({ p => p.name == name }) ?? return .None
+    let focus = atlas[index].plot ?? return .None
+    let b = focus.bounds
+    let radius = scale(b)
+    let others: Vec<Plot> = []
+    for place in atlas {
+        if place.name == name { continue }
+        let .Some(plot) = place.plot else { continue }
+        let near = plot.bounds
+        if (middle(b,0)-middle(near,0)).abs() <= radius+span(near,0)/2 && (middle(b,1)-middle(near,1)).abs() <= 272*radius/480+span(near,1)/2 {
+            others.push(plot.clone())
+        }
+    }
+    .Some(Section { focus: focus.clone(), neighbours: others })
+}
+priv fn refresh_colors(mut db: pg.Conn, lab: Option<u16>)
+    needs { std.sys.Net, std.sys.Poll, http.Client, tls.Tls } fails { pg.Error } {
+    let origin = if lab is .Some(port) { "http://127.0.0.1:$port" } else { "https://map.seqwawa.com" }
+    let req = http.ClientRequest.get("$origin/api/territories").with_max_response_bytes(4194304)
+    req.timeout = http.ClientTimeout { total_ms: 5000 }
+    let res = http.Client.execute(req) ?? fail .Io("map colors")
+    if res.status != 200 { fail .Io("map colors") }
+    let entries = std.json.decode<Map<str,std.json.Value>>(res.text() ?? "") ?? fail .Codec("map colors")
+    let colors: Map<str,u32> = Map.new()
+    for entry in entries.values_view() {
+        let guild = field(entry,"guild")
+        let uuid = pg.decode_uuid(string(guild,"uuid")) ?? continue
+        let rgb = std.json.decode<Vec<u8>>(field(guild,"color").encode()) ?? continue
+        if rgb.len() == 3 { colors.insert(uuid.text(),rgb[0].to_u32()<<16 | rgb[1].to_u32()<<8 | rgb[2].to_u32()) }
+    }
+    let _ = rows(mut db,"""
+        INSERT INTO territory_guild_colors AS g(guild_uuid,rgb)
+          SELECT key::uuid,value::integer FROM jsonb_each_text($1::jsonb)
+        ON CONFLICT(guild_uuid) DO UPDATE SET rgb=excluded.rgb WHERE g.rgb<>excluded.rgb
+        """,[std.json.encode(colors)])?
+}

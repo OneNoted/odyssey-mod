@@ -1,0 +1,248 @@
+namespace hall
+
+priv struct Panel { cid: discord.Cid, revision: u64, manager: bool, admin: bool = false, lower: Vec<str> = [], index: u64 = 0 }
+
+priv fn panel_id(p: Panel, action: str, arg: str = "") -> str {
+    p.cid.seal(1,"hub","${p.revision}/${p.index}/$action/$arg") ?? ""
+}
+
+priv fn glyph(d: Directory, topic: Topic) -> str {
+    d.emoji.get(topic.value) ?? (d.emoji.get(topic.emoji) ?? topic.fallback.clone())
+}
+
+priv fn display_value(s: Setting, v: Values) -> str {
+    if s.kind is .Ignored { return "${values(v,s.key).len()} channels" }
+    let words = values(v,s.key).map { value =>
+        match s.kind {
+            .Categories => category_name(value),
+            .Channel => "<#$value>",
+            .Role | .Roles => "<@&$value>",
+            .Choice if snowflake(value) => "<@&$value>",
+            .Aliases => "`@$value`",
+            .Number if s.key == "stay" => if value == "1" { "1 day" } else { "$value days" },
+            .Number => "${value}s",
+            _ => value.clone(),
+        }
+    }
+    if words.is_empty() { "None" } else { std.text.join(words," ") }
+}
+
+priv fn ping_line(v: Values) -> str {
+    let shortcuts = std.text.join(values(v,"aliases")," @")
+    "**${one(v,"name")}**  ·  <@&${one(v,"role")}>  ·  `@$shortcuts`  ·  ${one(v,"on")}"
+}
+
+priv fn typed(s: Setting) -> bool { s.kind is .Number || s.kind is .Aliases || s.kind is .Name }
+
+priv fn form_field(s: Setting, key: str) -> bool {
+    typed(s) && (if key == "pings" { s.topic == "ping" } else { s.key == key })
+}
+
+priv fn edit_form(p: Panel, v: Values, key: str = "pings") -> discord.Reply {
+    let title = "Role ping"
+    let fields: Vec<discord.Component> = []
+    for s in catalog() {
+        if !form_field(s,key) { continue }
+        if key != "pings" { title = s.label.clone() }
+        let value = std.text.join(values(v,s.key),", ")
+        let input = discord.Component.input(s.key,.Short,true,value,s.help)
+        fields.push(discord.Component.label(s.label,input))
+    }
+    let parts = discord.components(fields) ?? return .Message { body: content("Reopen /settings."), ephemeral: true }
+    let target = if key == "pings" { one(v,"role") } else { key.clone() }
+    .Modal { custom_id: panel_id(p,"save",target), title, components: parts }
+}
+
+priv fn fixed_fields(mut rows: Vec<discord.Component>, h: Hall, p: Panel, topic: str, v: Values) {
+    for s in catalog() {
+        if s.topic != topic || (topic == "ping" && typed(s)) || s.kind is .Pings { continue }
+        let detail = "**${s.label}**"
+        if typed(s) { detail.push("   ${display_value(s,v)}") }
+        detail.push("\n-# ${s.help}")
+        let problem = validate_field(s,v,h.book.doc,h.directory,h.book.guild)
+        if !problem.is_empty() { detail.push("\n⚠ $problem") }
+        let id = panel_id(p,"set",s.key)
+        if typed(s) {
+            rows.push(discord.Component.section([discord.Component.text(detail)],discord.Component.button(id,"Edit",2,false)))
+            continue
+        }
+        if s.kind is .Switch {
+            let on = one(v,s.key) == "on"
+            let button = discord.Component.button(id,if on { "Turn off" } else { "Turn on" },if on { 2 } else { 1 },false)
+            rows.push(discord.Component.section([discord.Component.text(detail)],button))
+            continue
+        }
+        let select: discord.Select = match s.kind {
+            .Ignored => .AnyChannel,
+            .Channel => .Channels,
+            .Categories => .Strings(category_choices()),
+            .Choice => .Strings(choices_for(h.directory,h.book.doc)),
+            _ => .Roles,
+        }
+        let current = values(v,s.key)
+        if s.kind is .Ignored {
+            let names: Vec<str> = []
+            for ch in current { if snowflake(ch) { names.push("<#$ch>") } }
+            if !names.is_empty() { detail.push("\n${std.text.join(names," ")}") }
+            rows.push(discord.Component.text(detail))
+            rows.push(discord.Component.row([discord.Component.select(id,select,s.placeholder)]))
+            continue
+        }
+        if select is .Channels {
+            current.retain { value =>
+                h.directory.access.get_view(value) is .Some(c) && (c.kind == 0 || c.kind == 5)
+            }
+        }
+        if select is .Roles { current.retain { value => role_problem(h.directory,h.book.guild,value).is_empty() } }
+        if current.len() > s.max { current.clear() }
+        rows.push(discord.Component.text(detail))
+        rows.push(discord.Component.row([discord.Component.select(id,select,s.placeholder,s.min,s.max,current)]))
+    }
+}
+
+priv fn ping_list(mut rows: Vec<discord.Component>, h: Hall, p: Panel) {
+    let s = setting("pings") ?? return
+    let list = h.book.doc.pings
+    let options: Vec<discord.Choice> = []
+    let lines = ""
+    for i in 0..list.len() {
+        let ping = list[i]
+        let issue = validate_ping(h,h.book.doc,i)
+        let state = if issue.is_empty() { one(ping,"on") } else { "needs attention" }
+        let label = "${one(ping,"name")}  ·  @${one(ping,"aliases")}  ·  $state"
+        options.push(discord.Choice { label, value: "$i" })
+        if i < 5 {
+            lines.push("\n${ping_line(ping)}")
+            if !issue.is_empty() { lines.push("\n-# ⚠ $issue") }
+        }
+    }
+    if list.len() > 5 { lines.push("\n-# +${list.len()-5} more in the menu.") }
+    if !options.is_empty() {
+        rows.push(discord.Component.text(lines.trim()))
+        rows.push(discord.Component.row([discord.Component.select(panel_id(p,"choose"),.Strings(options),"Edit a ping")]))
+    }
+    if list.len() < s.max {
+        rows.push(discord.Component.text("-# ${s.help} New pings start off."))
+        rows.push(discord.Component.row([discord.Component.select(panel_id(p,"add"),.Roles,"Add a ping for a role")]))
+    }
+}
+
+priv fn ping_overview(h: Hall) -> str {
+    let doc = h.book.doc
+    if doc.pings.is_empty() { return "No shortcuts yet" }
+    let shortcuts: Vec<str> = []
+    let warning = ""
+    for i in 0..doc.pings.len() {
+        let ping = doc.pings[i]
+        if i < 5 {
+            let state = if one(ping,"on") == "on" { "" } else { " (off)" }
+            shortcuts.push("`@${std.text.join(values(ping,"aliases"),"  @")}`$state")
+        }
+        if warning.is_empty() {
+            let issue = validate_ping(h,doc,i)
+            if !issue.is_empty() { warning = "\n⚠️ ${one(ping,"name")}  ·  $issue" }
+        }
+    }
+    if doc.pings.len() > 5 { shortcuts.push("…") }
+    "${std.text.join(shortcuts,"  ")}$warning"
+}
+
+priv fn overview(h: Hall, topic: Topic) -> str {
+    let doc = h.book.doc
+    let lines = "**${glyph(h.directory,topic)}  ${topic.label}**"
+    if topic.value == "applications" { return "$lines\nTracks, review channels and staff roles" }
+    for s in catalog() {
+        if s.topic != topic.value { continue }
+        if s.kind is .Pings { lines.push("\n${ping_overview(h)}") }
+        else {
+            let issue = validate_field(s,doc.root,doc,h.directory,h.book.guild)
+            if !issue.is_empty() { lines.push("\n⚠️ ${s.label}  ·  $issue") }
+            else { lines.push("\n${s.label}  ·  ${display_value(s,doc.root)}") }
+        }
+    }
+    lines
+}
+
+priv fn screen(svc: Service, p: Panel, topic: str, notice: str = "", undo: bool = false, retry: bool = false, page: str = "") -> str {
+    let h = svc.hall
+    let doc = h.book.doc
+    let sections = topics(p.manager,topic == "ping",svc.config.features)
+    let nav: Vec<discord.Choice> = []
+    let heading = ""
+    for item in sections {
+        if item.value == topic { heading = "## ${glyph(h.directory,item)}  ${svc.config.brand}  /  ${item.label}" }
+        if item.value != "ping" { nav.push(discord.Choice { value: item.value.clone(), label: item.label.clone() }) }
+    }
+    let rows: Vec<discord.Component> = [discord.Component.text(heading)]
+    if p.manager && (topic == "home" || topic == "channels") {
+        if svc.live.bridge.delay > 0 { rows.push(discord.Component.text("⚠ Bridge webhook unavailable. Posts to Discord are queued.")) }
+        if svc.live.economy.delay > 0 { rows.push(discord.Component.text("⚠ Guild event webhook unavailable. Events are queued.")) }
+    }
+    if topic == "audit" { rows.push(discord.Component.text(audit_access(svc))) }
+    if !notice.is_empty() {
+        let info = discord.Component.text(notice)
+        if undo || retry {
+            let button = if undo { discord.Component.button(panel_id(p,"undo"),"Undo",2,false) }
+                else { discord.Component.button(panel_id(p,"retry"),"Try again",1,false) }
+            rows.push(discord.Component.section([info],button))
+        } else { rows.push(info) }
+    }
+    if topic == "home" {
+        for item in sections {
+            let key = item.value
+            if key == "home" || key == "history" { continue }
+            let lines = overview(h,item)
+            rows.push(discord.Component.section([discord.Component.text(lines)],discord.Component.button(panel_id(p,"view",key),"Edit",2,false)))
+        }
+        if p.manager && svc.config.rust_schema && !owns(svc.config,.Applications) { rows.push(discord.Component.row([discord.Component.button(svc.config.wire.application_settings,"Applications",2,false)])) }
+    } else if topic == "applications" && p.manager && owns(svc.config,.Applications) { application_sections(mut rows,svc,p,page) }
+    else if topic == "pings" || (topic == "ping" && p.index >= doc.pings.len()) { ping_list(mut rows,h,p) }
+    else if topic == "ping" && p.index < doc.pings.len() {
+        let ping = doc.pings[p.index]
+        let line = "**${one(ping,"name")}**  ·  `@${std.text.join(values(ping,"aliases")," @")}`\n-# Pause  ·  ${one(ping,"person")}s per person  ·  ${one(ping,"pause")}s per role"
+        if player_shortcut(h.roster,ping) is .Some(alias) {
+            line.push("\n⚠ @$alias also matches a home guild player. The shortcut takes priority.")
+        }
+        let issue = validate_ping(h,doc,p.index)
+        if !issue.is_empty() { line.push("\n⚠ $issue") }
+        rows.push(discord.Component.text(line))
+        rows.push(discord.Component.row([discord.Component.button(panel_id(p,"edit"),"Edit details",2,false),
+            discord.Component.button(panel_id(p,"remove"),"Remove",4,false)]))
+        fixed_fields(mut rows,h,p,"ping",ping)
+    } else { fixed_fields(mut rows,h,p,topic,doc.root) }
+    if topic == "progression" && p.manager {
+        rows.push(discord.Component.text("**Preview**\n-# Only you see it in game. Nothing is saved."))
+        rows.push(preview_menu(p,svc.config.progression))
+        rows.push(discord.Component.row([discord.Component.button(panel_id(p,"credits"),"Review awards",2,false),discord.Component.button(panel_id(p,"shop"),"Shop",2,false),discord.Component.button(panel_id(p,"quests"),"Quests",2,false)]))
+    }
+    rows.push(discord.Component.separator(true))
+    rows.push(discord.Component.row([discord.Component.select(panel_id(p,"jump"),.Strings(nav),"Jump to…")]))
+    settings_body([discord.Component.container(rows,svc.config.accent)]) ?? content("Reopen /settings.")
+}
+
+priv fn settings_body(parts: Vec<discord.Component>) -> str fails { discord.Error } {
+    let body = discord.components(parts)?
+    "{\"flags\":32768,\"allowed_mentions\":{\"parse\":[]},\"components\":$body}"
+}
+
+priv fn settings_update(svc: Service, parts: Vec<discord.Component>,
+    error: str = "Reopen /settings.") -> discord.Reply {
+    let body = settings_body([discord.Component.container(parts,svc.config.accent)]) ?? return applicant_note(error)
+    .Update { body }
+}
+
+priv fn settings_page(mut rows: Vec<Vec<str>>, p: Panel, action: str, back: str,
+    labels: (str,str)) -> Vec<discord.Component> {
+    let nav: Vec<discord.Component> = [discord.Component.button(back,"Back",2,false)]
+    let page = p.clone()
+    if p.index > 0 {
+        page.index = p.index.saturating_sub(10)
+        nav.push(discord.Component.button(panel_id(page,action),labels.0,2,false))
+    }
+    if rows.len() > 10 {
+        rows.truncate(10)
+        page.index = p.index+10
+        nav.push(discord.Component.button(panel_id(page,action),labels.1,2,false))
+    }
+    nav
+}

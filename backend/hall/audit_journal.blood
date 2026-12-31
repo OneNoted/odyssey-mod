@@ -1,0 +1,211 @@
+namespace hall
+
+priv struct AuditLog {
+    guild: str, channel: str, bot: str, brand: str = "", ns: str = "hall",
+    disabled: Vec<str> = [], ignored: Vec<str> = [], parents: Map<str,str> = Map.new(),
+}
+
+priv fn install_audit(mut db: pg.Conn, log: AuditLog) needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+    let ns = log.ns
+    if ns == "hall" { let _ = db.simple_query("CREATE SCHEMA IF NOT EXISTS hall")? }
+    else if ns != "pg_temp" { fail .Config("audit schema") }
+    let _ = db.simple_query("""
+        CREATE TABLE IF NOT EXISTS $ns.audit_scan(guild text PRIMARY KEY,started bigint NOT NULL,checked bigint NOT NULL);
+        CREATE TABLE IF NOT EXISTS $ns.audit_groups(head bigint PRIMARY KEY, members bigint[] NOT NULL);
+        CREATE TABLE IF NOT EXISTS $ns.audit_cursor(
+          guild text PRIMARY KEY, session text NOT NULL, seq bigint NOT NULL, seen timestamptz NOT NULL DEFAULT now());
+        CREATE TABLE IF NOT EXISTS $ns.audit_counts(
+          id text PRIMARY KEY, n bigint NOT NULL, seen timestamptz NOT NULL DEFAULT now());
+        CREATE TABLE IF NOT EXISTS $ns.audit_pending(
+          id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY, fact jsonb NOT NULL, queued timestamptz NOT NULL DEFAULT now());
+        CREATE TABLE IF NOT EXISTS $ns.audit_downloads(
+          id text PRIMARY KEY, message text NOT NULL, channel text NOT NULL, meta jsonb NOT NULL, queued timestamptz NOT NULL DEFAULT now());
+        CREATE TABLE IF NOT EXISTS $ns.audit_deleted(
+          message text PRIMARY KEY, seen timestamptz NOT NULL DEFAULT now());
+        CREATE TABLE IF NOT EXISTS $ns.audit_context(
+          kind text, id text, body jsonb NOT NULL, seen timestamptz NOT NULL DEFAULT now(), PRIMARY KEY(kind,id));
+        """)?
+    let _ = rows(mut db,"""
+        INSERT INTO $ns.audit_scan(guild,started,checked)
+        SELECT $1,ms,ms FROM (SELECT (extract(epoch FROM now())*1000)::bigint AS ms) n ON CONFLICT DO NOTHING
+        """,[log.guild.clone()])?
+}
+
+priv fn audit_filters(mut db: pg.Conn, mut log: AuditLog) needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+    let data = rows(mut db,"SELECT to_json(disabled_categories),to_json(ignored_channel_ids) FROM audit_log_settings WHERE guild_id=$1",[log.guild.clone()])?
+    if data.is_empty() {
+        log.disabled.clear()
+        log.ignored.clear()
+        return
+    }
+    log.disabled = std.json.decode<Vec<str>>(data[0][0]) ?? fail .Codec("categories")
+    log.ignored = std.json.decode<Vec<str>>(data[0][1]) ?? fail .Codec("ignored channels")
+}
+
+priv fn audit_blocked(log: AuditLog, channel: str, activity: bool) -> bool {
+    if channel.is_empty() { return false }
+    let parent = log.parents.get(channel) ?? ""
+    log.ignored.contains(channel) || log.ignored.contains(parent) || (activity && (channel == log.channel || parent == log.channel))
+}
+
+priv fn audit_visible(log: AuditLog, e: AuditFact) -> bool {
+    if e.source == "GAP" { return true }
+    let category = audit_spec(e.source).category
+    let activity = category == "messages" || category == "reactions" || category == "polls" || category == "automod"
+    !log.disabled.contains(category) && !audit_blocked(log,e.channel,activity) && !audit_blocked(log,e.from_channel,activity)
+}
+
+priv fn audit_queue(mut db: pg.Conn, log: AuditLog, e: AuditFact) needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+    let ns = log.ns
+    if !e.files.is_empty() {
+        let _ = rows(mut db,"UPDATE audit_attachment_cache SET retained_for_delivery=true WHERE attachment_id IN (SELECT jsonb_array_elements_text($1::jsonb))",
+            [std.json.encode(e.files)])?
+    }
+    let _ = rows(mut db,"INSERT INTO $ns.audit_pending(fact) VALUES ($1::jsonb)",[std.json.encode(e)])?
+}
+
+priv fn audit_gap(mut db: pg.Conn, log: AuditLog, at: i64, detail: str)
+    needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+    let e = AuditFact { at, source: "GAP" }
+    fact_field(mut e,"Coverage",detail)
+    audit_queue(mut db,log,e)?
+}
+
+priv fn audit_advance(mut db: pg.Conn, log: AuditLog, session: str, seq: u64, at: i64, overflow: bool = false, first: u64 = 0) -> bool
+    needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+    let ns = log.ns
+    let previous = rows(mut db,"SELECT session,seq,extract(epoch FROM seen)::bigint FROM $ns.audit_cursor WHERE guild=$1 FOR UPDATE",[log.guild.clone()])?
+    if !previous.is_empty() {
+        let last = std.num.parse_u64(previous[0][1]) ?? fail .Codec("sequence")
+        if previous[0][0] == session && seq <= last { return false }
+        if !overflow && (previous[0][0] != session || (if first == 0 { seq } else { first }) != last+1) {
+            audit_gap(mut db,log,at,"Last recorded activity <t:${previous[0][2]}:F>. Discord may have missed messages or voice changes.")?
+        }
+    }
+    if overflow { audit_gap(mut db,log,at,"The audit queue filled. Gateway events were missed. Discord entries will be checked separately.")? }
+    let _ = rows(mut db,"""
+        INSERT INTO $ns.audit_cursor(guild,session,seq) VALUES ($1,$2,$3)
+        ON CONFLICT(guild) DO UPDATE SET session=excluded.session,seq=excluded.seq,seen=now()
+        """,[log.guild.clone(),session.clone(),"$seq"])?
+    true
+}
+
+priv fn audit_native(mut db: pg.Conn, log: AuditLog, data: std.json.Value, at: i64, baseline: bool = false, observed: i64 = 0)
+    needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+    let e = native_fact(data,at,log.bot,log.brand)
+    if e.entry.is_empty() { return }
+    let ns = log.ns
+    let total = std.num.min(e.count,1000000000)
+    let delta = scalar(mut db,"""
+        INSERT INTO $ns.audit_counts AS seen(id,n) VALUES($1,$2::bigint)
+        ON CONFLICT(id) DO UPDATE SET n=excluded.n,seen=now() WHERE seen.n<excluded.n
+        RETURNING new.n-coalesce(old.n,0)
+        """,[e.entry.clone(),"$total"])?
+    if delta.is_empty() { return }
+    e.count = std.num.parse_u64(delta) ?? fail .Codec("count")
+    if baseline && e.count == total { return }
+    if e.count != total {
+        if observed != 0 { e.at = observed }
+        e.reason = ""
+        e.actor = audit_id(data,"user_id")
+    }
+    if !audit_visible(log,e) && e.claim != "20" && e.claim != "22" && e.claim != "24" && e.claim != "25" { return }
+    if e.source == "74" || e.source == "75" { audit_excerpt(mut db,mut e,.Null)? }
+    audit_queue(mut db,log,e)?
+}
+
+priv fn audit_insert(mut db: pg.Conn, log: AuditLog, e: AuditFact) needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+    if !audit_visible(log,e) {
+        if !e.files.is_empty() {
+            let _ = rows(mut db,"DELETE FROM audit_attachment_cache WHERE attachment_id IN (SELECT jsonb_array_elements_text($1::jsonb))",[std.json.encode(e.files)])?
+        }
+        return
+    }
+    let s = audit_spec(e.source)
+    let payload = audit_payload(e,log.guild)
+    let _ = rows(mut db,"""
+        INSERT INTO audit_log_events(occurred_at,category,event_type,actor_user_id,target_user_id,channel_id,
+          message_id,summary,payload,source_channel_id,actor_inferred)
+        VALUES(to_timestamp($1::bigint/1000.0),$2,$3,nullif($4,''),nullif($5,''),nullif($6,''),
+          nullif($7,''),$8,$9::jsonb,nullif($10,''),$11)
+        """,["${e.at}",s.category.clone(),s.kind.clone(),e.actor.clone(),e.target.clone(),e.channel.clone(),
+            e.message.clone(),audit_summary(e),std.json.encode(payload),e.from_channel.clone(),"${e.inferred}"])?
+    if !e.files.is_empty() {
+        let _ = rows(mut db,"UPDATE audit_attachment_cache SET retained_for_delivery=true WHERE attachment_id IN (SELECT jsonb_array_elements_text($1::jsonb))",
+            [std.json.encode(e.files)])?
+    }
+}
+
+priv fn audit_settle(mut db: pg.Conn, log: AuditLog, force: bool = false) -> u64
+    needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+    let ns = log.ns
+    db.tx<u64>({ mut tx: pg.Conn =>
+        let batch = rows(mut tx,"""
+            WITH batch AS (
+                SELECT id,queued FROM $ns.audit_pending WHERE queued <= coalesce(
+                  (SELECT queued+interval '4 seconds' FROM $ns.audit_pending ORDER BY id OFFSET 511 LIMIT 1),'infinity')
+                ORDER BY id LIMIT 4096 FOR UPDATE
+            ), ready AS (
+                SELECT $1::bool OR min(queued)<=now()-interval '4 seconds'
+                  OR (max(queued)<=now()-interval '1500 milliseconds' AND NOT EXISTS (SELECT 1 FROM $ns.audit_downloads)) AS yes FROM batch
+            ), taken AS (
+                DELETE FROM $ns.audit_pending WHERE (SELECT yes FROM ready) AND id IN (SELECT id FROM batch) RETURNING id,fact
+            ) SELECT fact FROM taken ORDER BY id
+            """,["$force"])?
+        let facts: Vec<AuditFact> = []
+        let entries: Vec<AuditFact> = []
+        let bans: Vec<AuditFact> = []
+        for row in batch {
+            let e = std.json.decode<AuditFact>(row[0]) ?? fail pg.Error.Codec("audit fact")
+            if !e.entry.is_empty() { entries.push(e) }
+            else if e.source == "22" { bans.push(e) }
+            else { facts.push(e) }
+        }
+        for ban in bans {
+            let closest: Option<u64> = .None
+            let distance = 4001i64
+            for i in 0..facts.len() {
+                if facts[i].claim != "departure" || facts[i].target != ban.target { continue }
+                let gap = audit_distance(facts[i].at,ban.at)
+                if gap < distance { closest = .Some(i); distance = gap }
+            }
+            if closest is .Some(i) {
+                facts[i].source = "22"
+                facts[i].claim = "22"
+            } else { facts.push(ban.clone()) }
+        }
+        let combined: Vec<AuditFact> = []
+        let latest: Map<str,u64> = Map.new()
+        let following: Map<u64,str> = Map.new()
+        for e in entries {
+            if (try latest.get(e.entry)) is .Ok(i) && same_candidates(facts,combined[i],e) {
+                combined[i].count += e.count
+                following.insert(i,e.actor.clone())
+            } else {
+                latest.insert(e.entry.clone(),combined.len())
+                combined.push(e.clone())
+            }
+        }
+        for found in match_audit(facts,combined,following) {
+            let e = found.clone()
+            finish_archive(mut tx,log,mut e)?
+            audit_insert(mut tx,log,e)?
+        }
+        batch.len()
+    })?
+}
+
+priv fn retain_audit(mut db: pg.Conn, log: AuditLog) needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+    let ns = log.ns
+    let _ = db.simple_query("""
+        DELETE FROM audit_message_cache WHERE cached_at < now()-interval '30 days';
+        DELETE FROM audit_attachment_cache WHERE NOT retained_for_delivery AND cached_at < now()-interval '14 days';
+        DELETE FROM audit_log_events WHERE terminal_at IS NOT NULL AND occurred_at < now()-interval '90 days';
+        DELETE FROM $ns.audit_downloads WHERE queued < now()-interval '14 days';
+        DELETE FROM $ns.audit_deleted WHERE seen < now()-interval '30 days';
+        DELETE FROM $ns.audit_counts WHERE seen < now()-interval '90 days';
+        WITH expired AS (DELETE FROM $ns.audit_pending WHERE queued < now()-interval '30 days' RETURNING fact)
+        DELETE FROM audit_attachment_cache WHERE attachment_id IN (SELECT jsonb_array_elements_text(fact->'files') FROM expired);
+        DELETE FROM $ns.audit_context WHERE seen < now()-interval '30 days';
+        """)?
+}

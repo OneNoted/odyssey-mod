@@ -1,0 +1,113 @@
+namespace hall;
+
+priv fn fixture(mut db: pg.Conn) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error, std.sys.IoError, std.Malformed } {
+    let path = if std.sys.Fs.exists("hall/schema_test.sql")? { "hall/schema_test.sql" } else { "schema_test.sql" }
+    let _ = db.simple_query(std.sys.Fs.read_text(path)?)?
+    install_accounts(mut db,"pg_temp")?
+    install_room(mut db,"pg_temp")?
+}
+
+priv fn local_database() -> pg.Conn needs { std.sys.Env, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls, crypto.Crypto } fails { pg.Error } {
+    let port = std.num.parse_u16(std.sys.Env.var("HALL_TEST_PORT") ?? "55481") ?? fail .Config("test port")
+    pg.connect(pg.Config { host: "127.0.0.1", port, user: "hall", database: "postgres", sslmode: .Disable })?
+}
+
+priv fn test_database<T>(setup: (mut pg.Conn) -> T fails E) -> (pg.Conn, T)
+    needs { std.sys.Env, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls, crypto.Crypto }
+    fails { pg.Error, E } {
+    let db = local_database()?
+    errdefer db.close()
+    let state = setup(mut db)?
+    (move db, move state)
+}
+
+@tag("postgres")
+test "Postgres refuses drift and elects just one owner" {
+    provide { crypto.Unaudited, std.sys.Host, tls.Disabled } {
+        let (db, _) = test_database(fixture)?
+        defer { db.close() }
+        assert known_schema(mut db)?
+        let _ = db.simple_query("INSERT INTO _sqlx_migrations(version,success,checksum) VALUES(34,true,'new')")?
+        assert known_schema(mut db)?
+        let other = local_database()?
+        defer { other.close() }
+        assert elect(mut db)?
+        let svc = sandbox_service()?
+        svc.config.lab = .Some(1)
+        let missing = "SELECT to_regclass('pg_temp.settings') IS NULL"
+        assert scalar(mut other,missing)? == "t"
+        assert elect_book(mut other,svc.config)?.is_none()
+        assert scalar(mut other,missing)? == "t"
+        let _ = db.simple_query("SELECT pg_advisory_unlock_all()")?
+        let book = elect_book(mut other,svc.config)? ?? fail NotFound {}
+        assert one(book.doc.root,"bridge") == "80"
+        assert elect_book(mut db,svc.config)?.is_none()
+        assert scalar(mut db,missing)? == "t"
+        let _ = db.simple_query("ALTER TABLE bridge_events ADD COLUMN drift text")?
+        assert !known_schema(mut db)?
+        let _ = db.simple_query("ALTER TABLE bridge_events DROP COLUMN drift; UPDATE _sqlx_migrations SET success=false WHERE version=33")?
+        assert !known_schema(mut db)?
+    }
+}
+
+@tag("postgres")
+test "an empty schema starts once with the complete baseline and never repairs a partial installation" {
+    provide { crypto.Unaudited, std.sys.Host, tls.Disabled } {
+        let db = local_database()?
+        defer { db.close() }
+        let path = if std.sys.Fs.exists("hall/baseline.sql")? { "hall/baseline.sql" } else { "baseline.sql" }
+        let cfg = sandbox_service()?.config
+        cfg.tracks.insert("orchard",Track { name: "Apple Grove", prefix: "Grove", color: "#112233", icon: "🍎", description: "Join us.", welcome: "Welcome!" })
+        let _ = db.simple_query("SET search_path=pg_temp; CREATE TEMP TABLE unrelated(i int)")?
+        assert (try prepare_database(mut db,path,cfg)).is_err()
+        assert scalar(mut db,"SELECT to_regclass('applications')")? == ""
+        assert (try prepare_database(mut db,path,cfg,true)).is_err()
+        let _ = db.simple_query("RESET default_transaction_read_only")?
+        let _ = db.simple_query("DROP TABLE unrelated")?
+        assert !prepare_database(mut db,path,cfg,true)?
+        assert scalar(mut db,"SHOW default_transaction_read_only")? == "on"
+        assert empty_schema(mut db)?
+        let _ = db.simple_query("RESET default_transaction_read_only")?
+        assert !prepare_database(mut db,path,cfg)?
+        assert scalar(mut db,"SELECT count(*) FROM application_forms")? == "1"
+        assert scalar(mut db,"SELECT nextval(pg_get_serial_sequence('application_reminders','marker'))")? == "1000000"
+        assert scalar(mut db,"SELECT count(*) FROM territory_ffa")? == "0"
+        assert scalar(mut db,"SELECT count(*) FROM application_events")? == "0"
+        assert scalar(mut db,"SELECT document->'channels' FROM application_settings")? == "{}"
+        assert scalar(mut db,"SELECT document#>>'{tracks,orchard,open}' FROM application_settings")? == "false"
+        let start = apply_click("start:orchard",1)?
+        assert reply_text(application_reply(mut db,start,"60",cfg.tracks)?).contains("closed")
+        let _ = db.simple_query("""
+            UPDATE application_settings SET revision=7,document=jsonb_set(document,'{tracks,orchard,open}','true')
+                || '{"channels":{"apply_channel":"12","review_channel":"13"},"staff_roles":{"managers":["32"]}}'::jsonb
+            """)?
+        assert !prepare_database(mut db,"unused",cfg)?
+        assert scalar(mut db,"SELECT revision FROM application_settings")? == "7"
+        assert application_reply(mut db,start,"60",cfg.tracks)? is .Modal { .. }
+        let id = scalar(mut db,"SELECT id FROM applications")?
+        let answers = popup_text([("ign","RedPear"),("timezone","UTC"),("why","Running raids")])
+        let _ = application_reply(mut db,apply_click("direct:$id:0",2,[],answers)?,"60",cfg.tracks)?
+        let _ = db.simple_query("UPDATE applications SET staff_channel_id='13',staff_message_id='55'")?
+        let a = application(mut db,id,cfg.tracks)? ?? fail NotFound {}
+        assert valid_form(a.form) && single_popup(a.form) && a.answers.len() == 3 && a.state == "submitted"
+        let action = review_click(a,"override",3,override_fields("invite","Recruited in game"))?
+        let _ = review_reply(mut db,action,["32"],cfg.tracks)?
+        let roster = Roster { until: std.u64.MAX }
+        let guild = Guild { uuid: HOME.clone(), prefix: "Grove" }
+        roster.players.insert(FOURTH.clone(),Player { uuid: FOURTH.clone(), username: "RedPear", guild, rank: "RECRUIT" })
+        let settings = std.json.Value.parse(scalar(mut db,"SELECT document FROM application_settings")?)?
+        application_clock(mut db,settings,cfg.tracks,roster)?
+        assert scalar(mut db,"SELECT state FROM applications WHERE joined_at IS NOT NULL")? == "joined"
+        cfg.tracks.insert("visitors",test_tracks().get("community")?)
+        assert !prepare_database(mut db,"unused",cfg,true)?
+        assert scalar(mut db,"SELECT count(*) FROM application_forms")? == "1"
+        let _ = db.simple_query("RESET default_transaction_read_only")?
+        assert !prepare_database(mut db,"unused",cfg)?
+        assert scalar(mut db,"SELECT count(*) FROM application_forms")? == "2"
+        assert scalar(mut db,"SELECT document#>>'{tracks,visitors,role_set_when}' FROM application_settings")? == "accepted"
+        assert scalar(mut db,"SELECT document#>>'{tracks,orchard,open}' FROM application_settings")? == "true"
+        let _ = db.simple_query("ALTER TABLE application_settings DROP COLUMN revision")?
+        assert (try prepare_database(mut db,path,cfg,true)).is_err()
+        assert (try prepare_database(mut db,path,cfg)).is_err()
+    }
+}

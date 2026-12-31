@@ -1,0 +1,204 @@
+namespace hall
+
+@derive(std.Json)
+priv struct EventPlan { name: str, icon: str, emoji: str, detail: str, kind: str, minutes: u64, goal: Option<u64> }
+
+priv fn install_events(mut db: pg.Conn, ns: str) needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+    let _ = db.simple_query("""
+        CREATE TABLE IF NOT EXISTS $ns.event(
+          id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY, guild text NOT NULL, creator text NOT NULL,
+          interaction text UNIQUE NOT NULL, channel text NOT NULL, version bigint NOT NULL REFERENCES $ns.rules,
+          template text NOT NULL, label text NOT NULL, icon text NOT NULL, kind text NOT NULL, goal bigint,
+          starts timestamptz NOT NULL, ends timestamptz NOT NULL CHECK(ends>starts), settle timestamptz NOT NULL,
+          pay int NOT NULL, role text, state text NOT NULL DEFAULT 'draft', reminded boolean NOT NULL DEFAULT false,
+          created timestamptz NOT NULL DEFAULT now(), mirror text, message text, reason text,
+          sync_at timestamptz, total bigint);
+        CREATE TABLE IF NOT EXISTS $ns.event_person(
+          event bigint REFERENCES $ns.event, person text, joined timestamptz,
+          counted boolean NOT NULL DEFAULT false, PRIMARY KEY(event,person));
+        CREATE TABLE IF NOT EXISTS $ns.event_post(
+          event bigint REFERENCES $ns.event, phase text, attempt int NOT NULL DEFAULT 0, first_try timestamptz,
+          due timestamptz DEFAULT now(), role text, PRIMARY KEY(event,phase));
+        ALTER TABLE $ns.gain ADD COLUMN IF NOT EXISTS for_events boolean NOT NULL DEFAULT false;
+        ALTER TABLE $ns.event ADD COLUMN IF NOT EXISTS individual boolean NOT NULL DEFAULT false,
+          ADD COLUMN IF NOT EXISTS must_join boolean NOT NULL DEFAULT false;
+        ALTER TABLE $ns.event_person ADD COLUMN IF NOT EXISTS personal boolean NOT NULL DEFAULT false;
+        CREATE OR REPLACE VIEW $ns.event_intervals AS
+            SELECT e.id AS event,g.person,g.seen,
+              CASE WHEN e.kind IN ('raid','war','world') THEN
+                coalesce(max(g.amount-g.covered) FILTER(WHERE e.individual OR g.home!='$OUTSIDE'),max(g.amount-g.covered))
+              ELSE coalesce(sum(g.amount) FILTER(WHERE e.individual OR g.home!='$OUTSIDE'),sum(g.amount)) END AS units,
+              bool_and(g.home='$OUTSIDE') AS personal
+            FROM $ns.event e JOIN $ns.gain g ON g.guild=e.guild AND g.kind=e.kind
+              AND g.seen>e.starts AND g.seen<=e.settle AND g.since<e.ends AND g.for_events AND g.amount>g.covered
+            LEFT JOIN $ns.event_person p ON p.event=e.id AND p.person=g.person
+            WHERE e.state IN ('posted','running') AND g.person IS NOT NULL
+              AND (e.template!='anni' OR p.joined<=least(e.ends,g.seen))
+              AND ((g.home!='$OUTSIDE' AND NOT e.must_join) OR p.joined<=g.since)
+            GROUP BY e.id,g.person,g.seen;
+        CREATE OR REPLACE VIEW $ns.participation AS
+          SELECT event,person,coalesce(sum(units) FILTER(WHERE individual OR NOT personal),0) AS amount
+          FROM $ns.event_intervals JOIN $ns.event ON id=event GROUP BY event,person
+          UNION ALL
+          SELECT event,person,1 FROM $ns.event_person JOIN $ns.event ON id=event
+          WHERE kind='joined' AND joined IS NOT NULL AND state IN ('posted','running');
+        """)?
+}
+
+priv fn event_list(mut db: pg.Conn,b: Book,person: str) -> str needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+    if one(b.doc.root,"events") != "on" { return "" }
+    let ns = b.space
+    scalar(mut db,"""
+        SELECT jsonb_build_object('events',coalesce(jsonb_agg(jsonb_build_object(
+          'id','e'||id,'text',label,'icon',icon,
+          'starts_at',to_char(starts AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS"Z"'),
+          'ends_at',to_char(ends AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS"Z"'),
+          'pay',CASE WHEN $3::bool THEN pay ELSE 0 END,
+          'people',(SELECT count(*) FROM $ns.event_person WHERE event=id AND joined IS NOT NULL),
+          'joined',EXISTS(SELECT FROM $ns.event_person WHERE event=id AND person=$2 AND joined IS NOT NULL),
+          'individual',individual,'must_join',must_join OR template='anni',
+          'goal',CASE WHEN goal IS NOT NULL THEN jsonb_build_object('goal',goal,
+            'done',coalesce((SELECT CASE WHEN individual THEN max(amount) FILTER(WHERE person=$2) ELSE sum(amount) END
+              FROM $ns.participation WHERE event=id),0)) END
+        ) ORDER BY starts,id),'[]'))
+        FROM $ns.event WHERE guild=$1 AND state IN ('posted','running') AND ends>now()
+        """,[b.guild.clone(),person.clone(),"${one(b.doc.root,"coins") == "on"}"])?
+}
+
+priv fn attend(mut db: pg.Conn,b: Book,person: str,event: str,join: bool) -> str
+    needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+    if one(b.doc.root,"events") != "on" { return "unavailable" }
+    let ns = b.space
+    let changed = scalar(mut db,"""
+        INSERT INTO $ns.event_person AS p(event,person,joined)
+        SELECT id,$2,CASE WHEN $4::bool THEN now() END FROM $ns.event
+        WHERE guild=$1 AND 'e'||id=$3 AND state IN ('posted','running') AND now()<ends
+        ON CONFLICT(event,person) DO UPDATE SET joined=CASE WHEN $4::bool THEN coalesce(p.joined,now()) END
+        RETURNING person
+        """,[b.guild.clone(),person.clone(),event.clone(),"$join"])?
+    if changed.is_empty() { "unavailable" } else { "" }
+}
+
+priv fn close_events(mut db: pg.Conn,b: Book) -> Vec<Vec<str>> needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+    let ns = b.space
+    db.tx<Vec<Vec<str>>>({ mut tx: pg.Conn =>
+        let _ = scalar(mut tx,"SELECT guild FROM $ns.settings WHERE guild=$1 FOR UPDATE",[b.guild.clone()])?
+        rows(mut tx,"""
+            WITH finished AS (
+              UPDATE $ns.event SET state='finished',sync_at=now(),
+                total=coalesce((SELECT sum(amount) FROM $ns.participation WHERE event=id),0)
+              WHERE guild=$1 AND state='running' AND settle<=now() RETURNING *
+            ), people AS (
+              INSERT INTO $ns.event_person(event,person,counted,personal)
+              SELECT p.event,p.person,true,e.individual OR p.amount=0 FROM $ns.participation p JOIN finished e ON p.event=e.id
+              ON CONFLICT(event,person) DO UPDATE SET counted=true,personal=excluded.personal RETURNING event,person
+            ), awards AS (
+              SELECT guild,person,(ends AT TIME ZONE 'UTC')::date AS day,id,version,label,settle,pay
+              FROM people JOIN finished ON id=event JOIN $ns.participation USING(event,person)
+              WHERE goal IS NULL OR CASE WHEN individual THEN amount ELSE total END>=goal
+            ), running AS (
+              SELECT *,sum(pay) OVER (PARTITION BY person,day ORDER BY settle,id) - pay AS earlier,
+                coalesce((SELECT sum(coins) FROM $ns.ledger l WHERE l.guild=a.guild AND l.person=a.person
+                  AND l.day=a.day AND l.kind='event'),0) AS paid FROM awards a
+            )
+            INSERT INTO $ns.ledger(guild,person,day,key,version,kind,reason,coins)
+            SELECT guild,person,day,'event/'||id,version,'event',label,
+              CASE WHEN $2::bool THEN greatest(0,least(pay,80-paid-earlier)) ELSE 0 END FROM running
+            ORDER BY person,id ON CONFLICT DO NOTHING RETURNING person,reason,coins
+            """,[b.guild.clone(),"${one(b.doc.root,"coins") == "on"}"])?
+    })?
+}
+
+priv fn event_reminder(id: str,label: str,starts: str) -> str {
+    "{\"type\":\"moment\",\"kind\":\"event\",\"event\":\"$id\",\"text\":${std.json.encode(label)},\"starts_at\":\"$starts\"}"
+}
+
+priv fn event_deadline(mut db: pg.Conn,mut h: Hall) -> u64
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { pg.Error } {
+    let b = h.book
+    let ns = b.space
+    let reminders = rows(mut db,"""
+        WITH ready AS (
+          UPDATE $ns.event SET reminded=true WHERE guild=$1 AND state='posted'
+            AND NOT reminded AND starts<=now()+interval '15 minutes' RETURNING *
+        )
+        SELECT person,'e'||id,label,to_char(starts AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS"Z"')
+        FROM ready JOIN $ns.event_person ON event=id WHERE joined IS NOT NULL AND starts>now()
+        """,[b.guild.clone()])?
+    for row in reminders { send_person(mut h,row[0],event_reminder(row[1],row[2],row[3]),true) }
+    let pauses: Map<str,str> = Map.new()
+    for ping in b.doc.pings {
+        if one(ping,"on")=="on" { pauses.insert(one(ping,"role"),one(ping,"pause")) }
+    }
+    let started = rows(mut db,"""
+        WITH started AS (
+          UPDATE $ns.event SET state='running' WHERE guild=$1 AND state='posted' AND starts<=now() RETURNING *
+        ), live AS (
+          SELECT * FROM started WHERE ends>now() AND starts>now()-interval '15 minutes'
+        ), requests AS (
+          SELECT DISTINCT ON(role) id,role,creator,guild,gen_random_uuid() AS token FROM live
+          WHERE $2::jsonb ? role ORDER BY role,id
+        ), granted AS (
+          INSERT INTO $ns.ping_uses(event_id,role_id,guild,person,account)
+          SELECT token,role,guild,creator,token FROM requests r WHERE NOT EXISTS(
+            SELECT FROM $ns.ping_uses WHERE guild=r.guild AND role_id=r.role
+              AND used_at>now()-make_interval(secs=>($2::jsonb->>r.role)::int))
+          RETURNING event_id,role_id
+        ), queued AS (
+          INSERT INTO $ns.event_post(event,phase,role)
+            SELECT s.id,'start',role_id FROM live s LEFT JOIN requests USING(id)
+            LEFT JOIN granted ON event_id=token ON CONFLICT DO NOTHING
+        )
+        SELECT label FROM live
+        """,[b.guild.clone(),std.json.encode(pauses)])?
+    for row in started {
+        let line = "{\"type\":\"notice\",\"code\":\"event_started\",\"text\":${std.json.encode("${row[0]} is starting.")}}"
+        for p in mut h.peers {
+            if p.v3 && p.access.person==p.account.person && event_access(p.access) && tick()<h.roster.until { send(mut p,line) }
+        }
+    }
+    let credits = close_events(mut db,b)?
+    for c in credits {
+        let .Some(i) = h.peers.find_index({ p => p.v3 && p.access.person==c[0] }) else { continue }
+        let state = me(mut db,b,c[0],h.peers[i].access)?
+        send_person(mut h,c[0],state)
+        if c[2]=="0" {
+            send_person(mut h,c[0],"{\"type\":\"notice\",\"code\":\"event_complete\",\"text\":${std.json.encode("✓ ${c[1]}")}}",true)
+        } else {
+            send_person(mut h,c[0],"{\"type\":\"moment\",\"kind\":\"coins\",\"coins\":${c[2]},\"text\":${std.json.encode(c[1])}}",true)
+        }
+    }
+    let delay = scalar(mut db,"""
+        SELECT greatest(0,ceil(extract(epoch FROM min(CASE WHEN state='running' THEN settle
+          WHEN reminded THEN starts ELSE starts-interval '15 minutes' END)-now())*1000))::bigint
+        FROM $ns.event WHERE guild=$1 AND state IN ('posted','running') HAVING count(*)>0
+        """,[b.guild.clone()])?
+    if delay.is_empty() { std.u64.MAX } else { tick()+(std.num.parse_u64(delay) ?? 1000) }
+}
+
+priv fn cancellation(label: str, reason: str) -> str {
+    let text = "$label is cancelled: $reason"
+    "{\"type\":\"notice\",\"code\":\"event_cancelled\",\"text\":${std.json.encode(text)}}"
+}
+
+priv fn cancel_event(mut db: pg.Conn, mut svc: Service, key: str, reason: str, discord_side: bool) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { pg.Error } {
+    let b = svc.hall.book
+    let ns = b.space
+    let recipients = rows(mut db,"""
+        WITH stopped AS (
+          UPDATE $ns.event SET state='cancelled',reason=$3,sync_at=now(),mirror=CASE WHEN NOT $4::bool THEN mirror END
+          WHERE guild=$1 AND CASE WHEN $4::bool THEN mirror ELSE id::text END=$2
+            AND state IN ('posted','running') RETURNING id,label
+        )
+        SELECT label,person FROM stopped LEFT JOIN $ns.event_person ON event=id AND joined IS NOT NULL
+        """,[b.guild.clone(),key.clone(),reason.clone(),"$discord_side"])?
+    if recipients.is_empty() { return false }
+    if one(b.doc.root,"events")=="on" {
+        svc.live.events_at = 0
+        for row in recipients {
+            if snowflake(row[1]) { send_person(mut svc.hall,row[1],cancellation(row[0],reason),true) }
+        }
+    }
+    true
+}

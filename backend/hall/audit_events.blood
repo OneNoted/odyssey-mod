@@ -1,0 +1,86 @@
+namespace hall
+
+priv struct AuditFrame {
+    session: str, seq: u64, first: u64 = 0, gap: bool = false, at: i64, kind: str, data: str,
+}
+
+priv fn audit_activity(mut db: pg.Conn, log: AuditLog, kind: str, data: std.json.Value, at: i64)
+    needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+    let e = AuditFact { at, source: kind.clone(), channel: audit_id(data,"channel_id"), message: audit_id(data,"message_id") }
+    if !audit_visible(log,e) { return }
+    let user = audit_id(data,"user_id")
+    if kind == "AUTO_MODERATION_ACTION_EXECUTION" {
+        e.target = user
+        let action = field(data,"action")
+        let name = match number(action,"type") {
+            1 => "Message blocked", 2 => "Alert sent", 3 => "Member timed out", 4 => "Interaction blocked", _ => "Rule triggered",
+        }
+        e.claim = match number(action,"type") { 1 => "143", 2 => "144", 3 => "145", 4 => "146", _ => "" }
+        fact_field(mut e,"Action",name)
+        fact_field(mut e,"Rule",audit_id(data,"rule_id"))
+        for key in ["matched_keyword","matched_content","content"] {
+            let text = string(data,key)
+            if !text.is_empty() { fact_field(mut e,audit_label(key),audit_quote(text)) }
+        }
+        let custom = string(field(action,"metadata"),"custom_message")
+        if !custom.is_empty() { fact_field(mut e,"Response",audit_quote(custom)) }
+    } else if kind.starts_with("GUILD_SCHEDULED_EVENT_USER_") {
+        let id = audit_id(data,"guild_scheduled_event_id")
+        e.target = user
+        let event = audit_state(mut db,log,"event",id)?
+        fact_field(mut e,"Event",audit_quote(string(event,"name")))
+        fact_field(mut e,"Event ID",id,true)
+    } else if kind.starts_with("MESSAGE_REACTION_") || kind.starts_with("MESSAGE_POLL_VOTE_") {
+        if user == log.bot || e.channel.is_empty() || e.message.is_empty() { return }
+        e.actor = user
+        let emoji = field(data,"emoji")
+        let label = if field(data,"burst").as_bool() ?? false { "Super reaction" } else { "Emoji" }
+        if !emoji.is_null() { fact_field(mut e,label,audit_quote(string(emoji,"name")),true) }
+        let id = audit_id(emoji,"id")
+        if !id.is_empty() { e.image = "https://cdn.discordapp.com/emojis/$id.png" }
+        audit_excerpt(mut db,mut e,data)?
+        if kind.starts_with("MESSAGE_POLL_") && e.changes.is_empty() { fact_field(mut e,"Answer number","${number(data,"answer_id")}") }
+    } else { return }
+    audit_queue(mut db,log,e)?
+}
+
+priv fn audit_dispatch(mut db: pg.Conn, log: AuditLog, frame: AuditFrame, data: std.json.Value)
+    needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+    let kind = frame.kind
+    let at = frame.at
+    if kind == "GUILD_CREATE" {
+        if audit_id(data,"id") == log.guild {
+            audit_seed(mut db,log,data,true)?
+            audit_sources(mut db,log,data)?
+            audit_remember(mut db,log,"seed",log.guild,.Str { value: frame.session.clone() })?
+        }
+        return
+    }
+    if audit_id(data,"guild_id") != log.guild { return }
+    if audit_thread_change(kind) { return audit_sources(mut db,log,data,true)? }
+    match kind {
+        "GUILD_MEMBERS_CHUNK" => audit_seed(mut db,log,data)?,
+        "GUILD_AUDIT_LOG_ENTRY_CREATE" => audit_native(mut db,log,data,at)?,
+        "GUILD_MEMBER_ADD" | "GUILD_MEMBER_UPDATE" | "GUILD_MEMBER_REMOVE" | "GUILD_BAN_ADD" => audit_member(mut db,log,kind,data,at)?,
+        "VOICE_STATE_UPDATE" => audit_voice(mut db,log,data,at)?,
+        "MESSAGE_CREATE" | "MESSAGE_UPDATE" => audit_message(mut db,log,data,at,kind == "MESSAGE_UPDATE")?,
+        "MESSAGE_DELETE" => audit_delete(mut db,log,audit_id(data,"channel_id"),[audit_id(data,"id")],at,false)?,
+        "MESSAGE_DELETE_BULK" => audit_delete(mut db,log,audit_id(data,"channel_id"),std.json.decode<Vec<str>>(field(data,"ids").encode()) ?? [],at,true)?,
+        "GUILD_SCHEDULED_EVENT_CREATE" | "GUILD_SCHEDULED_EVENT_UPDATE" => audit_remember(mut db,log,"event",audit_id(data,"id"),data)?,
+        "GUILD_SCHEDULED_EVENT_DELETE" => audit_remember(mut db,log,"event",audit_id(data,"id"),.Null)?,
+        _ => audit_activity(mut db,log,kind,data,at)?,
+    }
+}
+
+priv fn audit_ingest(mut db: pg.Conn, log: AuditLog, frame: AuditFrame) -> bool
+    needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+    db.tx<bool>({ mut tx: pg.Conn =>
+        let fresh = audit_advance(mut tx,log,frame.session,frame.seq,frame.at,frame.kind == "OVERFLOW",frame.first)?
+        if fresh {
+            let data = std.json.Value.parse(frame.data) ?? .Null
+            if !data.is_object() { audit_gap(mut tx,log,frame.at,"Discord sent an unreadable event.")? }
+            else { audit_dispatch(mut tx,log,frame,data)? }
+        }
+        fresh
+    })?
+}

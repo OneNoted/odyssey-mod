@@ -1,0 +1,91 @@
+namespace hall
+
+priv struct AutomationRequest {
+    metrics: Option<Scrape> = .None,
+    number: u64, deadline: u64, token: std.Redacted<str>, destination: str = "", key: str = "",
+    post: bool = false, dry: bool = false, mime: str = "", body: Vec<u8> = [],
+}
+
+priv fn automation_route(mut svc: Service, req: http.WireRequest, raw: [u8], number: u64) -> Response
+    needs { std.sys.Clock } {
+    let path = http.path(raw,req.head)
+    if req.head.chunked { return invalid() }
+    let head = req.head
+    let authorization = http.header(raw,head,"authorization") ?? return api_error(401)
+    let off = authorization.off+authorization.len
+    let rest = std.bytes.Span { off, len: head.headers.off+head.headers.len-off }
+    if (try http.header_in(raw,rest,"authorization")).is_ok() { return api_error(401) }
+    let bearer = http.request_header(req,raw,"authorization") ?? return api_error(401)
+    let split = bearer.split_once(" ") ?? return api_error(401)
+    if !std.text.eq_ignore_ascii_case(split.before,"bearer") { return api_error(401) }
+    let job = AutomationRequest { number, deadline: tick()+90000, token: std.Redacted.new(split.after.trim_start()) }
+    let query = http.query_text(raw,head)
+    if path == "/api/v1/links" {
+        if !(head.method is .Get) { return api_error(404) }
+    } else {
+        let parts = path.split("/")
+        if parts.len() != 7 || parts[5] != "messages" { return api_error(404) }
+        job.destination = parts[4].clone()
+        if (try std.url.decode_segment(parts[6],mut job.key)).is_err() { return invalid() }
+        if !automation_name(job.key) || !automation_name(job.destination) { return api_error(400) }
+        if head.method is .Post {
+            if !query.is_empty() && query != "dry_run=true" && query != "dry_run=false" { return invalid() }
+            job.post = true
+            job.dry = query == "dry_run=true"
+            job.mime = http.request_header(req,raw,"content-type") ?? ""
+            job.body = std.slice.to_vec(raw[req.body.off.to_u64()..req.body.off.to_u64()+req.body.len.to_u64()])
+        } else if !(head.method is .Get) { return api_error(404) }
+    }
+    svc.api_job = .Some(move job)
+    Response { status: 0, body: "" }
+}
+
+priv fn automation_call(mut db: pg.Conn, rest: discord.Rest, cfg: Config, caller: Caller, job: AutomationRequest) -> Response
+    needs { std.sys.Net, std.sys.Poll, discord.Transport, http.Client, std.sys.Clock, std.sys.Random, tls.Tls } fails { pg.Error } {
+    if job.destination.is_empty() {
+        if !caller.read_links { return api_error(403) }
+        let links = scalar(mut db,"""
+            SELECT coalesce(json_agg(r),'[]') FROM
+            (SELECT discord_user_id,minecraft_uuid,minecraft_username FROM identity_links ORDER BY discord_user_id) r
+            """)?
+        return Response { status: 200, body: "{\"guild_id\":\"${cfg.room.guild}\",\"links\":$links}" }
+    }
+    if !caller.destinations.contains(job.destination) { return api_error(403) }
+    let .Some(api) = cfg.automation else { return api_error(404) }
+    let .Some(channel) = api.destinations.lookup(job.destination) else { return api_error(403) }
+    let post: Option<Release> = .None
+    if job.post {
+        if !job.dry && caller.allow_send == .Some(false) { return api_error(403) }
+        let input = upload(job.mime,job.body) ?? return api_error(400)
+        if !input.files.is_empty() && !caller.allow_files { return api_error(403) }
+        post = .Some(release(move input) ?? return api_error(400))
+    }
+    receipt(mut db,rest,cfg,[caller.id.clone(),job.destination.clone(),job.key.clone()],channel,post,job.dry)?
+}
+
+priv fn automation_worker(bus: Bus, rest: discord.Rest, cfg: Config, connection: pg.Config)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, tls.Tls, crypto.Crypto } {
+    let keys = GitHubKeys {}
+    let limits: Map<str,Vec<u64>> = Map.new()
+    provide { http.DnsLookup, http.ClientFetch(worker_http(bus.lab)), discord.Online } {
+        while !bus.stop.load(.Acquire) {
+            let job = bus.automation.recv() ?? return
+            if job.deadline <= tick() { continue }
+            let result = api_error(401)
+            if cfg.automation is .Some(api) && authenticate(mut keys,api,job.token.expose(),cfg.origin) is .Some(caller) {
+                if limited(mut limits,caller.id,tick(),30,60000) { result = api_error(429) }
+                else if (try pg.connect(connection)) is .Ok(db) {
+                    defer { db.close() }
+                    result = automation_call(mut db,rest,cfg,caller,job) ?? api_error(502)
+                } else { result = api_error(503) }
+            }
+            report_back(bus,.Automation { number: job.number, result })
+        }
+    }
+}
+
+priv fn finish_api(mut sockets: Vec<Socket>, number: u64, result: Response) needs { std.sys.Clock } {
+    for socket in mut sockets {
+        if socket.number == number && socket.waiting { finish_request(mut socket,result) }
+    }
+}

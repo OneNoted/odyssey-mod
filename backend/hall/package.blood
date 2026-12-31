@@ -1,0 +1,20 @@
+Package {
+    name: "hall"
+    entry: "hall.main"
+    ffi: Ffi {}
+    deps: [
+        Dep { name: "discord", source: .Path { path: "../discord" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "pg", source: .Blood, caps: [.Clock, .Fs, .Net, .Random] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "html", source: .Blood }
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
+        Dep { name: "crypto", source: .Blood }
+        Dep { name: "tls.awslc", source: .Blood, allow_ffi: true, caps: [.Fs, .Random] }
+        Dep { name: "crypto.awslc", source: .Blood, allow_ffi: true }
+        Dep { name: "tls.io", source: .Blood, caps: [.Fs, .Net] }
+        Dep { name: "schedule", source: .Blood, caps: [.Clock] }
+        Dep { name: "toml", source: .Blood }
+        Dep { name: "trie", source: .Blood }
+        Dep { name: "image", source: .Blood }
+    ]
+}

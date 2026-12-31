@@ -1,0 +1,328 @@
+namespace discord
+
+test "fractional 429 uses virtual time and never duplicates an ambiguous webhook" {
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed, Offline } {
+        let r = Rest.new(config())
+        defer { r.close() }
+        let url = "https://discord.com/api/webhooks/3/fake"
+        Fake.push(.RateLimited { retry_after_ms: 125, global: true })
+        Fake.push(.LostResponse)
+        let before = std.sys.Clock.now()
+        let result = try webhook_post(r, url, "{}", [])
+        assert result is .Err(.Network { sent: true })
+        assert std.sys.Clock.now() - before == 125 * MS
+        let calls = Fake.requests()
+        assert calls.len() == 2
+        assert !calls[0].headers.contains("authorization")
+        assert calls[0].headers.get("User-Agent") == .Some("DiscordBot (https://discord.com/users/2, 1.0)")
+        assert calls[0].body is .Json { data } && data.contains("allowed_mentions")
+    }
+}
+
+priv fn create() -> Request {
+    Request { method: .Post, path: "/channels/1/messages", body: r#"{"content":"@everyone <@2>"}"# }
+}
+
+priv fn sent_json(req: http.ClientRequest) -> std.json.Value fails { Error } {
+    let .Json { data } = req.body else { fail .Malformed }
+    json<std.json.Value>(data)?
+}
+
+test "plain post recovers before write only, enforced nonce survives lost response" {
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed, Offline } {
+        let r = Rest.new(config())
+        defer { r.close() }
+        let req = create()
+        Fake.push(.Disconnect)
+        Fake.push(.LostResponse)
+        assert (try r.call(req)) is .Err(.Network { sent: true })
+        assert Fake.requests().len() == 2
+        req.repeat = .Nonce
+        assert (try r.call(req)) is .Err(.Malformed)
+        req.body = r#"{"content":"hello","nonce":"unique","enforce_nonce":false}"#
+        Fake.push(.LostResponse)
+        assert Fake.accepted() == 1
+        Fake.push(.Accept)
+        assert posted(r.call(req)?)?.text() == "2"
+        assert Fake.accepted() == 2
+        let calls = Fake.requests()
+        assert calls.len() == 4 && calls[2].body == calls[3].body
+        let sent = sent_json(calls[3])?
+        assert string(sent, "nonce") == "unique" && field(sent, "enforce_nonce").as_bool() == .Some(true)
+        assert calls[3].headers.get("Authorization") == .Some("Bot fake-only")
+        assert calls[3].timeout.connect_ms == 10_000 && calls[3].timeout.total_ms < 30_000
+    }
+}
+
+test "method determines safe repeats and interrupted deletes accept 404" {
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed, Offline } {
+        let r = Rest.new(config())
+        defer { r.close() }
+        let req = create()
+        Fake.push(.ServerError)
+        assert (try r.call(req)) is .Err(.Api { status: 503, .. })
+        req.method = .Delete
+        req.path = "/channels/1/messages/7"
+        req.body = ""
+        Fake.push(.LostResponse)
+        Fake.reply(404, "{}")
+        assert r.call(req)?.status == 204
+        Fake.reply(404, "{}")
+        assert (try r.call(req)) is .Err(.Api { status: 404, .. })
+        req.method = .Get
+        Fake.reply(408, "{}")
+        Fake.push(.ServerError)
+        Fake.reply(200, "{}")
+        assert r.call(req)?.status == 200
+        Fake.push(.Timeout)
+        assert (try r.call(req)) is .Err(.TooLate { sent: true })
+        assert Fake.requests().len() == 8
+    }
+}
+
+priv fn bucket(left: str) needs { Fake } fails { http.InvalidHeader } {
+    let h = http.ClientHeaders.new()
+    h.set("x-ratelimit-bucket", "shared")?
+    h.set("x-ratelimit-limit", "5")?
+    h.set("x-ratelimit-remaining", left)?
+    h.set("x-ratelimit-reset-after", "0.375")?
+    Fake.push(.Response(http.ClientResponse { status: 200, headers: h }))
+}
+
+test "shared buckets ignore minor ids and query but isolate channels" {
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed, Offline } {
+        let r = Rest.new(config())
+        defer { r.close() }
+        let req = Request { method: .Get, path: "/channels/1/messages/4" }
+        bucket("3")?
+        bucket("0")?
+        Fake.reply(200, "{}")
+        Fake.reply(200, "{}")
+        let start = std.sys.Clock.now()
+        let _ = r.call(req)?
+        let _ = r.call(create())?
+        req.path = "/channels/2/messages/3"
+        let _ = r.call(req)?
+        assert std.sys.Clock.now() == start
+        req.path = "/channels/1/messages/5?limit=1"
+        let _ = r.call(req)?
+        assert std.sys.Clock.now() - start == 375 * MS
+    }
+}
+
+test "global and per-route 429s bound retries and respect header-only responses" {
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed, Offline } {
+        let r = Rest.new(config())
+        defer { r.close() }
+        let h = http.ClientHeaders.new()
+        h.set("Retry-After", "0.5")?
+        Fake.push(.Response(http.ClientResponse { status: 429, headers: h }))
+        for _ in 0..4 { Fake.push(.RateLimited { retry_after_ms: 200, global: true }) }
+        let start = std.sys.Clock.now()
+        let req = Request { method: .Get, path: "/users/@me" }
+        assert (try r.call(req)) is .Err(.RateLimited { retry_ms: 200 })
+        assert Fake.requests().len() == 5
+        Fake.reply(200, "{}")
+        let _ = r.call(Request { method: .Get, path: "/guilds/1/emojis" })?
+        assert std.sys.Clock.now() - start == 1300 * MS
+        Fake.reply(429, "{}")
+        Fake.reply(200, "{}")
+        let _ = r.call(req)?
+        assert std.sys.Clock.now() - start == 2300 * MS
+    }
+}
+
+test "51st call waits for rolling window, 401 disables bot only and 10015 retires webhook" {
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed, Offline } {
+        let r = Rest.new(config())
+        defer { r.close() }
+        let req = Request { method: .Get, path: "/users/@me" }
+        let start = std.sys.Clock.now()
+        for _ in 0..50 {
+            Fake.reply(200, "{}")
+            let _ = r.call(req)?
+        }
+        assert std.sys.Clock.now() == start
+        Fake.reply(401, r#"{"message":"fake-only"}"#)
+        let result = try r.call(req)
+        assert result is .Err(e) && !std.text.show(e).contains("fake-only")
+        assert std.sys.Clock.now() - start == 1000 * MS
+        assert (try r.call(req)) is .Err(.Api { status: 401, sent: false, .. })
+        Fake.reply(404, r#"{"code":10015,"message":"secret"}"#)
+        let url = "https://discord.com/api/webhooks/3/secret"
+        assert (try webhook_post(r, url, "{}", [])) is .Err(.Api { code: .Some(10015), sent: true, .. })
+        assert (try webhook_post(r, url, "{}", [])) is .Err(.Api { code: .Some(10015), sent: false, .. })
+        assert Fake.requests().len() == 52
+    }
+}
+
+test "multipart retains existing attachments and suppresses all unrequested mentions" {
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed, Offline } {
+        let r = Rest.new(config())
+        defer { r.close() }
+        let file = File { name: "release.jar", mime: "application/java-archive", bytes: [65, 66, 67] }
+        let req = Request { method: .Patch, path: "/channels/1/messages/2", files: [file],
+            body: r#"{"attachments":[{"id":"42"}],"content":"@everyone"}"# }
+        Fake.reply(200, "{}")
+        let _ = r.call(req)?
+        let calls = Fake.requests()
+        let .Bytes { data } = calls[0].body else { fail Error.Malformed }
+        let text = std.text.from_utf8(data)?
+        for s in ["payload_json", "files[0]", "filename=\"release.jar\"", "application/java-archive",
+            "\"id\":0", "\"id\":\"42\"", "\"allowed_mentions\":{\"parse\":[]}", "\r\nABC\r\n"] {
+            assert text.contains(s)
+        }
+        req.files[0].mime = "image/svg+xml"
+        Fake.reply(200, "{}")
+        assert r.call(req)?.status == 200
+        req.files[0].mime = "image/svg\r\nxml"
+        assert (try r.call(req)) is .Err(.Malformed)
+        req.files[0].mime = "image/png"
+        req.files[0].name = "bad\r\nname"
+        assert (try r.call(req)) is .Err(.Malformed)
+    }
+}
+
+test "audit reasons are percent encoded only for eligible routes" {
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed, Offline } {
+        let r = Rest.new(config())
+        defer { r.close() }
+        let req = Request { method: .Put, path: "/guilds/1/members/2/roles/3", reason: "a b/ö" }
+        Fake.reply(204, "")
+        let _ = r.call(req)?
+        assert Fake.requests()[0].headers.get("X-Audit-Log-Reason") == .Some("a%20b%2F%C3%B6")
+        req.method = .Get
+        assert (try r.call(req)) is .Err(.Malformed)
+    }
+}
+
+test "allow lists survive webhook JSON and multipart, ambiguous bot paths are rejected" {
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed, Offline } {
+        let r = Rest.new(config())
+        defer { r.close() }
+        let body = r#"{"content":"@everyone <@2> <@&3>","allowed_mentions":{"users":["2"],"roles":["3"]}}"#
+        let url = "https://discord.com/api/v10/webhooks/1/test"
+        Fake.reply(200, r#"{"id":"8"}"#)
+        Fake.reply(200, "{}")
+        let file = File { name: "test.txt", mime: "text/plain", bytes: [65] }
+        let id = webhook_post(r, url, body, [file])?
+        webhook_edit(r, url, id, body)?
+        let calls = Fake.requests()
+        assert calls[0].url.ends_with("?wait=true&with_components=true")
+        assert calls[0].body is .Bytes { data } && (std.text.from_utf8(data) ?? "").contains("\"parse\":[]")
+        let allowed = field(sent_json(calls[1])?, "allowed_mentions")
+        assert field(allowed, "parse").encode() == "[]"
+        assert field(allowed, "users").encode() == "[\"2\"]"
+        assert field(allowed, "roles").encode() == "[\"3\"]"
+        for path in ["/channels/1/%6dessages", "/channels/1/messages#x", "/channels/1/messages/"] {
+            assert (try r.call(Request { method: .Post, path: path.clone(), body: body.clone() })) is .Err(.Malformed)
+        }
+        assert Fake.requests().len() == 2
+    }
+}
+
+test "stale headers cannot replenish a bucket early" {
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed, Offline } {
+        let r = Rest.new(config())
+        defer { r.close() }
+        let req = Request { method: .Get, path: "/channels/1/messages/8" }
+        bucket("1")?
+        bucket("5")?
+        Fake.reply(200, "{}")
+        let start = std.sys.Clock.now()
+        for _ in 0..3 { let _ = r.call(req)? }
+        assert std.sys.Clock.now() - start == 375 * MS
+    }
+}
+
+test "the online adapter uses the HTTP client without following redirects" {
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed, http.Client.Stub(http.ClientStubConfig.empty()), Online } {
+        let r = Rest.new(config())
+        defer { r.close() }
+        http.ClientStubCtrl.on_post("/api/v10/channels/1/messages", 302, "")
+        assert (try r.call(create())) is .Err(.Api { status: 302, .. })
+        assert http.ClientStubCtrl.request_count() == 1
+    }
+}
+
+test "core REST routes keep the caller's path, query and raw response" {
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed, Offline } {
+        let r = Rest.new(config())
+        defer { r.close() }
+        let paths: Vec<(Method, str)> = [
+            (.Get, "/applications/@me"), (.Get, "/oauth2/applications/@me"), (.Get, "/users/@me"),
+            (.Get, "/channels/1"), (.Get, "/guilds/1"), (.Get, "/guilds/1/members/2"),
+            (.Get, "/guilds/1/members?limit=1000&after=2"), (.Get, "/guilds/1/roles"),
+            (.Get, "/guilds/1/channels"), (.Get, "/channels/1/messages?limit=50&before=4"),
+            (.Get, "/channels/1/messages/3"), (.Post, "/channels/1/messages"),
+            (.Patch, "/channels/1/messages/2"), (.Delete, "/channels/1/messages/2"),
+            (.Post, "/channels/1/messages/bulk-delete"), (.Get, "/channels/1/webhooks"),
+            (.Post, "/channels/1/webhooks"), (.Post, "/channels/1/threads"), (.Patch, "/channels/1"),
+            (.Get, "/guilds/1/threads/active"), (.Get, "/channels/1/threads/archived/private?limit=100"),
+            (.Put, "/channels/1/thread-members/2"), (.Get, "/channels/1/thread-members/2"),
+            (.Put, "/guilds/1/members/2/roles/3"), (.Delete, "/guilds/1/members/2/roles/3"),
+            (.Put, "/applications/1/guilds/2/commands"), (.Get, "/guilds/1/audit-logs"),
+            (.Get, "/channels/1/messages/2/reactions/%F0%9F%91%8D?limit=100"),
+            (.Get, "/channels/1/messages/pins?limit=50"), (.Put, "/channels/1/messages/pins/2"),
+            (.Delete, "/channels/1/messages/pins/2"), (.Get, "/guilds/1/scheduled-events"),
+            (.Post, "/guilds/1/scheduled-events"), (.Get, "/guilds/1/scheduled-events/2"),
+            (.Patch, "/guilds/1/scheduled-events/2"), (.Delete, "/guilds/1/scheduled-events/2"),
+            (.Get, "/guilds/1/scheduled-events/2/users"), (.Get, "/guilds/1/emojis"),
+            (.Post, "/users/@me/channels")
+        ]
+        for (method, path) in paths {
+            Fake.reply(200, r#"{"extra": [null]}"#)
+            let response = r.call(Request { method, path: path.clone(), body: "{}" })?
+            assert response.body == r#"{"extra": [null]}"#
+        }
+        let calls = Fake.requests()
+        assert calls.len() == paths.len()
+        for i in 0..paths.len() {
+            let (_, path) = paths[i]
+            assert calls[i].url == "https://discord.com/api/v10$path"
+        }
+    }
+}
+
+test "malformed success bodies and terminal Discord errors never repeat a post" {
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed, Offline } {
+        let r = Rest.new(config())
+        defer { r.close() }
+        Fake.reply(200, "broken")
+        let url = "https://discord.com/api/webhooks/1/test"
+        assert (try webhook_post(r, url, "{}", [])) is .Err(.Network { sent: true })
+        Fake.reply(400, r#"{"code":50035,"errors":{"field":{"_errors":[{"message":"sensitive"}]}}}"#)
+        assert (try r.call(create())) is .Err(.Api { status: 400, code: .Some(50035), .. })
+        Fake.reply(403, "")
+        assert (try r.call(create())) is .Err(.Api { status: 403, .. })
+        assert Fake.requests().len() == 3
+    }
+}
+
+test "an in-flight bot write blocks its route but leaves callbacks free" {
+    provide { std.sys.Clock.Test } {
+        let limits = Limits {}
+        let end = std.sys.Clock.now() + 3000 * MS
+        let post = route(.Post, "/channels/1/messages", false)?
+        let callback_route = route(.Post, "/interactions/1/fake/callback", true)?
+        assert acquire(mut limits, post, true, end, false)? is .Send { .. }
+        assert acquire(mut limits, post, true, end, false)? is .Wait(_)
+        assert acquire(mut limits, callback_route, false, end, false)? is .Send { .. }
+    }
+}
+
+test "threads on existing messages accept an audit reason but never a second message" {
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed, Offline } {
+        let r = Rest.new(config())
+        defer { r.close() }
+        let req = Request { method: .Post, path: "/channels/1/messages/3/threads", reason: "Guild review",
+            body: r#"{"name":"Review"}"# }
+        Fake.reply(201,r#"{"id":"3"}"#)
+        let _ = r.call(req)?
+        req.body = r#"{"message":{"content":"extra"}}"#
+        assert (try r.call(req)) is .Err(.Malformed)
+        let calls = Fake.requests()
+        assert calls.len() == 1 && calls[0].url.ends_with("/channels/1/messages/3/threads")
+        assert calls[0].headers.get("X-Audit-Log-Reason") == .Some("Guild%20review")
+    }
+}

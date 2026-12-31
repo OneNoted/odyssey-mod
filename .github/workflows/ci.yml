@@ -1,0 +1,203 @@
+name: CI
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: hall-${{ github.event.number || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  candidate:
+    if: github.event_name == 'push'
+    runs-on: &runner ubuntu-24.04
+    timeout-minutes: 2
+    permissions:
+      contents: read
+      actions: read
+      pull-requests: read
+    outputs:
+      tree: ${{ steps.select.outputs.tree }}
+      run: ${{ steps.select.outputs.run }}
+      artifact: ${{ steps.select.outputs.artifact }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - id: select
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BEFORE: ${{ github.event.before }}
+        run: bash ci/image select
+
+  verify:
+    needs: candidate
+    if: >-
+      always() && !cancelled() &&
+      (github.event_name == 'pull_request' ||
+       (needs.candidate.result == 'success' && needs.candidate.outputs.tree && !needs.candidate.outputs.run))
+    outputs:
+      artifact: ${{ steps.archive.outputs.artifact-id }}
+      tree: ${{ steps.inputs.outputs.tree }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env: &lab-env
+      BLOOD_TOOLCHAIN: local
+      BLOOD_CPU: generic
+      BLOOD_JOBS: "4"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - id: inputs
+        env:
+          BEFORE: HEAD^1
+        run: bash ci/image inputs
+      - uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25
+        if: steps.inputs.outputs.tree
+        with:
+          path: ~/.cache/blood
+          key: hall-${{ hashFiles('backend/workspace.blood', 'backend/package.lock') }}-${{ github.sha }}
+          restore-keys: hall-${{ hashFiles('backend/workspace.blood', 'backend/package.lock') }}-
+      - id: lab
+        if: steps.inputs.outputs.signin
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25
+        with:
+          path: .build/play
+          key: play-${{ runner.arch }}-${{ hashFiles('backend/**', 'ci/image', '.github/workflows/ci.yml') }}
+      - name: Start Postgres
+        if: steps.inputs.outputs.signin
+        run: bash ci/image database
+      - name: Prepare Blood
+        if: steps.inputs.outputs.tree || (steps.lab.outcome == 'success' && steps.lab.outputs.cache-hit != 'true')
+        run: bash ci/image compiler
+      - name: Check, lint and test against Postgres 18
+        if: steps.inputs.outputs.tree
+        working-directory: backend
+        run: |
+          ulimit -v 5700000
+          blood check --frozen
+          blood lint --frozen
+          blood test --frozen
+      - name: Compile the release once
+        if: steps.inputs.outputs.tree
+        working-directory: backend
+        run: |
+          ulimit -v 5700000
+          blood build --frozen --release hall.main -o ../hall
+      - name: Build Hall with local services
+        if: steps.lab.outcome == 'success' && steps.lab.outputs.cache-hit != 'true'
+        working-directory: backend
+        run: |
+          ulimit -v 5700000
+          mkdir -p ../.build
+          blood build --frozen hall.play.main -o ../.build/play
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880
+        if: steps.inputs.outputs.signin
+        with: {distribution: temurin, java-version: "21"}
+      - name: Sign in through HTTPS with the current mod and 0.3.21
+        if: steps.inputs.outputs.signin
+        run: |
+          python3 -m pip install --disable-pip-version-check --target .build/lib aiohttp==3.13.3
+          PYTHONPATH=.build/lib python3 -B ci/test_live.py --login
+      - name: Boot the release on standby with a fresh database
+        if: steps.inputs.outputs.tree
+        run: |
+          bash ci/image database none
+          bash ci/image smoke
+      - id: archive
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: steps.inputs.outputs.tree
+        with:
+          name: hall-${{ steps.inputs.outputs.tree }}-${{ github.run_attempt }}
+          path: hall.tar
+          retention-days: 7
+          if-no-files-found: error
+          compression-level: 1
+
+  warm:
+    needs: candidate
+    if: needs.candidate.outputs.run
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    env: *lab-env
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with: {persist-credentials: false}
+      - id: lab
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25
+        with:
+          path: .build/play
+          key: play-${{ runner.arch }}-${{ hashFiles('backend/**', 'ci/image', '.github/workflows/ci.yml') }}
+      - name: Prepare Blood
+        if: steps.lab.outputs.cache-hit != 'true'
+        run: bash ci/image compiler
+      - name: Build Hall with local services
+        if: steps.lab.outputs.cache-hit != 'true'
+        working-directory: backend
+        run: |
+          ulimit -v 5700000
+          mkdir -p ../.build
+          blood build --frozen hall.play.main -o ../.build/play
+
+  required:
+    needs: [candidate, verify]
+    if: always()
+    runs-on: *runner
+    timeout-minutes: 1
+    outputs:
+      artifact: ${{ needs.candidate.outputs.artifact || needs.verify.outputs.artifact }}
+    steps:
+      - name: Require the checks or a tested main candidate
+        env:
+          VERIFIED: ${{ needs.verify.result }}
+          MAIN: ${{ needs.candidate.result }}
+          TREE: ${{ needs.candidate.outputs.tree || needs.verify.outputs.tree }}
+          ARTIFACT: ${{ needs.candidate.outputs.artifact || needs.verify.outputs.artifact }}
+          RUN: ${{ needs.candidate.outputs.run }}
+        run: |
+          [[ -z $TREE || $ARTIFACT =~ ^[0-9]+$ ]]
+          [[ $VERIFIED == success || ( $MAIN == success && $VERIFIED == skipped && ( -n $RUN || -z $TREE ) ) ]]
+
+  publish:
+    needs: [required, candidate]
+    if: >-
+      !cancelled() && needs.required.result == 'success' && needs.candidate.outputs.tree &&
+      vars.PUBLISH_IMAGE == 'true' && github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: *runner
+    timeout-minutes: 3
+    permissions:
+      packages: write
+      actions: read
+    steps:
+      - name: Require one recorded artifact
+        env:
+          ARTIFACT: ${{ needs.required.outputs.artifact }}
+        run: '[[ $ARTIFACT =~ ^[0-9]+$ ]]'
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          artifact-ids: ${{ needs.required.outputs.artifact }}
+          merge-multiple: true
+          run-id: ${{ needs.candidate.outputs.run || github.run_id }}
+          github-token: ${{ github.token }}
+      - name: Push the tested archive and record the deployment digest
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TREE: ${{ needs.candidate.outputs.tree }}
+        run: |
+          docker load -i hall.tar
+          [[ $(docker inspect -f '{{ index .Config.Labels "org.opencontainers.image.revision" }}' hall:smoke) == "$TREE" ]]
+          image="ghcr.io/${GITHUB_REPOSITORY,,}"
+          tag="$image:main-$GITHUB_RUN_NUMBER-$GITHUB_SHA"
+          docker tag hall:smoke "$tag"
+          printf '%s' "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          docker push "$tag"
+          digest=$(docker inspect -f '{{ index .RepoDigests 0 }}' "$tag")
+          [[ $digest =~ ^"$image"@sha256:[0-9a-f]{64}$ ]]
+          printf 'Image %s\n\nDeploy %s\n\nHall check passed for tree %s\n' "$tag" "$digest" "$TREE" | tee -a "$GITHUB_STEP_SUMMARY"

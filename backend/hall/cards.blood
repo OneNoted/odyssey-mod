@@ -1,0 +1,232 @@
+namespace hall
+
+priv fn install_cards(mut db: pg.Conn, ns: str) needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+    let _ = db.simple_query("""
+        CREATE TABLE IF NOT EXISTS $ns.card(
+            id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+            guild text NOT NULL, person text NOT NULL, day date NOT NULL, slot integer NOT NULL,
+            version bigint NOT NULL REFERENCES $ns.rules, kind text NOT NULL, goal bigint NOT NULL CHECK(goal>0),
+            label text NOT NULL, icon text NOT NULL, pay integer NOT NULL,
+            finished boolean NOT NULL DEFAULT false, UNIQUE(guild,person,day,slot));
+        CREATE TABLE IF NOT EXISTS $ns.card_swap(
+            guild text,person text,day date,kind text NOT NULL,goal bigint NOT NULL CHECK(goal>0),
+            label text NOT NULL,icon text NOT NULL,used_at timestamptz,PRIMARY KEY(guild,person,day));
+        CREATE INDEX IF NOT EXISTS card_today ON $ns.card(guild,day);
+        ALTER TABLE $ns.gain ADD COLUMN IF NOT EXISTS card_day date,
+          ADD COLUMN IF NOT EXISTS for_cards boolean NOT NULL DEFAULT false;
+        DROP VIEW IF EXISTS $ns.card_progress;
+        ALTER TABLE $ns.card DROP COLUMN IF EXISTS paid_day, DROP COLUMN IF EXISTS skipped;
+        CREATE VIEW $ns.card_progress AS
+          SELECT c.*,p.done,CASE
+            WHEN c.day!=(now() AT TIME ZONE 'UTC')::date THEN 'quest_ended'
+            WHEN c.finished OR p.done>0 THEN 'already_started'
+            WHEN s.used_at IS NOT NULL THEN 'swap_already_used'
+            WHEN s.kind IS NULL OR (c.slot=2 AND c.kind IN ('raid','war') AND s.kind IN ('lootrun','dungeon')) THEN 'no_other_activity' END AS swap_issue
+          FROM $ns.card c LEFT JOIN $ns.card_swap s USING(guild,person,day)
+          CROSS JOIN LATERAL (
+            SELECT greatest(CASE WHEN c.finished THEN c.goal ELSE 0 END,sum(units)) AS done FROM (
+              SELECT CASE WHEN c.kind IN ('raid','war','world') THEN max(amount-covered) ELSE sum(amount) END AS units
+              FROM $ns.gain WHERE guild=c.guild AND person=c.person AND kind=c.kind AND card_day=c.day
+              GROUP BY seen
+            ) intervals
+          ) p;
+        CREATE INDEX IF NOT EXISTS gain_cards ON $ns.gain(guild,card_day,person,kind);
+        CREATE TABLE IF NOT EXISTS $ns.receipt(
+            guild text,person text,id text,ack text NOT NULL,PRIMARY KEY(guild,person,id));
+        """)?
+}
+
+priv fn deal_cards(mut db: pg.Conn, b: Book, at: str, accounts: Vec<str>, homes: Vec<str> = []) needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+    let ns = b.space
+    let _ = rows(mut db,"""
+        WITH today AS (
+            SELECT ($2::timestamptz AT TIME ZONE 'UTC')::date AS day
+        ), rules AS (
+            SELECT day,version,doc FROM $ns.rules,today WHERE guild=$1 AND starts<=day ORDER BY version DESC LIMIT 1
+        ), known AS (
+            SELECT DISTINCT discord_user_id AS person,kind FROM $ns.counter c
+            JOIN linked_accounts ON minecraft_uuid=account
+            WHERE guild=$1 AND seen=$2::timestamptz AND high>0 AND linked_at<=seen
+            UNION
+            SELECT DISTINCT discord_user_id,'chat' FROM linked_accounts i
+            WHERE i.linked_at<=$2::timestamptz AND minecraft_uuid IN (SELECT value::uuid FROM jsonb_array_elements_text($3::jsonb))
+              AND NOT EXISTS(SELECT FROM $ns.counter c JOIN linked_accounts l ON l.minecraft_uuid=c.account
+                WHERE c.guild=$1 AND c.seen=$2::timestamptz AND c.high>0 AND l.linked_at<=c.seen AND l.discord_user_id=i.discord_user_id)
+        ), eligible AS (
+            SELECT k.* FROM known k,rules t
+            WHERE NOT coalesce((t.doc->'disabled')?k.kind,false) AND ($5::bool AND NOT EXISTS(SELECT FROM $ns.card d WHERE d.guild=$1 AND d.person=k.person AND d.day=t.day)
+               OR $6::bool AND NOT EXISTS(SELECT FROM $ns.week w WHERE w.guild=$1 AND w.person=k.person
+                 AND w.day=date_trunc('week',t.day::timestamp)::date))
+        ), intervals AS (
+            SELECT person,kind,seen,CASE WHEN kind IN ('raid','war','world') THEN max(amount-covered) ELSE sum(amount) END AS units
+            FROM $ns.gain JOIN eligible USING(person,kind),today
+            WHERE guild=$1 AND seen>=((day-28)::timestamp AT TIME ZONE 'UTC') AND seen<(day::timestamp AT TIME ZONE 'UTC')
+            GROUP BY person,kind,seen
+        ), history AS (
+            SELECT person,kind,(seen AT TIME ZONE 'UTC')::date AS played,sum(units) AS total
+            FROM intervals GROUP BY person,kind,played HAVING sum(units)>0
+        ), choices AS (
+            SELECT person,kind,count(played) AS days,max(played) AS recent,
+              coalesce(percentile_disc(0.5) WITHIN GROUP(ORDER BY total),1) AS usual
+            FROM eligible LEFT JOIN history USING(person,kind) GROUP BY person,kind
+        ), together AS (
+            SELECT DISTINCT ON(person) person,kind FROM choices WHERE kind IN ('raid','war')
+              ORDER BY person,days DESC,kind
+        ), ranked AS (
+            SELECT c.*,t.kind AS shared,
+              row_number() OVER(PARTITION BY c.person ORDER BY (t.kind=c.kind) ASC NULLS LAST,days DESC,c.kind) AS favourite
+            FROM choices c LEFT JOIN together t USING(person)
+        ), picked AS (
+            SELECT *,row_number() OVER(PARTITION BY person ORDER BY
+              CASE WHEN favourite=1 THEN 1 WHEN kind=shared THEN 2 ELSE 3 END,recent NULLS FIRST,kind) AS slot
+            FROM ranked
+        ), sides AS (
+            SELECT discord_user_id AS person,
+              CASE WHEN bool_and(member IS TRUE) THEN 'raid' WHEN bool_or(member IS TRUE) THEN 'mixed_raid' ELSE 'outside_raid' END AS raid_label
+            FROM linked_accounts LEFT JOIN (SELECT value::uuid AS minecraft_uuid,true AS member FROM jsonb_array_elements_text($4::jsonb)) h
+              USING(minecraft_uuid)
+            GROUP BY discord_user_id
+        ), sized AS (
+            SELECT *,greatest(1,CASE WHEN (doc->'cards'->kind->>'goal')::bigint>0 THEN (doc->'cards'->kind->>'goal')::bigint
+                          WHEN kind='guild_xp' THEN round($NORMAL_DAY,2-length(($NORMAL_DAY)::text))::bigint
+                          WHEN slot=1 THEN least(usual,10) ELSE 1 END) AS goal FROM picked JOIN sides USING(person),rules
+        ), plans AS (
+            SELECT person,day,slot,version,kind,goal,raid_label,doc FROM sized s
+            WHERE $5::bool AND NOT EXISTS(SELECT FROM $ns.card d WHERE d.guild=$1 AND d.person=s.person AND d.day=s.day)
+            UNION ALL
+            SELECT person,date_trunc('week',day::timestamp)::date,0,version,
+              CASE WHEN kind='chat' THEN 'presence' ELSE kind END,
+              CASE WHEN kind='chat' THEN $WEEK_DAYS ELSE coalesce((doc->>'weekly_factor')::int,4)*goal END,raid_label,doc
+            FROM sized WHERE slot=1 AND $6::bool
+        ), instructions AS (
+            SELECT *,doc->'cards'->(CASE WHEN kind='raid' THEN raid_label ELSE kind END) AS words FROM plans
+        ), quests AS (
+            SELECT *,replace(coalesce(CASE WHEN goal>1 THEN nullif(words->>'many','') END,words->>'one'),'{goal}',CASE
+              WHEN goal>=1000000000 THEN trim_scale(goal::numeric/1000000000)||'B'
+              WHEN goal>=1000000 THEN trim_scale(goal::numeric/1000000)||'M'
+              WHEN goal>=1000 THEN trim_scale(goal::numeric/1000)||'K'
+              ELSE goal::text END) AS label,doc->'icons'->>kind AS icon FROM instructions WHERE words IS NOT NULL
+        ), alternate AS (
+            INSERT INTO $ns.card_swap(guild,person,day,kind,goal,label,icon)
+            SELECT DISTINCT ON(person) $1,person,day,kind,goal,label,icon FROM quests WHERE slot>3
+            ORDER BY person,kind IN ('lootrun','dungeon'),slot ON CONFLICT DO NOTHING
+        ), weekly AS (
+            INSERT INTO $ns.week(guild,person,day,version,kind,goal,label,icon,pay)
+            SELECT $1,person,day,version,kind,goal,label,icon,(doc->>'weekly')::int FROM quests WHERE slot=0
+            ON CONFLICT DO NOTHING
+        )
+        INSERT INTO $ns.card(guild,person,day,slot,version,kind,goal,label,icon,pay)
+        SELECT $1,person,day,slot,version,kind,goal,label,icon,(doc->>'daily')::int
+        FROM quests WHERE slot BETWEEN 1 AND 3 ORDER BY person,slot ON CONFLICT DO NOTHING
+        """,[b.guild.clone(),at.clone(),std.json.encode(accounts),std.json.encode(homes),
+            "${one(b.doc.root,"cards")=="on"}","${one(b.doc.root,"weekly")=="on"}"])?
+}
+
+priv fn finish_cards(mut db: pg.Conn, b: Book, at: str, speaker: str = "") -> Vec<Vec<str>> needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+    let ns = b.space
+    let args: Vec<str> = [b.guild.clone(),at.clone(),"${one(b.doc.root,"coins") == "on"}",speaker.clone()]
+    if speaker.is_empty() {
+        let _ = rows(mut db,"""
+        WITH eligible AS (
+            SELECT DISTINCT ON(g.id) g.id,c.day FROM $ns.gain g
+            JOIN $ns.card c USING(guild,person,kind)
+            WHERE g.guild=$1 AND g.card_day IS NULL AND g.seen<=$2::timestamptz
+              AND g.seen>=$2::timestamptz-interval '2 days' AND g.for_cards
+              AND NOT EXISTS(SELECT FROM $ns.card_swap s WHERE s.guild=c.guild AND s.person=c.person
+                AND s.day=c.day AND s.kind=c.kind AND s.used_at>g.since)
+              AND c.day BETWEEN ($2::timestamptz AT TIME ZONE 'UTC')::date-1 AND ($2::timestamptz AT TIME ZONE 'UTC')::date
+              AND c.day BETWEEN (g.since AT TIME ZONE 'UTC')::date AND (g.seen AT TIME ZONE 'UTC')::date
+              AND NOT c.finished
+            ORDER BY g.id,c.day
+        )
+        UPDATE $ns.gain g SET card_day=e.day FROM eligible e WHERE g.id=e.id
+        """,[b.guild.clone(),at.clone()])?
+    }
+    rows(mut db,"""
+        WITH today AS (
+            SELECT ($2::timestamptz AT TIME ZONE 'UTC')::date AS day
+        ), complete AS (
+            SELECT c.id
+            FROM $ns.card_progress c,today t
+            WHERE c.guild=$1 AND c.day BETWEEN t.day-1 AND t.day AND (c.done>=c.goal OR
+                (c.kind='chat' AND c.person=$4 AND c.day=t.day AND NOT EXISTS(SELECT FROM $ns.history
+                  WHERE guild=$1 AND key LIKE 'cards/%' AND changed>=$2::timestamptz)))
+              AND NOT c.finished
+        ), paid AS (
+            UPDATE $ns.card c SET finished=true,pay=CASE WHEN $3::bool THEN pay ELSE 0 END
+            FROM complete WHERE c.id=complete.id AND NOT c.finished RETURNING c.*
+        )
+        INSERT INTO $ns.ledger(guild,person,day,key,version,kind,reason,coins)
+        SELECT guild,person,day,'card/'||id,version,'card',label,pay FROM paid ORDER BY person,id
+        RETURNING person,'d'||split_part(key,'/',2),reason,coins
+        """,args)?
+}
+
+priv fn finish_quests(mut db: pg.Conn,b: Book,at: str,speaker: str = "",member: bool = true) -> Vec<Vec<str>>
+    needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+    let awards: Vec<Vec<str>> = []
+    if one(b.doc.root,"cards")=="on" {
+        for row in finish_cards(mut db,b,at,speaker)? { awards.push(row.clone()) }
+    }
+    if one(b.doc.root,"weekly")=="on" {
+        for row in finish_week(mut db,b,at,speaker)? { awards.push(row.clone()) }
+    }
+    if member && one(b.doc.root,"guild_quest")=="on" {
+        for row in guild_quest(mut db,b,at,speaker)? { awards.push(row.clone()) }
+    }
+    awards
+}
+
+priv fn cards_on_roster(mut db: pg.Conn, b: Book, at: str, accounts: Vec<str> = [], homes: Vec<str> = []) -> Vec<Vec<str>> needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+    if !quests_on(b) || one(b.doc.root,"record") != "on" { return [] }
+    let ns = b.space
+    db.tx<Vec<Vec<str>>>({ mut tx: pg.Conn =>
+        let _ = scalar(mut tx,"SELECT guild FROM $ns.settings WHERE guild=$1 FOR UPDATE",[b.guild.clone()])?
+        if personal_quests(b) { deal_cards(mut tx,b,at,accounts,homes)? }
+        finish_quests(mut tx,b,at)?
+    })?
+}
+
+priv fn card_action(mut db: pg.Conn, b: Book, person: str, frame: std.json.Value) -> str
+    needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+    if one(b.doc.root,"cards") != "on" { return "unavailable" }
+    let ns = b.space
+    scalar(mut db,"""
+        WITH chosen AS (
+          SELECT id,day,swap_issue FROM $ns.card_progress WHERE guild=$1 AND person=$2 AND 'd'||id=$3
+        ), used AS (
+          UPDATE $ns.card_swap s SET used_at=now() FROM chosen c
+          WHERE s.guild=$1 AND s.person=$2 AND s.day=c.day AND c.swap_issue IS NULL AND s.used_at IS NULL
+          RETURNING c.id,s.kind,s.goal,s.label,s.icon
+        ), replaced AS (
+          UPDATE $ns.card c SET id=DEFAULT,kind=u.kind,goal=u.goal,label=u.label,icon=u.icon
+          FROM used u WHERE c.id=u.id RETURNING c.id
+        )
+        SELECT CASE WHEN EXISTS(SELECT FROM replaced) THEN ''
+          ELSE coalesce((SELECT swap_issue FROM chosen),'quest_unavailable') END
+        """,[b.guild.clone(),person.clone(),string(frame,"card")])?
+}
+
+priv fn progression_do(mut db: pg.Conn, b: Book, person: str, frame: std.json.Value) -> str
+    needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+    let ns = b.space
+    let id = string(frame,"id")
+    let start = "{\"type\":\"ack\",\"id\":${std.json.encode(id)},"
+    if !b.progression || !snowflake(person) || !safe_text(id,128) || string(frame,"type") != "do" {
+        return "$start\"ok\":false,\"reason\":\"unavailable\"}"
+    }
+    db.tx<str>({ mut tx: pg.Conn =>
+        let args: Vec<str> = [b.guild.clone(),person.clone(),id.clone()]
+        let _ = scalar(mut tx,"SELECT guild FROM $ns.settings WHERE guild=$1 FOR UPDATE",[b.guild.clone()])?
+        let prior = scalar(mut tx,"SELECT ack FROM $ns.receipt WHERE guild=$1 AND person=$2 AND id=$3",args)?
+        if !prior.is_empty() { return prior }
+        let reason = match string(frame,"action") {
+            "join" | "leave" => attend(mut tx,b,person,string(frame,"event"),string(frame,"action")=="join")?,
+            "swap" => card_action(mut tx,b,person,frame)?,
+            "buy" | "wear" => shop_action(mut tx,b,person,frame)?,
+            _ => "unavailable",
+        }
+        let ack = if reason.is_empty() { "$start\"ok\":true}" } else { "$start\"ok\":false,\"reason\":${std.json.encode(reason)}}" }
+        scalar(mut tx,"INSERT INTO $ns.receipt VALUES($1,$2,$3,$4) RETURNING ack",[b.guild.clone(),person.clone(),id.clone(),ack])?
+    })?
+}

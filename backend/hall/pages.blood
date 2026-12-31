@@ -1,0 +1,105 @@
+namespace hall
+
+@derive(std.Json)
+priv struct Theme { main: str, accent: str }
+
+@derive(std.Json)
+priv struct LinkText { choose: str, linked: str, role: str, recipient: str, missing: str, private: str }
+
+priv struct Pages { title: str, css: str, text: LinkText, secure: bool }
+
+priv fn accent_color(hex: str) -> Option<u32> fails { Malformed } {
+    if hex.len() != 7 || !hex.starts_with("#") { fail Malformed { at: 0 } }
+    let bytes = std.enc.hex_decode_vec(hex[1..])?
+    if bytes.len() != 3 { fail Malformed { at: 0 } }
+    .Some((bytes[0].to_u32()<<16) | (bytes[1].to_u32()<<8) | bytes[2].to_u32())
+}
+
+priv fn pages(brand: Branding, secure: bool) -> Pages fails { Malformed } {
+    let a = brand.theme.main
+    let b = brand.theme.accent
+    for hex in [a.clone(),b.clone()] {
+        let _ = accent_color(hex)?
+    }
+    if !brand.link.recipient.contains("{name}") { fail Malformed { at: 0 } }
+    for text in [brand.name.clone(),brand.link.choose.clone(),brand.link.linked.clone(),brand.link.role.clone(),
+        brand.link.recipient.clone(),brand.link.missing.clone(),brand.link.private.clone()] {
+        if !safe_text(text,120) { fail Malformed { at: 0 } }
+    }
+    let css = """
+        body{margin:0;display:grid;place-items:center;min-height:100svh;background:#070a12;color:#f4f6fb;font:1rem/1.5 system-ui}
+        main{width:min(23rem,85vw);padding:3rem 0;overflow-wrap:anywhere}
+        header{display:flex;align-items:center;gap:.65rem;font-weight:600;letter-spacing:.03em}
+        header:before{content:"";width:.55rem;height:.55rem;border:2px solid $b;border-radius:50%}
+        header:after{content:"";height:1px;flex:1;background:linear-gradient(90deg,$a,$b,transparent)}
+        h1{font-size:clamp(1.6rem,6vw,2rem);line-height:1.2;letter-spacing:-.03em;margin:1.6rem 0 1.2rem}
+        p{color:#c1c6d3}strong{color:#fff}form{display:grid;gap:.65rem}
+        button{font:inherit;text-align:left;border:1px solid #393d47;border-radius:.65rem;padding:.9rem 1rem;background:#14161b;color:inherit;cursor:pointer}
+        button:after{content:"→";float:right;color:$b}button:hover{border-color:$a}button:focus-visible{outline:2px solid $b;outline-offset:3px}
+        """
+    Pages { title: html.escape_text(brand.name), css, text: brand.link.clone(), secure }
+}
+
+priv fn cookie_name(p: Pages) -> str { if p.secure { "__Host-hall_link" } else { "hall_link" } }
+
+priv fn set_cookie(p: Pages, value: str, age: u64) -> str {
+    let secure = if p.secure { "; Secure" } else { "" }
+    "Set-Cookie: ${cookie_name(p)}=$value; Path=/; HttpOnly; SameSite=Lax; Max-Age=$age$secure\r\n"
+}
+
+priv fn browser(p: Pages, status: u16, title: str = "", content: str = "", extra: str = "") -> Response {
+    let digest = std.enc.base64_str(std.crypto.sha256(p.css),.Standard)
+    let csp = "default-src 'none'; style-src 'sha256-$digest'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'"
+    let headers = "Content-Type: text/html; charset=utf-8\r\nReferrer-Policy: no-referrer\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nContent-Security-Policy: $csp\r\n$extra"
+    let heading = html.escape_text(title)
+    let body = if title.is_empty() { "" } else { """
+        <!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+        <title>$heading · ${p.title}</title><style>${p.css}</style>
+        <main><header>${p.title}</header><h1>$heading</h1>$content</main></html>
+        """ }
+    Response { status, body, headers }
+}
+
+priv fn link_error(p: Pages, status: u16) -> Response {
+    let title = match status {
+        403 => p.text.role.clone(),
+        405 => "Open the link in your browser",
+        409 => "Accounts changed",
+        429 => "Try again in a minute",
+        502 | 503 => "Sign-in unavailable",
+        _ => "This link is invalid or expired",
+    }
+    let help = "Run /link again in Discord."
+    browser(p,status,title,"<p>$help</p>")
+}
+
+priv fn handle(username: str) -> str {
+    let name = ""
+    for c in username.chars() {
+        if c >= 33 && c <= 126 { name.push_scalar(c) }
+        if name.len() == 32 { break }
+    }
+    name
+}
+
+priv fn recipient(p: Pages, username: str) -> str {
+    let safe = html.escape_text(username)
+    let line = html.escape_text(p.text.recipient).replace("{name}","<strong><bdi>@$safe</bdi></strong>")
+    "<p>$line</p>"
+}
+
+priv fn picker(p: Pages, options: Options, username: str) -> Response {
+    if username.is_empty() { return retry_picker(p) }
+    let csrf: view str = options.csrf.expose()
+    let form = "<form method=\"post\" action=\"$PICKER\"><input type=\"hidden\" name=\"csrf\" value=\"$csrf\">"
+    form.push("<p>Link all accounts shown. Choose your main. Accounts linked elsewhere will move here.</p>")
+    for profile in options.profiles {
+        form.push("<button name=\"profile_uuid\" value=\"${html.escape_attr(profile.uuid)}\">${html.escape_text(profile.username)}</button>")
+    }
+    form.push("</form>")
+    browser(p,200,p.text.choose,"${recipient(p,username)}$form")
+}
+
+priv fn retry_picker(p: Pages) -> Response {
+    browser(p,503,p.text.missing,"<form method=\"get\" action=\"$PICKER\"><button>Choose again</button></form>")
+}

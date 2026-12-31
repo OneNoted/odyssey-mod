@@ -1,0 +1,134 @@
+namespace discord
+
+pub struct Interaction {
+    pub id: Id
+    priv token: std.Redacted<str>
+    pub app: Id
+    pub kind: u64
+    pub guild: Option<Id>
+    pub channel: Option<Id>
+    pub user: Id
+    pub roles: Vec<Id>
+    pub taken: u64
+    pub name: str
+    pub custom_id: str
+    pub values: Vec<str>
+    pub options: str
+    pub components: str
+    priv has_message: bool
+    priv answered: bool = false
+}
+
+pub fn parse_interaction(data: str, arrived_ns: u64) -> Interaction fails { Error } {
+    let v = json<std.json.Value>(data)?
+    let d = field(v, "data")
+    let token = string(v, "token")
+    let kind = number(v, "type")?
+    if !valid_segment(token) || kind < 2 || kind > 5 || !d.is_object() { fail .Malformed }
+    let member = field(v, "member")
+    let actor = if member.is_null() { field(v, "user") } else { field(member, "user") }
+    let roles: Vec<Id> = []
+    let ids = field(member, "roles")
+    if !ids.is_null() {
+        for id in json<Vec<str>>(ids.encode())? { roles.push(Id.from_str(id)?) }
+    }
+    let values = field(d, "values")
+    Interaction {
+        id: Id.from_str(string(v, "id"))?, app: Id.from_str(string(v, "application_id"))?,
+        token: std.Redacted.new(token), kind, taken: arrived_ns,
+        guild: optional_id(field(v, "guild_id"))?, channel: optional_id(field(v, "channel_id"))?,
+        user: Id.from_str(string(actor, "id"))?, roles, name: string(d, "name"),
+        custom_id: string(d, "custom_id"), options: field(d, "options").encode(),
+        components: field(d, "components").encode(), has_message: field(v, "message").is_object(),
+        values: if values.is_null() { [] } else { json<Vec<str>>(values.encode())? }
+    }
+}
+
+pub enum Reply {
+    Message { body: str, ephemeral: bool }
+    Defer { ephemeral: bool }
+    DeferUpdate
+    Update { body: str }
+    Modal { custom_id: str, title: str, components: str }
+    Autocomplete { choices: str }
+}
+
+priv fn reply_body(body: str, ephemeral: bool) -> str fails { Error } {
+    message_body(Request { method: .Post, path: "", body: body.clone() }, ephemeral)?
+}
+
+priv fn callback(i: Interaction, reply: Reply) -> str fails { Error } {
+    if (i.kind == 4) != (reply is .Autocomplete { .. }) { fail .Malformed }
+    if (reply is .Update { .. } || reply is .DeferUpdate) && i.kind != 3 &&
+        !(i.kind == 5 && i.has_message) { fail .Malformed }
+    match reply {
+        .Message { body, ephemeral } => "{\"type\":4,\"data\":${reply_body(body, ephemeral)?}}"
+        .Defer { ephemeral } => "{\"type\":5,\"data\":{\"flags\":${if ephemeral { 64u64 } else { 0u64 }}}}"
+        .DeferUpdate => "{\"type\":6}"
+        .Update { body } => "{\"type\":7,\"data\":${reply_body(body, false)?}}"
+        .Autocomplete { choices } => {
+            let list = json<Vec<std.json.Value>>(choices)?
+            if list.len() > 25 { fail .TooLong }
+            "{\"type\":8,\"data\":{\"choices\":$choices}}"
+        }
+        .Modal { custom_id, title, components } => {
+            let items = json<Vec<std.json.Value>>(components)?
+            if i.kind == 5 || items.is_empty() || title.is_empty() || custom_id.is_empty() { fail .Malformed }
+            if items.len() > 5 || title.char_count() > 45 || custom_id.char_count() > 100 { fail .TooLong }
+            let id = std.json.encode(custom_id)
+            "{\"type\":9,\"data\":{\"custom_id\":$id,\"title\":${std.json.encode(title)},\"components\":$components}}"
+        }
+    }
+}
+
+pub fn Interaction.answer(mut i: Interaction, r: Rest, reply: Reply)
+    needs { Transport, std.sys.Clock, std.sys.Random } fails { Error }
+{
+    if i.answered { fail .Api { status: 400, code: .Some(40060), sent: false } }
+    let path = "/interactions/${i.id.text()}/${i.token.expose()}/callback"
+    let req = Request { method: .Post, path, body: callback(i, reply)?, repeat: .Never }
+    let _ = execute(r, req, false, .Some(i.taken.saturating_add(3000 * MS))) catch {
+        e => {
+            let accepted = e is .Api { code: .Some(40060), .. }
+            let unsure = e is .Network { sent: true } || e is .TooLate { sent: true } ||
+                (e is .Api { status, .. } && status >= 500)
+            if accepted || unsure { i.answered = true }
+            fail e
+        }
+    }
+    i.answered = true
+}
+
+priv fn interaction_call(i: Interaction, r: Rest, method: Method, suffix: str,
+    body: str, files: Vec<File> = []) -> Response
+    needs { Transport, std.sys.Clock, std.sys.Random } fails { Error }
+{
+    if !i.answered { fail .Malformed }
+    let path = "/webhooks/${i.app.text()}/${i.token.expose()}$suffix"
+    let req = Request { method, path, body: body.clone(), files: files.clone() }
+    execute(r, req, false, .Some(i.taken.saturating_add(900_000 * MS)))?
+}
+
+pub fn Interaction.edit_original(i: Interaction, r: Rest, body: str, files: Vec<File> = [])
+    needs { Transport, std.sys.Clock, std.sys.Random } fails { Error }
+{
+    let _ = interaction_call(i, r, .Patch, "/messages/@original", body, files)?
+}
+
+pub fn Interaction.delete_original(i: Interaction, r: Rest)
+    needs { Transport, std.sys.Clock, std.sys.Random } fails { Error }
+{
+    let _ = interaction_call(i, r, .Delete, "/messages/@original", "")?
+}
+
+pub fn Interaction.followup(i: Interaction, r: Rest, body: str, ephemeral: bool) -> Id
+    needs { Transport, std.sys.Clock, std.sys.Random } fails { Error }
+{
+    posted(interaction_call(i, r, .Post, "", reply_body(body, ephemeral)?)?)?
+}
+
+pub fn Interaction.edit_followup(i: Interaction, r: Rest, message: Id, body: str)
+    needs { Transport, std.sys.Clock, std.sys.Random } fails { Error }
+{
+    let _ = interaction_call(i, r, .Patch, "/messages/${message.text()}", body)?
+}

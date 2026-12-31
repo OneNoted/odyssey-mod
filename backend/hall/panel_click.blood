@@ -1,0 +1,69 @@
+namespace hall
+
+priv fn panel_button_job(cfg: Config, i: discord.Interaction, raw: std.json.Value) -> ResponseJob {
+    let msg = field(raw,"message")
+    let id = string(msg,"id")
+    if !snowflake(id) || number(field(raw,"data"),"component_type") != 2 || string(field(msg,"author"),"id") != cfg.application
+        || !field(msg,"webhook_id").is_null() {
+        return ResponseJob { interaction: i.clone(), body: content("Use the published role panel.") }
+    }
+    ResponseJob { interaction: i.clone(), feature: .Some(.Panel), source: id, reply: .Some(.Defer { ephemeral: true }) }
+}
+
+priv fn toggle_role(rest: discord.Rest, cfg: Config, p: PanelSpec, role: PanelRole, user: str) -> str
+    needs { discord.Transport, std.sys.Clock, std.sys.Random } fails { discord.Error } {
+    let d = usable_panel(rest,cfg,p,role.key)?
+    let path = "/guilds/${p.guild}/members/$user"
+    let before = discord_object(rest,path)?
+    let actor = field(before,"user")
+    if string(actor,"id") != user || (field(actor,"bot").as_bool() ?? false) { return "This role is unavailable." }
+    put_member(mut d,before)
+    d.bot = user.clone()
+    if d.ignored != 0 || channel_permissions(d,p.guild,p.channel) & 1024 == 0 { return "You need access to the panel channel." }
+    let .Some(member) = d.members.get_view(user) else { fail discord.Error.Malformed }
+    let had = member.roles.contains(role.role)
+    if had && role.action == "AddOnly" { return "You already have <@&${role.role}>." }
+    let req = discord.Request { method: if had { .Delete } else { .Put }, path: "$path/roles/${role.role}",
+        reason: "Role panel ${p.key} / ${role.key}", repeat: .Once }
+    let result = try rest.call(req)
+    let uncertain = "Could not confirm the change. Check your roles before trying again."
+    let after = discord_object(rest,path) ?? return uncertain
+    let roles = std.json.decode<Vec<str>>(field(after,"roles").encode()) ?? return uncertain
+    if string(field(after,"user"),"id") != user { return uncertain }
+    if roles.contains(role.role) != had { return "${if had { "Removed" } else { "Added" }} <@&${role.role}>." }
+    if result is .Err(.Api { status, .. }) && status >= 400 && status < 500 { return "Discord refused the role change." }
+    uncertain
+}
+
+priv fn published_panel(mut db: pg.Conn, panel: RolePanel, lock: bool) -> str needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+    let p = panel.spec
+    let guard = if lock { "FOR SHARE" } else { "" }
+    scalar(mut db,"""
+        SELECT message_id FROM role_panels WHERE panel=$1 AND guild_id=$2 AND channel_id=$3 AND request_sha256=$4
+        AND behaviour_sha256=$5 AND verified_at IS NOT NULL $guard
+        """,[p.key.clone(),p.guild.clone(),p.channel.clone(),panel.digest.clone(),panel.behaviour.clone()])?
+}
+
+priv fn panel_click(mut db: pg.Conn, rest: discord.Rest, cfg: Config, job: ResponseJob) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Stdio, discord.Transport, std.sys.Clock, std.sys.Random, tls.Tls } fails { pg.Error } {
+    let .Some(panel) = cfg.panel else { return "The panel is unavailable." }
+    let p = panel.spec
+    let i = job.interaction
+    let stale = "Use the published role panel."
+    let .Some(channel) = i.channel else { return stale }
+    if channel.text() != p.channel || !snowflake(job.source) { return stale }
+    let key = i.custom_id.strip_prefix("$PANEL_CODE:") ?? return stale
+    let .Some(index) = p.choices.find_index({ c => c.key == key }) else { return stale }
+    let user = i.user.text()
+    db.tx<str>({ mut tx: pg.Conn =>
+        let _ = rows(mut tx,"SELECT pg_advisory_xact_lock(hashtext($1),hashtext($2))",["role_panel:${p.key}",user.clone()])?
+        let id = published_panel(mut tx,panel,true)?
+        if id != job.source { stale.clone() }
+        else {
+            toggle_role(rest,cfg,p,p.choices[index],user) ?? {
+                log("role_panel_refused",0,.Some(key.clone()))
+                "Could not verify this role. Ask a server manager."
+            }
+        }
+    })?
+}

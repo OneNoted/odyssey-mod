@@ -1,0 +1,61 @@
+namespace hall
+
+@tag("postgres")
+test "retry a failed history page behind other channels but skip a forbidden channel" {
+    provide { crypto.Unaudited, std.sys.Host, tls.Disabled, discord.Offline } {
+        let db = local_database()?
+        defer { db.close() }
+        let journal = audit_lab(mut db)?
+        let q = AuditBus {}
+        defer release_audit(move q)
+        let rest = test_bot()?
+        defer rest.close()
+        let at = std.sys.Clock.wall().ns/1000000
+        let guild = std.json.Value.parse(r#"{"channels":[{"id":"80","type":0},{"id":"82","type":0}]}"#)?
+        audit_sources(mut db,journal,guild)?
+        audit_tick(q,"80",tick())
+        discord.Fake.reply(200,"{}")
+        audit_history(mut db,rest,mut journal,at,q)?
+        assert q.recovery.at.load(.Acquire) < std.u64.MAX
+        assert scalar(mut db,"SELECT count(*) FROM pg_temp.audit_context WHERE body ? 'ready'")? == "2"
+        discord.Fake.reply(403,r#"{"code":50013}"#)
+        audit_history(mut db,rest,mut journal,at,q)?
+        assert scalar(mut db,"SELECT id FROM pg_temp.audit_context WHERE body ? 'ready'")? == "80"
+        discord.Fake.reply(200,"[]")
+        audit_history(mut db,rest,mut journal,at,q)?
+        audit_history(mut db,rest,mut journal,at,q)?
+        assert discord.Fake.requests().len() == 3
+        assert scalar(mut db,"SELECT count(*) FROM pg_temp.audit_context WHERE body ? 'ready'")? == "0"
+    }
+}
+
+@tag("postgres")
+test "a quiet resume rechecks native entries and invites and retries a malformed response from the same cursor" {
+    provide { crypto.Unaudited, std.sys.Host, tls.Disabled, discord.Offline, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let db = local_database()?
+        defer { db.close() }
+        let journal = audit_lab(mut db)?
+        let q = AuditBus {}
+        defer release_audit(move q)
+        let rest = test_bot()?
+        defer rest.close()
+        let at = std.sys.Clock.wall().ns/1000000
+        let store = AuditState {}
+        let state = AuditRecovery { started: true, seeded: true }
+        audit_tick(q,"80",tick())
+        let _ = audit_capture(q,audit_event(1,"RESUMED"),at)
+        audit_pass(mut db,mut store,mut journal,q,rest,.Store)?
+        assert q.rescan.load(.Acquire)
+        audit_tick(q,"80",tick()+1000)
+        discord.Fake.reply(200,"{}")
+        discord.Fake.reply(200,r#"[{"code":"gate","uses":2}]"#)
+        audit_recover(mut db,rest,mut journal,mut state,at,q)?
+        assert state.invites.get("gate")? == 2
+        assert !state.after.is_empty() && q.recovery.at.load(.Acquire) < std.u64.MAX
+        discord.Fake.reply(200,r#"{"audit_log_entries":[]}"#)
+        audit_recover(mut db,rest,mut journal,mut state,at+30000,q)?
+        audit_recover(mut db,rest,mut journal,mut state,at+31000,q)?
+        let calls = discord.Fake.requests()
+        assert state.after.is_empty() && calls.len() == 3 && calls[0].url == calls[2].url
+    }
+}

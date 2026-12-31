@@ -1,0 +1,199 @@
+namespace discord
+
+priv fn config() -> Config {
+    Config {
+        token: std.Redacted.new("fake-only"), guild: Id { raw: 1 },
+        application: Id { raw: 2 }, intents: Intents.for_bot(true)
+    }
+}
+
+priv const HELLO: str = r#"{"op":10,"d":{"heartbeat_interval":1000}}"#
+priv const READY: str = r#"{"op":0,"t":"READY","s":1,"d":{"session_id":"abc","resume_gateway_url":"wss://us.discord.gg/","user":{"id":"3"},"application":{"id":"2"}}}"#
+
+priv fn ready() -> Session {
+    let c = config()
+    let s = Session.new(c.token, c.intents, 0.25)
+    let out = s.receive(HELLO, 0)
+    assert out[0] is .Send(msg) && msg.contains("\"op\":2")
+    let events = s.receive(READY, 1)
+    assert events.len() == 2 && events[0] is .Event(.Ready { .. })
+    s
+}
+
+test "jitter, immediate heartbeat, ack and missed ack resume" {
+    let s = ready()
+    assert s.next_deadline() == .Some(250 * MS)
+    assert s.tick(249 * MS).is_empty()
+    assert s.tick(250 * MS) == [.Send("{\"op\":1,\"d\":1}")]
+    assert s.receive("{\"op\":11}", 251 * MS).is_empty()
+    assert s.receive("{\"op\":1}", 500 * MS).len() == 1
+    assert s.tick(1250 * MS)[0] is .Reconnect { .. }
+    assert s.receive(HELLO, 1300 * MS)[0] is .Send(m) && m.contains("\"op\":6")
+}
+
+test "TLS checks the host, trust anchor and time independently" {
+    let now = std.time.Timestamp { ns: 1_800_000_000_000_000_000 }
+    let validity = tls.CertValidity {
+        not_before: now, not_after: std.time.Timestamp { ns: now.ns + 60_000_000_000 }
+    }
+    let key: [u8; 32] = [3; 32]
+    let ca = tls.cert_ca_p256(tls.CertAuthority {
+        key, common_name: "Test Authority", serial: [1; 16], validity
+    })?
+    let leaf = tls.cert_leaf_p256("discord.test", validity, ca, key, [5; 32], [2; 16])?
+    let chain: Vec<std.bytes.Span> = [std.bytes.Span { off: 0, len: leaf.len().to_u32() }]
+    let roots = tls.TrustStore.new()
+    let name = tls.ServerName.parse("discord.test")?
+    let wrong = tls.ServerName.parse("other.test")?
+    let later = std.time.Timestamp { ns: validity.not_after.ns + 1_000_000_000 }
+    let untrusted = try tls.verify_server_chain(roots, leaf, chain, name, now)
+    assert untrusted is .Err(err) && err.fault is .UnknownIssuer
+    roots.insert_der(ca)?
+    let _ = tls.verify_server_chain(roots, leaf, chain, name, now)?
+    let mismatch = try tls.verify_server_chain(roots, leaf, chain, wrong, now)
+    assert mismatch is .Err(err) && err.fault is .NameMismatch
+    let expired = try tls.verify_server_chain(roots, leaf, chain, name, later)
+    assert expired is .Err(err) && err.fault is .Expired
+}
+
+test "fatal codes stop and invalid sessions discard resume state" {
+    let stops: Vec<(u16, Stop)> = [(4004, .Unauthorized), (4010, .InvalidShard), (4011, .ShardingRequired),
+        (4012, .InvalidVersion), (4013, .InvalidIntents), (4014, .DisallowedIntents)]
+    for (code, reason) in stops {
+        let s = ready()
+        assert s.closed(.Some(code), 0) == [.Stop(reason)]
+    }
+    for code in [4003u16, 4007, 4009] {
+        let s = ready()
+        assert s.closed(.Some(code), 0)[0] is .Reconnect { .. }
+        assert s.receive(HELLO, 1)[0] is .Send(m) && m.contains("\"op\":2")
+    }
+    let s = ready()
+    assert s.receive("{\"op\":9,\"d\":false}", 1) == [.Reconnect { after_ms: 2000 }]
+    assert s.resume_url.is_empty() && s.seq.is_none()
+}
+
+test "reconnect, dropped socket and valid sessions keep the last cursor" {
+    for code in [1000u16, 1001, 4000, 4001, 4002, 4005, 4008, 4999] {
+        let s = ready()
+        assert s.closed(.Some(code), 0)[0] is .Reconnect { .. }
+        assert s.receive(HELLO, 1)[0] is .Send(m) && m.contains("\"op\":6")
+    }
+    let s = ready()
+    assert s.closed(.None, 0) == [.Reconnect { after_ms: 1250 }]
+    assert s.resume_url == "wss://us.discord.gg/?v=10&encoding=json"
+    for frame in ["{\"op\":7}", "{\"op\":9,\"d\":true}"] {
+        assert s.receive(HELLO, 1)[0] is .Send(m) && m.contains("\"seq\":1")
+        assert s.receive(frame, 2)[0] is .Reconnect { .. }
+    }
+    for _ in 0..12 { let _ = s.closed(.None, 0) }
+    assert s.closed(.None, 0) == [.Reconnect { after_ms: 60000 }]
+    let _ = s.receive(HELLO, 1)
+    assert s.receive(r#"{"op":0,"s":2,"t":"RESUMED","d":{}}"#, 2)[0] == .Event(.Resumed)
+    assert s.closed(.None, 3) == [.Reconnect { after_ms: 1250 }]
+}
+
+test "deduplicate replay, preserve raw unknown events and accept skipped numbers" {
+    let s = ready()
+    let event = r#"{"op":0,"s":2,"t":"FUTURE","d":{"new": [1,null]}}"#
+    assert s.receive(event, 45) == [.Event(.Dispatch {
+        kind: "FUTURE", seq: 2, data: r#"{"new": [1,null]}"#, arrived_ns: 45
+    })]
+    assert s.receive(event, 46).is_empty()
+    assert s.receive(r#"{"op":0,"s":4,"t":"FUTURE","d":{}}"#, 47).len() == 1
+    assert s.receive(r#"{"op":0,"s":3,"t":"FUTURE","d":{}}"#, 48).is_empty()
+    assert s.closed(.Some(1001), 49)[0] is .Reconnect { .. }
+    assert s.receive(HELLO, 50)[0] is .Send(m) && m.contains("\"seq\":4")
+}
+
+test "invalid gateway frames fail closed and never replace the resume host" {
+    for frame in ["{", "null", "{}", "{\"op\":9,\"d\":null}", "{\"op\":0,\"s\":2,\"d\":{}}",
+        "{\"op\":10,\"d\":{\"heartbeat_interval\":0}}", "{\"op\":11} junk"] {
+        let s = ready()
+        assert s.receive(frame, 3)[0] is .Reconnect { .. }
+    }
+    let c = config()
+    for frame in [READY.replace("us.discord.gg", "discord.gg.evil.test"), READY.replace("\"3\"", "\"-1\"")] {
+        let s = Session.new(c.token, c.intents, 0.1)
+        let _ = s.receive(HELLO, 0)
+        assert s.receive(frame, 1)[0] is .Reconnect { .. }
+        assert s.resume_url.is_empty()
+    }
+    let s = ready()
+    let huge = Vec.filled<u8>(8 * 1024 * 1024 + 1, 'a')
+    assert s.receive(std.text.from_utf8(huge)?, 2)[0] is .Reconnect { .. }
+}
+
+test "a fresh discovery only paces scarce sessions and reserves the last one" {
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed, Offline } {
+        let stop = std.sync.Atomic.new(false)
+        let started = std.sys.Clock.now()
+        for spent in 0u64..20 {
+            let r = Rest.new(config())
+            defer { r.close() }
+            let limit = "{\"total\":1000,\"remaining\":${1000 - spent},\"reset_after\":86400000,\"max_concurrency\":1}"
+            Fake.reply(200, "{\"url\":\"wss://gateway.discord.gg/\",\"session_start_limit\":$limit}")
+            assert discover(r, stop)? == "wss://gateway.discord.gg/?v=10&encoding=json"
+        }
+        assert std.sys.Clock.now() == started
+        let depleted = Rest.new(config())
+        defer depleted.close()
+        Fake.reply(200, r#"{"url":"wss://gateway.discord.gg","session_start_limit":{"total":1000,"remaining":11,"reset_after":100000,"max_concurrency":1}}"#)
+        let _ = discover(depleted,stop)?
+        assert std.sys.Clock.now() - started == 10000 * MS
+        let r = Rest.new(config())
+        defer { r.close() }
+        Fake.reply(200, r#"{"url":"wss://gateway.discord.gg","session_start_limit":{"total":1000,"remaining":0,"reset_after":123,"max_concurrency":1}}"#)
+        assert (try discover(r, stop)) is .Err(.SessionLimit { reset_after_ms: 123 })
+        assert Fake.requests().len() == 22
+    }
+}
+
+test "stopping before startup never dials" {
+    provide { tls.Disabled, std.sim.SimClockStore(), std.sim.SimNetStore(), std.sim.SimTapeStore(),
+        std.sim.SimClock, std.sim.SimNet, std.sim.SimPoll, std.sim.SimRandom,
+        std.sys.Dns.Memory, std.sys.TlsRoots.Empty } {
+        let stop = std.sync.Atomic.new(true)
+        let r = Rest.new(config())
+        defer { r.close() }
+        assert run(r, stop, { _ => () }) == .Closed
+    }
+}
+
+test "gateway discovery shares the worker's global delay and authorization state" {
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed, Offline } {
+        let r = Rest.new(config())
+        defer { r.close() }
+        let stop = std.sync.Atomic.new(false)
+        Fake.push(.RateLimited { retry_after_ms: 31_000, global: true })
+        assert (try r.call(create())) is .Err(.RateLimited { .. })
+        Fake.reply(401, "{}")
+        let start = std.sys.Clock.now()
+        assert (try discover(r, stop)) is .Err(.Unauthorized)
+        assert std.sys.Clock.now() - start == 31_000 * MS
+        assert (try r.call(create())) is .Err(.Api { status: 401, sent: false, .. })
+        assert Fake.requests().len() == 2
+    }
+}
+
+test "a saved gateway resumes before replay and still validates the destination" {
+    let c = config()
+    let s = Session.new(c.token,c.intents,0.5)
+    let previous = Resume { id: std.Redacted.new("local"), url: "wss://us.discord.gg/", seq: 42 }
+    restore(mut s,previous)
+    assert s.resume_url == "wss://us.discord.gg/?v=10&encoding=json"
+    let sent = s.receive(HELLO,1)
+    assert sent[0] is .Send(msg) && msg.contains(r#""op":6"#) && msg.contains(r#""session_id":"local""#) && msg.contains(r#""seq":42"#)
+    for kind in ["MESSAGE_CREATE","INTERACTION_CREATE","GUILD_MEMBER_UPDATE"] {
+        let seq = (s.seq ?? 0)+1
+        let frame = """
+            {"op":0,"t":"$kind","s":$seq,"d":{}}
+            """
+        assert s.receive(frame,2).len() == 1
+        assert s.receive(frame,3).is_empty()
+    }
+    assert s.receive(r#"{"op":9,"d":false}"#,4)[0] is .Reconnect { .. }
+    previous.url = "wss://us.discord.gg.example.invalid"
+    restore(mut s,previous)
+    assert s.receive(HELLO,5)[0] is .Send(msg) && msg.contains(r#""op":2"#)
+}

@@ -1,0 +1,275 @@
+namespace hall
+
+@tag("postgres")
+test "A visitor earns from public play only during admission and shares the daily cap" {
+    provide { crypto.Unaudited, std.sys.Host, tls.Disabled, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let (db, svc) = test_database(event_service)?
+        defer { db.close() }
+        let _ = db.simple_query("""
+            INSERT INTO rules(guild,starts,doc) SELECT guild,(now() AT TIME ZONE 'UTC')::date+1,doc FROM rules;
+            UPDATE rules SET doc=doc #- '{reasons,outside_raid}' WHERE version=1
+            """)?
+        svc.hall.book.doc.root.fields.insert("cards",["on"])
+        svc.config.features.push(.Guests)
+        install_guests(mut db,"pg_temp")?
+        let _ = svc.hall.roster.players.remove(FIRST)
+        svc.hall.directory.members.insert("11",Member { name: "Quartz", roles: [] })
+        let _ = db.simple_query("INSERT INTO guest_passes(person,officer,expires,reason) VALUES ('11','1',now()+interval '1 day','Visit')")?
+        svc.hall.peers[0].v3 = true
+        let welcome = v3_welcome(mut db,mut svc,0)?
+        assert string(welcome[0],"state")=="guest" && field(welcome[0],"relay").is_null()
+        let day = scalar(mut db,"SELECT (now() AT TIME ZONE 'UTC')::date")?
+        svc.hall.peers[0].admitted = std.time.parse_rfc3339("${day}T08:00:00Z")?.ns
+        let accounts = outside_accounts(svc.hall)
+        assert accounts.len()==1 && accounts.contains(FIRST)
+        let budget = PlayerBudget {}
+        let url = "http://127.0.0.1:1/v3/player/$FIRST"
+        http.ClientStubCtrl.on(.Get,.Url { url },200,"""
+            {"uuid":"$FIRST","username":"Quartz","contributed":90000000,"globalData":{"wars":15,
+              "raids":{"total":50},"currentGuildRaids":{"total":28},"worldEvents":7,"dungeons":{"total":1}}}
+            """)
+        let first = Roster { refreshed_at: "${day}T09:00:00Z" }
+        sample_outside(mut budget,mut first,accounts,.Some(1))
+        sample_outside(mut budget,mut first,accounts,.Some(1))
+        assert http.ClientStubCtrl.request_count()==1 && first.visitors.len()==1
+        let reading = first.visitors[0].clone()
+        assert reading.stats.len()==3 && reading.stats.get("raid")?==50
+        accept_outside(mut db,svc,mut first)?
+        progress_roster(mut db,mut svc.hall,first)?
+        assert scalar(mut db,"SELECT count(*) FROM ledger")?=="0"
+        assert scalar(mut db,"SELECT count(*) FROM card")?=="3"
+        assert scalar(mut db,"SELECT label FROM card WHERE kind='raid'")?=="Complete a raid"
+        for (minute,total) in [("06",0i64),("12",50),("18",51),("24",100)] {
+            let r = reading.clone()
+            r.stats.insert("raid",total)
+            let next = Roster { refreshed_at: "${day}T09:${minute}:00Z", visitors: [r] }
+            accept_outside(mut db,svc,mut next)?
+            progress_roster(mut db,mut svc.hall,next)?
+            if minute=="18" {
+                assert rows(mut db,"SELECT xp,coins FROM profile")?==[["70","10"]]
+                assert scalar(mut db,"SELECT amount FROM gain")?=="1"
+                assert scalar(mut db,"SELECT reason FROM ledger WHERE kind='raid'")?=="Raid"
+            }
+        }
+        assert rows(mut db,"SELECT xp,coins FROM profile")?==[["900","10"]]
+        assert scalar(mut db,"SELECT count(*) FROM gain WHERE for_events")?=="0"
+        let frames = v3_out(mut svc.hall.peers[0])?
+        assert frames.find_index({ f => number(f,"xp")==900 }).is_some()
+        let back = reading.clone()
+        back.admitted = std.time.parse_rfc3339("${day}T09:25:00Z")?.ns
+        svc.hall.peers[0].admitted = back.admitted
+        back.stats.insert("raid",200)
+        let reconnect = Roster { refreshed_at: "${day}T09:30:00Z", visitors: [back.clone()] }
+        accept_outside(mut db,svc,mut reconnect)?
+        progress_roster(mut db,mut svc.hall,reconnect)?
+        assert scalar(mut db,"SELECT high FROM counter WHERE kind='raid'")?=="200"
+        assert scalar(mut db,"SELECT sum(amount) FROM gain")?=="50"
+        let later = Roster { refreshed_at: "${day}T09:36:00Z", visitors: [back.clone()] }
+        let _ = db.simple_query("DELETE FROM guest_passes")?
+        accept_outside(mut db,svc,mut later)?
+        assert later.readings.is_empty()
+        let hidden = reading.clone()
+        hidden.hidden = true
+        hidden.stats.clear()
+        later.readings.push(hidden)
+        progress_roster(mut db,mut svc.hall,later)?
+        assert scalar(mut db,"SELECT count(*) FROM gain")?=="0" && scalar(mut db,"SELECT count(*) FROM counter")?=="0"
+        assert scalar(mut db,"SELECT xp FROM profile")?=="900"
+    }
+}
+
+test "Player requests pause on rate limits and ignore mismatched replies" {
+    provide { std.sys.Host, tls.Disabled, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let accounts: Map<str,i64> = Map.new()
+        accounts.insert(FIRST.clone(),1)
+        let budget = PlayerBudget {}
+        let fresh = Roster {}
+        http.ClientStubCtrl.on(.Get,.Url { url: "http://127.0.0.1:1/v3/player/$FIRST" },429,"{}")
+        http.ClientStubCtrl.on(.Get,.Url { url: "http://127.0.0.1:1/v3/player/$SECOND" },200,"{\"uuid\":\"$FIRST\",\"username\":\"Quartz\"}")
+        sample_outside(mut budget,mut fresh,accounts,.Some(1))
+        accounts.insert(SECOND.clone(),1)
+        sample_outside(mut budget,mut fresh,accounts,.Some(1))
+        assert http.ClientStubCtrl.request_count()==1 && budget.resume>tick()
+        budget.resume = 0
+        sample_outside(mut budget,mut fresh,accounts,.Some(1))
+        assert http.ClientStubCtrl.request_count()==2 && fresh.visitors.is_empty()
+    }
+}
+
+@tag("postgres")
+test "Raid cards explain which accounts count ordinary raids" {
+    provide { crypto.Unaudited, std.sys.Host, tls.Disabled } {
+        let db = local_database()?
+        defer { db.close() }
+        let h = sample()
+        h.book = test_book(mut db)?
+        h.book.doc.root.fields.insert("cards",["on"])
+        progress_roster(mut db,mut h,sample_roster("00",50)?)?
+        progress_roster(mut db,mut h,sample_roster("02",51)?)?
+        assert scalar(mut db,"SELECT label FROM card WHERE kind='raid'")?=="Complete a guild raid"
+        assert scalar(mut db,"SELECT reason FROM ledger WHERE kind='raid'")?=="Guild raid"
+        let _ = db.simple_query("INSERT INTO accounts VALUES('$SECOND','11','Gneiss',false,'2025-01-01')")?
+        let r = sample_roster("04",51)?
+        r.refreshed_at = "2026-12-02T00:00:00Z"
+        progress_roster(mut db,mut h,r)?
+        assert scalar(mut db,"SELECT label FROM card WHERE kind='raid' AND day='2026-12-02'")?=="Complete a guild raid here or any raid outside"
+    }
+}
+
+@tag("postgres")
+test "A longer outside reading pays and advances the card only beyond the shorter intervals" {
+    provide { crypto.Unaudited, std.sys.Host, tls.Disabled } {
+        let db = local_database()?
+        defer { db.close() }
+        let h = sample()
+        h.book = test_book(mut db)?
+        h.book.doc.root.fields.insert("cards",["on"])
+        let _ = db.simple_query("""
+            INSERT INTO accounts VALUES('$SECOND','11','Gneiss',false,'2025-01-01');
+            INSERT INTO card(guild,person,day,slot,version,kind,goal,label,icon,pay)
+              VALUES('60','11','2026-12-01',1,1,'world',10,'World events','world',0)
+            """)?
+        for (minute,n) in [("00",0i64),("02",1),("04",2),("06",3),("08",4),("10",5),("12",6)] {
+            let r = sample_roster(minute,50)?
+            r.readings[0].stats.insert("world",n)
+            if n%3==0 {
+                let guest = Reading { account: SECOND, home: OUTSIDE, joined: 1, hidden: false, admitted: 1 }
+                guest.stats.insert("world",if n==6 { 8 } else { n })
+                r.readings.push(guest)
+            }
+            progress_roster(mut db,mut h,r)?
+            if n==3 {
+                assert scalar(mut db,"SELECT xp FROM profile")?=="120"
+                assert scalar(mut db,"SELECT done FROM card_progress")?=="3"
+            }
+        }
+        assert rows(mut db,"SELECT amount,covered FROM gain WHERE account='$SECOND' ORDER BY seen")?==[["3","2"],["5","2"]]
+        assert scalar(mut db,"SELECT xp FROM profile")?=="270"
+        assert scalar(mut db,"SELECT done FROM card_progress")?=="8"
+    }
+}
+
+@tag("postgres")
+test "With recording off only retained outside accounts are checked and hidden stats are removed" {
+    provide { crypto.Unaudited, std.sys.Host, tls.Disabled, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let (db, svc) = test_database(event_service)?
+        defer { db.close() }
+        let _ = svc.hall.roster.players.remove(FIRST)
+        svc.hall.book.doc.root.fields.insert("record",["off"])
+        let _ = db.simple_query("""
+            INSERT INTO counter VALUES('60','$FIRST','$OUTSIDE',1,'raid',10,'2026-12-01T10:00Z');
+            INSERT INTO gain(guild,account,home,joined,person,kind,amount,since,seen)
+              VALUES('60','$FIRST','$OUTSIDE',1,'11','raid',1,'2026-12-01T09:54Z','2026-12-01T10:00Z')
+            """)?
+        for (port,hidden) in [(1u16,false),(2u16,true)] {
+            let checks = player_checks(mut db,svc.hall)?
+            assert checks.len()==1 && checks.get(FIRST)?==0
+            let budget = PlayerBudget {}
+            let r = Roster { refreshed_at: "2026-12-01T10:06:00Z" }
+            http.ClientStubCtrl.on(.Get,.Url { url: "http://127.0.0.1:$port/v3/player/$FIRST" },200,"""
+                {"uuid":"$FIRST","username":"Quartz","restrictions":{"mainAccess":$hidden},"globalData":{"raids":{"total":99}}}
+                """)
+            sample_outside(mut budget,mut r,checks,.Some(port))
+            accept_outside(mut db,svc,mut r)?
+            progress_roster(mut db,mut svc.hall,r)?
+            if !hidden { assert scalar(mut db,"SELECT high FROM counter")?=="10" }
+        }
+        assert player_checks(mut db,svc.hall)?.is_empty()
+        assert scalar(mut db,"SELECT count(*) FROM gain")?=="0"
+        assert scalar(mut db,"SELECT count(*) FROM ledger")?=="0"
+    }
+}
+
+@tag("postgres")
+test "A former visitor gets a daily privacy check after connected players" {
+    provide { crypto.Unaudited, std.sys.Host, tls.Disabled, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let (db, svc) = test_database(event_service)?
+        defer { db.close() }
+        let _ = svc.hall.roster.players.remove(FIRST)
+        let _ = db.simple_query("""
+            INSERT INTO counter VALUES('60','$FIRST','$OUTSIDE',1,'raid',10,now()-interval '25 hours')
+            """)?
+        let checks = player_checks(mut db,svc.hall)?
+        assert checks.len()==1 && checks.get(FIRST)?==0
+        let r = Roster { refreshed_at: std.time.format_rfc3339(std.sys.Clock.wall()) }
+        let budget = PlayerBudget {}
+        let url = "http://127.0.0.1:1/v3/player"
+        http.ClientStubCtrl.on(.Get,.Url { url: "$url/$FIRST" },200,"""
+            {"uuid":"$FIRST","username":"Quartz","globalData":{"raids":{"total":99}}}
+            """)
+        http.ClientStubCtrl.on(.Get,.Url { url: "$url/$SECOND" },429,"{}")
+        checks.insert(SECOND.clone(),1)
+        sample_outside(mut budget,mut r,checks,.Some(1))
+        assert http.ClientStubCtrl.request_count()==1 && budget.last.contains(SECOND)
+        budget.resume = 0
+        sample_outside(mut budget,mut r,checks,.Some(1))
+        assert http.ClientStubCtrl.request_count()==2 && r.visitors.is_empty()
+        budget.resume = 0
+        sample_outside(mut budget,mut r,checks,.Some(1))
+        assert http.ClientStubCtrl.request_count()==2
+        let next = PlayerBudget {}
+        http.ClientStubCtrl.on(.Get,.Url { url: "http://127.0.0.1:2/v3/player/$FIRST" },200,"""
+            {"uuid":"$FIRST","username":"Quartz","restrictions":{"mainAccess":true}}
+            """)
+        sample_outside(mut next,mut r,player_checks(mut db,svc.hall)?,.Some(2))
+        accept_outside(mut db,svc,mut r)?
+        progress_roster(mut db,mut svc.hall,r)?
+        assert scalar(mut db,"SELECT count(*) FROM counter")?=="0"
+    }
+}
+
+@tag("postgres")
+test "only the playing guest learns their guild as ordinary player checks find, change and clear it" {
+    provide { crypto.Unaudited, std.sys.Host, tls.Disabled, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let (db, svc) = test_database(event_service)?
+        defer { db.close() }
+        svc.config.features.push(.Guests)
+        install_guests(mut db,"pg_temp")?
+        let _ = svc.hall.roster.players.remove(FIRST)
+        svc.hall.directory.members.insert("11",Member { name: "Quartz", roles: [] })
+        let _ = issue_pass(mut db,svc.hall.book,"1","11",1,"Visit")?
+        let _ = rows(mut db,"INSERT INTO identity_links VALUES ('2',$1,'Gneiss')",[SECOND])?
+        for i in 0..2 {
+            svc.hall.peers[i].v3 = true
+            svc.hall.peers[i].digest = room_token(mut db,svc.hall.peers[i].account.uuid)?
+            room_frame(mut db,mut svc,i,HI3)?
+        }
+        let guest = v3_out(mut svc.hall.peers[0])?[0]
+        assert string(guest,"state")=="guest" && guest.get_view("guild").is_none()
+        let member = v3_out(mut svc.hall.peers[1])?[0]
+        assert string(member,"guild")==HOME && string(field(member,"relay"),"guild")==HOME
+        let admitted = svc.hall.peers[0].admitted
+        let budget = PlayerBudget {}
+        let accounts = player_checks(mut db,svc.hall)?
+        assert accounts.len()==1 && accounts.contains(FIRST)
+        for (port,id) in [(1u16,"cccccccc-2222-4333-8444-555555555555"),(2u16,"dddddddd-2222-4333-8444-555555555555"),(3u16,"")] {
+            let guild = if id.is_empty() { "null" } else { "{\"uuid\":\"$id\"}" }
+            http.ClientStubCtrl.on(.Get,.Url { url: "http://127.0.0.1:$port/v3/player/$FIRST" },200,"""
+                {"uuid":"$FIRST","username":"Quartz","guild":$guild}
+                """)
+            budget.resume = 0
+            budget.last.clear()
+            sample_outside(mut budget,mut svc.hall.roster,accounts,.Some(port))
+            send(mut svc.hall.peers[0],r#"{"type":"notice","code":"gap","text":"Earlier"}"#)
+            refresh_room(mut db,mut svc)?
+            let frames = v3_out(mut svc.hall.peers[0])?
+            assert frames.len()==2 && string(frames[0],"type")=="notice"
+            let update = frames[1]
+            assert string(update,"type")=="access" && string(update,"state")=="guest"
+            if id.is_empty() { assert update.get_view("guild").is_none() }
+            else { assert string(update,"guild")==id }
+            assert update.get_view("relay").is_none() && svc.hall.peers[0].guild.is_empty()
+            assert svc.hall.peers[0].admitted==admitted && svc.hall.peers[1].tx.is_empty()
+            let list = people(mut db,svc.hall)?
+            assert !std.json.encode(list).contains("\"guild\"")
+
+            let next = sample().roster
+            let _ = next.players.remove(FIRST)
+            sample_outside(mut budget,mut next,accounts,.Some(port))
+            svc.hall.roster = move next
+            refresh_room(mut db,mut svc)?
+            assert svc.hall.peers[0].tx.is_empty()
+        }
+        assert http.ClientStubCtrl.request_count()==3
+    }
+}

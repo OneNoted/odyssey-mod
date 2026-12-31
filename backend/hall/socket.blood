@@ -1,0 +1,258 @@
+namespace hall;
+
+priv struct Socket {
+    number: u64,
+    ip: str,
+    active_at: u64,
+    ping_at: u64,
+    rx: std.bytes.Bytes = std.bytes.Bytes.new(),
+    tx: std.bytes.Bytes = std.bytes.Bytes.new(),
+    fragment: std.bytes.Bytes = std.bytes.Bytes.new(),
+    fragmented: bool = false,
+    upgraded: bool = false,
+    peer: u64 = 0,
+    blocked: bool = false,
+    paused: bool = false,
+    buffered: bool = false,
+    closing: bool = false,
+    next_read: u64 = 0,
+    held: Option<str> = .None,
+    proof: Option<Proof> = .None,
+    waiting: bool = false,
+    upload: bool = false,
+    picture: bool = false,
+    login: bool = false,
+    decoder: http.ChunkedDecoder = http.ChunkedDecoder.new(),
+    decoded: std.bytes.Bytes = std.bytes.Bytes.new(),
+    wait_until: u64 = 0,
+}
+
+priv fn read_socket(fd: std.os.Fd, mut socket: Socket) -> bool needs { std.sys.Net } {
+    let limit = if socket.upload { API_MAX+65536 } else { 327694u64 }
+    if socket.rx.len() >= limit { return true }
+    let size = std.num.min(limit-socket.rx.len(),327694u64)
+    match try std.sys.Net.recv_upto(fd,mut socket.rx,size) {
+        .Ok(n) => n != 0,
+        .Err(e) => e.kind is .WouldBlock,
+    }
+}
+
+priv fn flush(fd: std.os.Fd, mut bytes: std.bytes.Bytes) -> bool needs { std.sys.Net } {
+    if bytes.is_empty() { return true }
+    match try std.sys.Net.send_from(fd,bytes,0) {
+        .Ok(n) => {
+            bytes.consume(n)
+            n != 0
+        },
+        .Err(e) => e.kind is .WouldBlock,
+    }
+}
+
+priv fn close_frame(mut socket: Socket, code: u16, reason: str) {
+    let payload = std.bytes.Bytes.new()
+    payload.push_u16_be(code)
+    payload.push_str(reason)
+    http.ws_encode_frame_into(mut socket.tx,true,8,payload.view_of(),.None)
+    socket.closing = true
+}
+
+priv fn read_frame(mut socket: Socket, limit: u64 = 327680) -> Option<str> needs { std.sys.Clock } {
+    let decoded = http.ws_decode_frame(socket.rx.view_of(),limit)
+    if decoded is .Incomplete { return .None }
+    let .Frame { frame, consumed } = decoded else {
+        close_frame(mut socket,4406,"protocol_invalid")
+        return .None
+    }
+    socket.rx.consume(consumed)
+    socket.active_at = tick()
+    if !frame.masked {
+        close_frame(mut socket,4406,"protocol_invalid")
+        return .None
+    }
+    if frame.opcode == 8 {
+        http.ws_encode_frame_into(mut socket.tx,true,8,frame.payload,.None)
+        socket.closing = true
+        return .None
+    }
+    if frame.opcode == 9 { http.ws_encode_frame_into(mut socket.tx,true,10,frame.payload,.None) }
+    if frame.opcode == 9 || frame.opcode == 10 { return .None }
+    if frame.opcode == 2 {
+        close_frame(mut socket,4406,"binary_frames_unsupported")
+        return .None
+    }
+    if frame.opcode != (if socket.fragmented { 0u8 } else { 1u8 }) || socket.fragment.len()+frame.payload.len() > limit {
+        close_frame(mut socket,4406,"protocol_invalid")
+        return .None
+    }
+    socket.fragment.push_bytes(frame.payload)
+    socket.fragmented = !frame.fin
+    if !frame.fin { return .None }
+    let text = socket.fragment.to_str() ?? ""
+    socket.fragment.clear()
+    .Some(text)
+}
+
+priv fn process_frame(mut db: pg.Conn, mut svc: Service, mut socket: Socket, i: u64, text: str)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { pg.Error } {
+    if svc.hall.peers[i].v3 { return room_frame(mut db,mut svc,i,text)? }
+    if !json_input(text) { return close_frame(mut socket,4406,"protocol_invalid") }
+    let frame = std.json.decode<Client>(text) ?? return close_frame(mut socket,4406,"protocol_invalid")
+    if !valid_client(frame) { return close_frame(mut socket,4406,"protocol_invalid") }
+    let account = svc.hall.peers[i].account.uuid.clone()
+    let now = tick()
+    if frame is .GuildObservation { .. } {
+        let start = std.num.max(now,svc.budgets.lookup(account) ?? 0)
+        if start > now+99000 {
+            socket.next_read = start-99000
+            socket.held = .Some(text.clone())
+            return
+        }
+        svc.budgets.insert(account.clone(),start+1000)
+    }
+    observe(mut db,mut svc.hall,i,frame)?
+}
+
+priv fn socket_due(s: Socket, h: Hall) -> u64 {
+    if s.waiting { return s.wait_until }
+    if s.blocked { return s.active_at+60000 }
+    if !s.tx.is_empty() { return 0 }
+    if !s.upgraded { return s.active_at+(if s.upload { 60000u64 } else { 10000u64 }) }
+    if h.peers[s.peer].close != 0 || !h.peers[s.peer].tx.is_empty() { return 0 }
+    let next = std.num.min(s.active_at+60000,s.ping_at)
+    if s.buffered || s.held.is_some() { std.num.min(next,s.next_read) } else { next }
+}
+
+priv fn read_request(mut db: pg.Conn, mut svc: Service, mut s: Socket, limit: u64) -> Option<Response>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } fails { pg.Error } {
+    let req = match next_request(mut s,limit) {
+        .More => return .None,
+        .Refused { .. } => {
+            let raw = s.rx.view_of()
+            for path in [CHALLENGE_PATH,COMPLETE_PATH,COMPLETE_V3] {
+                if std.bytes.starts_with(raw,"POST $path ") || std.bytes.starts_with(raw,"POST $path?") {
+                    count_sign_in(mut svc,"framing")
+                }
+            }
+            return .Some(invalid())
+        },
+        .Whole { req } => req,
+    }
+    let path = http.path(s.rx.view_of(),req.head)
+    let auth = req.head.method is .Post && (path == CHALLENGE_PATH || path == COMPLETE_PATH || path == COMPLETE_V3)
+    let out = route(mut db,mut svc,req,s.rx.view_of(),s.ip,s.number) catch {
+        e => {
+            if auth { count_sign_in(mut svc,"database") }
+            fail e
+        },
+    }
+    if auth {
+        s.login = out.status == 0
+        if out.status >= 400 { sign_in_result(mut svc,out,false) }
+    }
+    s.rx.consume(req.wire_len())
+    .Some(out)
+}
+
+priv fn drive(mut db: pg.Conn, mut svc: Service, mut socket: Socket, fd: std.os.Fd, mut checked: bool, readable: bool) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } fails { pg.Error } {
+    advance_socket(mut db,mut svc,mut socket,fd,mut checked,readable) catch {
+        pg.Error.Server(e) if request_error(e.code) => false,
+        e => fail e,
+    }
+}
+
+priv fn advance_socket(mut db: pg.Conn, mut svc: Service, mut socket: Socket, fd: std.os.Fd, mut checked: bool, readable: bool) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } fails { pg.Error } {
+    let now = tick()
+    if socket.waiting {
+        if now >= socket.wait_until && socket.login { count_sign_in(mut svc,"timeout") }
+        return now < socket.wait_until
+    }
+    if now >= socket.active_at + 60000 {
+        if !socket.upgraded || socket.closing { return false }
+        close_frame(mut socket,1013,"heartbeat_timeout")
+    }
+    if readable && !socket.closing && socket.next_read <= now && !read_socket(fd,mut socket) { return false }
+    if !socket.upgraded && !socket.closing {
+        if now >= socket.active_at + (if socket.upload { 60000u64 } else { 10000u64 }) { return false }
+        let scan: u64 = 0
+        if !socket.upload && svc.leading {
+            let limits = http.ConnLimits { max_body: API_MAX }
+            if http.next_head(socket.rx.view_of(),mut scan,limits) is .Whole { head, .. }
+                && ((owns(svc.config,.Automation) && automation_path(http.path(socket.rx.view_of(),head)))
+                    || http.path(socket.rx.view_of(),head).starts_with("/api/v3/images/")) {
+                if svc.uploads.len() >= 8 { finish_request(mut socket,api_error(429)); return true }
+                let _ = svc.uploads.insert(socket.number)
+                socket.picture = http.path(socket.rx.view_of(),head).starts_with("/api/v3/images/")
+                socket.upload = true
+            }
+        }
+        let limit = if socket.picture { 65536u64 } else if socket.upload { API_MAX } else { 8192u64 }
+        let result = read_request(mut db,mut svc,mut socket,limit)? ?? return true
+        if svc.api_job is .Some(job) {
+            socket.waiting = true
+            socket.wait_until = job.deadline
+            return true
+        }
+        if result.proof.is_some() {
+            socket.proof = result.proof.clone()
+            socket.waiting = true
+            socket.wait_until = now + (if socket.proof is .Some(.Link { .. }) { 45000u64 } else { 15000u64 })
+            return true
+        }
+        socket.upgraded = result.status == 101
+        if socket.upgraded {
+            socket.peer = svc.hall.peers.len()-1
+            socket.buffered = !socket.rx.is_empty()
+        }
+        socket.closing = !socket.upgraded
+        socket.tx.push_str(response(result))
+    }
+    if !flush(fd,mut socket.tx) { return false }
+    if !socket.tx.is_empty() { return true }
+    if socket.closing { return false }
+    let i = socket.peer
+    let input = socket.next_read <= now && (socket.held.is_some() || (!socket.rx.is_empty() && (socket.buffered || readable)))
+    if !checked && (input || !svc.hall.peers[i].tx.is_empty()) {
+        recheck(mut db,mut svc.hall)?
+        checked = true
+    }
+    let sending = !svc.hall.peers[i].tx.is_empty() && svc.hall.peers[i].v3
+    let check_send = sending && (svc.hall.peers[i].access.state == "guest" || now>=svc.hall.roster.until)
+    if check_send { refresh_peer(mut db,mut svc,i)? }
+    if svc.hall.peers[i].close == 0 && input {
+        let before = socket.rx.len()
+        let held = socket.held.is_some()
+        let next = if socket.held.is_some() { std.mem.take(mut socket.held) } else { read_frame(mut socket,if svc.hall.peers[i].v3 { 8192u64 } else { 327680u64 }) }
+        socket.buffered = !socket.rx.is_empty() && (held || socket.rx.len() < before)
+        if next is .Some(json) {
+            if !check_send { refresh_peer(mut db,mut svc,i)? }
+            process_frame(mut db,mut svc,mut socket,i,json)?
+        }
+    }
+    let code = svc.hall.peers[i].close
+    if code != 0 && !socket.closing {
+        let peer = svc.hall.peers[i]
+        if code==4401 && peer.v3 && peer.hello && !peer.account.person.is_empty() {
+            if scalar(mut db,"SELECT 1 FROM linked_accounts WHERE minecraft_uuid=$1::uuid",[peer.account.uuid.clone()])?.is_empty() {
+                http.ws_encode_frame_into(mut socket.tx,true,1,std.json.encode(access_frame(unlinked_access(svc),.None)),.None)
+            }
+        }
+        close_frame(mut socket,code,if code == 4401 { "session_revoked" } else { "roster_unavailable" })
+    }
+    if !socket.closing && now >= socket.ping_at {
+        http.ws_encode_frame_into(mut socket.tx,true,9,[],.None)
+        socket.ping_at = now+20000
+    }
+    if !flush(fd,mut socket.tx) { return false }
+    if socket.closing { return !socket.tx.is_empty() }
+    if !socket.tx.is_empty() { return true }
+    flush(fd,mut svc.hall.peers[i].tx)
+}
+
+priv fn finish_request(mut s: Socket, result: Response) needs { std.sys.Clock } {
+    s.active_at = tick()
+    s.waiting = false
+    s.closing = true
+    s.tx.push_str(response(result))
+}

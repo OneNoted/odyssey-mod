@@ -1,0 +1,156 @@
+namespace hall
+
+priv struct Draft { revision: u64, index: u64, key: str, inputs: Values, expires: u64 }
+
+priv fn submitted(mut v: Values, i: discord.Interaction, key: str = "pings") {
+    for s in catalog() {
+        if !form_field(s,key) { continue }
+        let value = ""
+        for row in array(std.json.Value.parse(i.components) ?? .Null) {
+            let item = field(row,"component")
+            if string(item,"custom_id") == s.key { value = string(item,"value").trim() }
+        }
+        let items: Vec<str> = if s.kind is .Aliases { tokens(std.text.ascii_lower_str(value)) } else { [value] }
+        v.fields.insert(s.key.clone(),items)
+    }
+}
+
+priv fn changed(before: Document, doc: Document, key: str, index: u64) -> str {
+    if key == "ignored" {
+        let added = values(doc.root,key)
+        let old = values(before.root,key)
+        for id in added { if !old.contains(id) { return "Paused audit logging in <#$id> and its threads." } }
+        for id in old { if !added.contains(id) { return "Resumed audit logging in <#$id> and its threads." } }
+        return ""
+    }
+    if before.pings.len() > doc.pings.len() { return "Removed ${ping_line(before.pings[index])}" }
+    if before.pings.len() < doc.pings.len() { return "Added ${ping_line(doc.pings[index])}" }
+    let is_ping = key == "pings"
+    let old = if is_ping { before.pings[index].clone() } else { before.root.clone() }
+    let new = if is_ping { doc.pings[index].clone() } else { doc.root.clone() }
+    let lines: Vec<str> = []
+    for s in catalog() {
+        if (is_ping && s.topic != "ping") || (!is_ping && s.key != key) { continue }
+        if values(old,s.key) != values(new,s.key) { lines.push("${s.label}  ·  ${display_value(s,old)} → ${display_value(s,new)}") }
+    }
+    if lines.is_empty() { return "" }
+    let prefix = if is_ping { "**${one(old,"name")}**  ·  " } else { "" }
+    prefix.push(std.text.join(lines,"\n"))
+    prefix
+}
+
+priv fn save_settings(mut db: pg.Conn, mut svc: Service, p: Panel, i: discord.Interaction, doc: Document, key: str, form: bool = false, change: str = "", publish: str = "") -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { pg.Error } {
+    let b = svc.hall.book.clone()
+    let s = setting(key) ?? return screen(svc,p,"home")
+    if s.topic == "guests" && !owns(svc.config,.Guests) { return screen(svc,p,"home","Guest passes are unavailable.") }
+    if s.topic == "progression" && !owns(svc.config,.Progression) { return screen(svc,p,"home","Progression is unavailable.") }
+    if s.topic == "audit" && !owns(svc.config,.Audit) { return screen(svc,p,"home","Audit settings are unavailable.") }
+    if !can_edit(s,i,p.manager,b.doc) { return screen(svc,p,"home","Access changed. Nothing saved.") }
+    let is_ping = s.kind is .Pings
+    let topic = if is_ping && p.index < doc.pings.len() && doc.pings.len() >= b.doc.pings.len() { "ping" } else { s.topic.clone() }
+    if reserved_channel(svc.config,doc) { return screen(svc,p,topic,"Choose a channel separate from audit, territory and chat checks.") }
+    let app = s.kind is .Applications
+    if app && (!owns(svc.config,.Applications) || doc.applications.is_none()) { return screen(svc,p,"home","Applications are unavailable.") }
+    if app && !allowed_grants(svc,p,doc) { return screen(svc,p,topic,"You can only pick roles below your own.") }
+    let summary = if app { change.clone() } else { changed(b.doc,doc,key,p.index) }
+    if summary.is_empty() { return screen(svc,p,topic,"No change.") }
+    let issue = validate_field(s,doc.root,doc,svc.hall.directory,b.guild)
+    if !is_ping && !doc.root.fields.contains(key) { issue = "" }
+    if topic == "ping" && issue.is_empty() {
+        let disabling = b.doc.pings.len() == doc.pings.len() && one(b.doc.pings[p.index],"on") == "on" && one(doc.pings[p.index],"on") == "off"
+        if !disabling { issue = validate_ping(svc.hall,doc,p.index) }
+        let existing = if p.index < b.doc.pings.len() { values(b.doc.pings[p.index],"aliases") } else { [] }
+        if issue.is_empty() && player_shortcut(svc.hall.roster,doc.pings[p.index],existing) is .Some(alias) {
+            issue = "@$alias is a home guild player’s Minecraft name. Pick another shortcut."
+        }
+    }
+    if !issue.is_empty() {
+        if form {
+            let inputs = if is_ping { doc.pings[p.index].clone() } else { doc.root.clone() }
+            svc.drafts.insert(i.user.text(),Draft { revision: p.revision, index: p.index, key: key.clone(), inputs, expires: tick()+900000 })
+        }
+        return screen(svc,p,topic,"⚠ $issue",false,form)
+    }
+    let next = p.clone()
+    let saved = db.tx<bool>({ mut tx: pg.Conn =>
+        if app && scalar(mut tx,"SELECT 1 FROM application_settings WHERE document=$1::jsonb
+            AND (SELECT coalesce(jsonb_object_agg(track,to_jsonb(d)-'track'),'{}') FROM application_form_drafts d)=$2::jsonb FOR UPDATE",
+            [std.json.encode(b.doc.applications),std.json.encode(b.doc.forms)])?.is_empty() { return false }
+        let ok = commit_change(mut tx,b,doc,i.user.text(),"$key/${p.index}",summary)?
+        if ok && one(b.doc.root,"guest_chat")!="on" && one(doc.root,"guest_chat")=="on" {
+            let ns = b.space
+            let _ = rows(mut tx,"""
+                UPDATE $ns.room_visits v SET guild_floor=coalesce((SELECT max(seq) FROM $ns.room_messages),0)
+                WHERE NOT EXISTS(SELECT FROM $ns.guest_passes g WHERE g.person=v.person AND g.guild_chat IS NOT NULL)
+                """)?
+        }
+        if ok && app {
+            if std.json.encode(b.doc.forms)!=std.json.encode(doc.forms) { save_forms(mut tx,doc,publish,i.user.text())? }
+            export_applications(mut tx,doc,i.user.text(),summary)?
+        }
+        if ok && s.topic == "audit" { export_audit(mut tx,b.guild,doc.root)? }
+        ok
+    })?
+    if !saved {
+        let latest = load_book(mut db,svc.config)?
+        if app { import_applications(mut db,mut latest)? }
+        next.revision = latest.revision
+        apply_book(mut svc,move latest)
+        return screen(svc,next,"home","Another edit landed first. Review the current settings.")
+    }
+    let updated = b.clone()
+    updated.doc = doc.clone()
+    updated.revision += 1
+    next.revision = updated.revision
+    apply_book(mut svc,move updated)
+    let _ = svc.drafts.remove(i.user.text())
+    screen(svc,next,topic,summary,true)
+}
+
+priv fn settings_history(mut db: pg.Conn, svc: Service, p: Panel) -> str
+    needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+    let b = svc.hall.book
+    let ns = b.space
+    let entries = rows(mut db,"""
+        SELECT actor,extract(epoch from changed)::bigint,summary,
+          changed > now()-interval '15 minutes' AND rev=$3::bigint, key FROM $ns.history
+        WHERE guild=$1 AND ($2::bool OR split_part(key,'/',1) NOT IN ('paused','ignored')) AND ($4::bool OR key NOT LIKE 'applications/%') ORDER BY rev DESC LIMIT 5
+        """,[b.guild.clone(),"${p.manager && owns(svc.config,.Audit)}","${p.revision}","${p.manager && owns(svc.config,.Applications)}"])?
+    let lines = entries.map { item =>
+        let actor = if item[0].is_empty() { "Deleted user" } else { "<@${item[0]}>" }
+        "$actor  ·  <t:${item[1]}:R>\n${bounded(item[2],540,5)}"
+    }
+    if lines.is_empty() { return screen(svc,p,"history","No changes yet.") }
+    let undo = !entries[0][4].starts_with("catalogue/") && !entries[0][4].starts_with("quests/") && entries[0][3] == "t" && (p.manager || entries[0][4].starts_with("pings/"))
+    screen(svc,p,"history",std.text.join(lines,"\n\n"),undo)
+}
+
+priv fn undo_latest(mut db: pg.Conn, mut svc: Service, p: Panel, i: discord.Interaction) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { pg.Error } {
+    let b = svc.hall.book
+    let ns = b.space
+    let latest = rows(mut db,"""
+        SELECT key,was FROM $ns.history WHERE guild=$1 AND rev=$2::bigint AND changed > now()-interval '15 minutes'
+        """,[b.guild.clone(),"${p.revision}"])?
+    if latest.is_empty() { return screen(svc,p,"history","Undo expired after 15 minutes.") }
+    let path = latest[0][0].split("/")
+    if path.len() != 2 { fail .Codec("history key") }
+    let panel = p.clone()
+    panel.index = std.num.parse_u64(path[1]) ?? fail .Codec("history index")
+    let previous = std.json.decode<Document>(latest[0][1]) ?? fail .Codec("history")
+    if path[0] != "applications" {
+        previous.applications = b.doc.applications.clone()
+        previous.forms = b.doc.forms.clone()
+    } else {
+        for track in previous.forms.keys_view() {
+            if b.doc.forms.contains(track) { continue }
+            let s = previous.applications ?? continue
+            let draft = previous.forms.get_view(track) ?? continue
+            if field(field(field(s,"tracks"),track),"form_version").is_null() {
+                previous.applications = .Some(select_version(s,track,number(draft,"base_version"))?)
+            }
+        }
+    }
+    save_settings(mut db,mut svc,panel,i,previous,path[0],false,"Restored previous application settings.")?
+}

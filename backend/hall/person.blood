@@ -1,0 +1,113 @@
+namespace hall;
+
+@derive(Eq,std.Json)
+priv struct OwnAccount { uuid: str, name: str, main: bool }
+
+@derive(Eq)
+priv struct RoomAccess {
+    state: str = "none",
+    person: str = "",
+    accounts: Vec<OwnAccount> = [],
+    guild_chat: bool = false,
+    by_role: bool = false,
+    until: str = "",
+    link: str = "",
+}
+
+priv fn finish_v3_login(mut db: pg.Conn, result: Result<Option<Joined>,Malformed>) -> Response
+    needs { std.sys.Net, std.sys.Poll, std.sys.Random, tls.Tls } fails { pg.Error } {
+    let .Ok(profile_result) = result else { return upstream() }
+    let .Some(profile) = profile_result else { return invalid() }
+    let token = random_token()?
+    let expires = scalar(mut db,"""
+        INSERT INTO room_tokens(token_hash,minecraft_uuid) VALUES(decode($1,'hex'),$2::uuid)
+        RETURNING to_char(expires_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"')
+        """,[hash(token),profile.id.clone()])?
+    Response { status: 200, body: std.json.encode(Session { token, expires_at: expires, minecraft_uuid: profile.id.clone() }) }
+}
+
+priv fn v3_session(mut db: pg.Conn, digest: str) -> Option<Account> needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+    let found = rows(mut db,"""
+        SELECT discord_user_id,minecraft_uuid FROM room_tokens LEFT JOIN linked_accounts USING(minecraft_uuid)
+        WHERE token_hash=decode($1,'hex') AND expires_at>now()
+        """,[digest.clone()])?
+    if found.is_empty() { return session(mut db,digest)? }
+    .Some(Account { person: found[0][0].clone(), uuid: found[0][1].clone() })
+}
+
+priv fn room_rows(mut db: pg.Conn, svc: Service, uuid: str = "") -> Vec<Vec<str>>
+    needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+    let source = if uuid.is_empty() { SESSION_CHECKS.clone() } else { "SELECT 1 n,$1::uuid account,true v3,false revoked" }
+    let guests = owns(svc.config,.Guests) && svc.hall.directory.connected
+    let passes = if guests { "LEFT JOIN ${svc.hall.book.space}.guest_passes g ON g.person=owner.discord_user_id AND g.expires>now()" } else { "" }
+    let sharing = if guests { "g.guild_chat" } else { "NULL" }
+    let expires = if guests { "to_char(g.expires AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"')" } else { "NULL" }
+    rows(mut db,"""
+        SELECT p.n,p.revoked,a.discord_user_id,a.minecraft_uuid,a.minecraft_username,a.is_main,$expires,$sharing
+        FROM ($source) p
+        LEFT JOIN linked_accounts owner ON p.v3 AND NOT p.revoked AND owner.minecraft_uuid=p.account
+        LEFT JOIN linked_accounts a ON a.discord_user_id=owner.discord_user_id
+        $passes
+        ORDER BY p.n,a.is_main DESC,a.minecraft_uuid
+        """,[if uuid.is_empty() { credentials(svc.hall) } else { uuid.clone() }])?
+}
+
+priv fn unlinked_access(svc: Service) -> RoomAccess {
+    RoomAccess { state: "unlinked", link: "https://discord.com/channels/${svc.config.room.guild}" }
+}
+
+priv fn access_for(svc: Service, links: [Vec<str>]) -> RoomAccess needs { std.sys.Clock } {
+    if tick() >= svc.hall.roster.until || links.len == 0 { return RoomAccess {} }
+    let id = links[0][2]
+    if id.is_empty() { return unlinked_access(svc) }
+    if !snowflake(id) { return RoomAccess {} }
+    let access = RoomAccess { person: id.clone() }
+    for link in links {
+        if link[2] != id { return RoomAccess {} }
+        access.accounts.push(OwnAccount { uuid: link[3].clone(), name: link[4].clone(), main: link[5] == "t" })
+        if svc.hall.roster.players.contains(link[3]) {
+            access.state = "member"
+            access.guild_chat = true
+        }
+    }
+    if access.state != "none" || !owns(svc.config,.Guests) || !svc.hall.directory.connected { return access }
+    let .Some(m) = member(svc.hall.directory,id) else { return access }
+    access.by_role = guest_role(svc.config.room,m.roles)
+    if access.by_role || !links[0][6].is_empty() {
+        if !access.by_role { access.until = links[0][6].clone() }
+        access.state = "guest"
+        access.guild_chat = if access.by_role { one(svc.hall.book.doc.root,"role_chat") == "on" }
+            else { pass_chat(svc.hall.book.doc.root,links[0][7]) }
+    }
+    access
+}
+
+priv fn room_access(mut db: pg.Conn, svc: Service, uuid: str) -> RoomAccess
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { pg.Error } {
+    if uuid.is_empty() || tick() >= svc.hall.roster.until { return RoomAccess {} }
+    let links = room_rows(mut db,svc,uuid)?
+    access_for(svc,links.view_of())
+}
+
+priv fn room_member(access: RoomAccess) -> bool {
+    access.state == "member" && snowflake(access.person)
+}
+
+priv fn in_room(access: RoomAccess) -> bool needs { std.sys.Clock } {
+    if access.state != "guest" { return room_member(access) }
+    if !snowflake(access.person) { return false }
+    if access.by_role { return true }
+    let expires = std.time.parse_rfc3339(access.until) ?? return false
+    expires.ns > std.sys.Clock.wall().ns
+}
+
+priv fn event_access(access: RoomAccess) -> bool needs { std.sys.Clock } {
+    in_room(access) && (room_member(access) || access.guild_chat)
+}
+
+priv fn send_person(mut hall: Hall, person: str, json: str, event: bool = false) needs { std.sys.Clock } {
+    if tick() >= hall.roster.until { return }
+    for p in mut hall.peers {
+        if p.v3 && p.access.person == person && p.account.person == person && (if event { event_access(p.access) } else { in_room(p.access) }) { send(mut p,json) }
+    }
+}

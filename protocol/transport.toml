@@ -1,0 +1,7 @@
+subprotocol = "odyssey.bridge.v2"
+version_header = "x-odyssey-mod-version"
+capabilities_header = "x-odyssey-capabilities"
+outside = "not_in_odyssey"
+proof_domain = "odyssey/minecraft-session-proof/v2"
+item_prefix = "odyssey_item:"
+application_settings = "odyssey_settings:0:home"

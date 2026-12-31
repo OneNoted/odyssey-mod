@@ -1,0 +1,44 @@
+namespace hall
+
+priv fn audit_digest(mut db: pg.Conn, ns: str, id: str, attempt: u64, stamp: str) -> str
+    needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+    if attempt == 1 {
+        let _ = rows(mut db,"""
+            WITH batch AS (
+                SELECT event_id,event_type,delivery_attempts,payload,occurred_at
+                FROM audit_log_events WHERE delivery_state='pending' AND event_id>=$1
+                ORDER BY event_id LIMIT 200
+            ), eligible AS (
+                SELECT event_id,bool_and(occurred_at>now()-interval '24 hours' AND event_type<>'audit_gap' AND (event_id=$1 OR delivery_attempts=0)
+                  AND NOT payload ?| ARRAY['text_file','attachment','archived_files','preserved_attachment_ids'])
+                  OVER (ORDER BY event_id) AS fits FROM batch
+            )
+            INSERT INTO $ns.audit_groups(head,members)
+            SELECT $1,array_agg(event_id ORDER BY event_id) FROM eligible WHERE fits HAVING count(*)>=10
+            ON CONFLICT DO NOTHING
+            """,[id.clone()])?
+    }
+    let members = rows(mut db,"""
+        SELECT e.event_id,e.category,e.summary,e.payload FROM $ns.audit_groups g
+        JOIN audit_log_events e ON e.event_id=ANY(g.members) WHERE g.head=$1 ORDER BY e.event_id
+        """,[id.clone()])?
+    if members.is_empty() { return "" }
+    let last = members[members.len()-1][0]
+    let e = AuditFact { at: std.num.parse_i64(stamp) ?? fail .Codec("timestamp"), source: "BURST" }
+    fact_field(mut e,"${members.len()} events  ·  #$id to #$last","The attached record lists each change. Search by event number with `/audit-log query`.")
+    for (key,label) in AUDIT_CATEGORIES {
+        let total: u64 = 0
+        for row in members { if row[1] == key { total += 1 } }
+        if total > 0 { fact_field(mut e,label,"$total",true) }
+    }
+    for row in members {
+        let payload = std.json.Value.parse(row[3]) ?? fail .Codec("audit record")
+        let card = audit_part(payload,"card","embed")
+        e.transcript.push("#${row[0]}    ${row[2]}    ${string(card,"timestamp")}\n")
+        let description = string(card,"description")
+        if !description.is_empty() { e.transcript.push("$description\n") }
+        for f in array(field(card,"fields")) { e.transcript.push("${string(f,"name")}    ${string(f,"value")}\n") }
+        e.transcript.push("${string(card,"footer")}\n\n")
+    }
+    std.json.encode(audit_payload(e,""))
+}

@@ -1,0 +1,136 @@
+namespace discord
+
+priv fn mentions(value: std.json.Value) -> std.json.Value fails { Error } {
+    let rules = if value.is_null() { Map.new<str, std.json.Value>() }
+        else { json<Map<str, std.json.Value>>(value.encode())? }
+    if !rules.contains("parse") { rules.insert("parse", json<std.json.Value>("[]")?) }
+    for category in json<Vec<str>>((rules.get("parse") ?? fail Error.Malformed).encode())? {
+        if category != "users" && category != "roles" && category != "everyone" { fail .Malformed }
+    }
+    for key in ["users", "roles"] {
+        if rules.lookup(key) is .Some(ids) {
+            if !ids.is_array() || ids.len() > 100 { fail .Malformed }
+            for i in 0..ids.len() { let _ = Id.from_str((ids.at(i) ?? fail Error.Malformed).as_str() ?? "")? }
+        }
+    }
+    json<std.json.Value>(std.json.encode(rules))?
+}
+
+priv fn message_body(req: Request, ephemeral: bool) -> str fails { Error } {
+    let body = json<Map<str, std.json.Value>>(req.body)?
+    let allowed = mentions(body.get("allowed_mentions") ?? std.json.Value.Null)?
+    body.insert("allowed_mentions", allowed)
+    if ephemeral {
+        let flags = (body.get("flags") ?? std.json.Value.Null).as_u64() ?? 0
+        body.insert("flags", std.json.Value.from_u64(flags | 64))
+    }
+    if req.repeat == .Nonce {
+        let nonce = (body.get("nonce") ?? std.json.Value.Null).as_str() ?? ""
+        if nonce.is_empty() || nonce.len() > 25 { fail .Malformed }
+        body.insert("enforce_nonce", .Bool { value: true })
+    }
+    if !req.files.is_empty() {
+        let attachments: Vec<std.json.Value> = []
+        if body.lookup("attachments") is .Some(old) {
+            attachments = json<Vec<std.json.Value>>(old.encode())?
+            for a in attachments { let _ = Id.from_str(string(a, "id"))? }
+        }
+        for i in 0..req.files.len() {
+            let name = std.json.encode(req.files[i].name)
+            attachments.push(json<std.json.Value>("{\"id\":$i,\"filename\":$name}")?)
+        }
+        if attachments.len() > 10 { fail .TooLong }
+        body.insert("attachments", json<std.json.Value>(std.json.encode(attachments))?)
+    }
+    std.json.encode(body)
+}
+
+priv fn multipart(req: Request, body: str, mut headers: http.ClientHeaders) -> http.ClientBody
+    needs { std.sys.Random } fails { Error }
+{
+    let seed = std.sys.Random.bytes(24) ?? fail Error.Network { sent: false }
+    let boundary = std.enc.base64_str(seed, .UrlNoPad)
+    let out = std.bytes.Bytes.new()
+    out.push_str("--$boundary\r\nContent-Disposition: form-data; name=\"payload_json\"\r\n")
+    out.push_str("Content-Type: application/json\r\n\r\n$body\r\n")
+    for i in 0..req.files.len() {
+        let f = req.files[i]
+        if f.bytes.len() > 8 * 1024 * 1024 || f.name.len() > 255 { fail .TooLong }
+        if f.name.is_empty() || f.name.contains("\"") || f.name.contains("\\") ||
+            f.name.contains("/") || f.name.contains("\r") || f.name.contains("\n") { fail .Malformed }
+        let mime = f.mime.split("/")
+        if mime.len() != 2 || !valid_segment(mime[0]) || !valid_segment(mime[1].replace("+", "")) { fail .Malformed }
+        out.push_str("--$boundary\r\nContent-Disposition: form-data; name=\"files[$i]\"; filename=\"${f.name}\"\r\n")
+        out.push_str("Content-Type: ${f.mime}\r\n\r\n")
+        out.push_bytes(f.bytes)
+        out.push_str("\r\n")
+    }
+    out.push_str("--$boundary--\r\n")
+    headers.set("Content-Type", "multipart/form-data; boundary=$boundary") ?? fail Error.Malformed
+    .Bytes { data: out.into_vec() }
+}
+
+priv fn audit_allowed(key: str) -> bool {
+    match key {
+        "Post /channels/:id/webhooks" | "Post /channels/:id/messages/bulk-delete" |
+        "Delete /channels/:id/messages/:id" | "Post /channels/:id/threads" | "Post /channels/:id/messages/:id/threads" | "Patch /channels/:id" |
+        "Put /channels/:id/messages/pins/:id" | "Delete /channels/:id/messages/pins/:id" |
+        "Put /guilds/:id/members/:id/roles/:id" | "Delete /guilds/:id/members/:id/roles/:id" |
+        "Post /guilds/:id/scheduled-events" | "Patch /guilds/:id/scheduled-events/:id" |
+        "Delete /guilds/:id/scheduled-events/:id" => true
+        _ => false
+    }
+}
+
+priv fn prepare(r: Rest, req: Request, target: Route, bot: bool) -> http.ClientRequest
+    needs { std.sys.Random } fails { Error }
+{
+    let headers = http.ClientHeaders.new()
+    headers.set("User-Agent", "DiscordBot (https://discord.com/users/${r.config.application.text()}, 1.0)") ?? fail Error.Malformed
+    if bot {
+        headers.set("Authorization", "Bot ${r.config.token.expose()}") ?? fail Error.Malformed
+    }
+    if !req.reason.is_empty() {
+        if !audit_allowed(target.key) { fail .Malformed }
+        let encoded = ""
+        for c in req.reason.chars() {
+            let letter = ""
+            std.text.push_char(mut letter,c)
+            let before = encoded.len()
+            std.enc.push_percent(mut encoded,letter,.Component)
+            if encoded.len() > 512 {
+                encoded = encoded[..before].clone()
+                break
+            }
+        }
+        headers.set("X-Audit-Log-Reason", encoded) ?? fail Error.Malformed
+    }
+    let create = target.key == "Post /channels/:id/messages"
+    if req.repeat == .Nonce && !create { fail .Malformed }
+    let message = create || target.key == "Patch /channels/:id/messages/:id" ||
+        (req.path.starts_with("/webhooks/") && (req.method == .Post || req.method == .Patch))
+    if bot && (req.method == .Post || req.method == .Patch) && !message {
+        match target.key {
+            "Post /applications/:id/guilds/:id/commands" => (),
+            "Post /channels/:id/threads" | "Post /channels/:id/messages/:id/threads" => {
+                let thread = json<std.json.Value>(req.body)?
+                if thread.get_view("message").is_some() { fail .Malformed }
+            }
+            "Post /channels/:id/webhooks" | "Post /channels/:id/messages/bulk-delete" |
+            "Patch /channels/:id" | "Post /users/@me/channels" |
+            "Post /guilds/:id/scheduled-events" | "Patch /guilds/:id/scheduled-events/:id" => ()
+            _ => fail Error.Malformed
+        }
+    }
+    if !message && !req.files.is_empty() { fail .Malformed }
+    if req.body.len() > 8 * 1024 * 1024 || req.files.len() > 10 { fail .TooLong }
+    let data = if message { message_body(req, false)? } else { req.body.clone() }
+    let body: http.ClientBody = if !req.files.is_empty() { multipart(req, data, mut headers)? }
+        else if data.is_empty() { .Empty }
+        else { .Json { data } }
+    let method: http.Method = match req.method {
+        .Get => .Get, .Post => .Post, .Put => .Put, .Patch => .Patch, .Delete => .Delete
+    }
+    let origin = if r.loopback is .Some(port) { "http://127.0.0.1:$port" } else { "https://discord.com" }
+    http.ClientRequest { method, url: "$origin/api/v10${req.path}", headers, body }
+}

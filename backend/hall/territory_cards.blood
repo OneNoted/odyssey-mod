@@ -1,0 +1,97 @@
+namespace hall
+
+priv struct TerritoryCard {
+    title: str, description: str, link: str, label: str, color: u32,
+    controls: str = "[]", mention: str = "", file: Option<discord.File> = .None,
+}
+
+priv fn map_url(name: str) -> str {
+    let url = "https://map.seqwawa.com/?territory="
+    std.url.encode_component(mut url,name)
+    url
+}
+
+priv fn territory_label(ffa: bool, area: str) -> str {
+    let label = if ffa { "🌸 FFA" } else { "🛡️ Non-FFA" }
+    if !area.is_empty() { label.push("  ·  $area") }
+    label
+}
+
+priv fn territory_body(card: TerritoryCard, attach: bool) -> str {
+    let mentions = if card.mention.is_empty() { "\"allowed_mentions\":$NO_PINGS" }
+        else { "\"content\":\"<@&${card.mention}>\",\"allowed_mentions\":{\"parse\":[],\"roles\":[\"${card.mention}\"]}" }
+    let picture = if attach { ",\"image\":{\"url\":\"attachment://territory.png\"}" } else { "" }
+    """
+    {$mentions,"components":${card.controls},"embeds":[{"title":${std.json.encode(card.title)},
+    "description":${std.json.encode(card.description)},"url":${std.json.encode(card.link)},"color":${card.color},
+    "author":{"name":${std.json.encode(card.label)}}$picture}]}
+    """
+}
+
+priv fn territory_post(card: TerritoryCard) -> BotMessage {
+    let text = territory_body(card,false)
+    let .Some(image) = card.file else { return BotMessage { body: text } }
+    BotMessage { body: territory_body(card,true), without_files: text, files: [image.clone()] }
+}
+
+priv fn territory_text(text: str) -> str {
+    let out = ""
+    for c in text.chars() {
+        if (c >= 33 && c <= 47) || (c >= 58 && c <= 64) || (c >= 91 && c <= 96) || (c >= 123 && c <= 126) { out.push("\\") }
+        std.text.push_char(mut out,c)
+    }
+    out
+}
+
+priv fn side(data: std.json.Value, which: str) -> str {
+    let title = string(data,"${which}_guild_name")
+    if title.is_empty() { return "Unclaimed" }
+    let tag = string(data,"${which}_guild_prefix")
+    let total = number(data,"${which}_guild_territories")
+    let suffix = if field(data,"${which}_hq").as_bool() ?? false { " **HQ**" } else { "" }
+    "${territory_text(title)} [${territory_text(tag)}] ($total)$suffix"
+}
+
+priv fn held(seconds: u64) -> str {
+    let parts: Vec<str> = []
+    for (n,unit) in [(seconds/86400,"d"),(seconds/3600%24,"h"),(seconds/60%60,"m"),(seconds%60,"s")] {
+        if n != 0 { parts.push("$n$unit") }
+    }
+    if parts.is_empty() { "<1s" } else { std.text.join(parts," ") }
+}
+
+priv fn capture_proof(data: std.json.Value) -> EmbedProof {
+    let name = string(data,"territory")
+    let previous = string(data,"previous_guild_prefix")
+    let current = string(data,"current_guild_prefix")
+    let hq = field(data,"previous_hq").as_bool() ?? false
+    let change = string(data,"change")
+    let title = match change {
+        "loss" => if hq { "$previous lost their HQ at $name" } else { "$previous lost $name" },
+        _ if hq => "$current took $previous HQ at $name",
+        "transfer" => "$current took $name from $previous",
+        _ => "$current gained $name",
+    }
+    let action = if change == "loss" { "Lost" } else if change == "gain" { "Gained" } else { "Transferred" }
+    let owners = "${side(data,"previous")} → ${side(data,"current")}"
+    let stamp = number(data,"stamp")
+    let timing = "$action at <t:$stamp:S>"
+    if change == "loss" && field(data,"duration").as_u64() is .Some(seconds) { timing.push(" · Held for ${held(seconds)}") }
+    EmbedProof { title, description: "$owners\n$timing", legacy: "$owners\nAcquired <t:$stamp:f>" }
+}
+
+priv fn capture_card(job: BotJob, ffa: bool, mention: str, maps: bool, dir: str) -> BotMessage needs { std.sys.Fs } fails { pg.Error } {
+    let data = std.json.Value.parse(job.data) ?? fail .Codec("capture")
+    let proof = job.embed ?? fail pg.Error.Codec("capture")
+    let change = string(data,"change")
+    let color: u32 = match change { "gain" => 0x57f287, "transfer" => 0x5865f2, _ => if ffa { 0xf5b952 } else { 0xed4245 } }
+    let hq = (field(data,"previous_hq").as_bool() ?? false) || (change != "loss" && (field(data,"current_hq").as_bool() ?? false))
+    let card = TerritoryCard { title: proof.title.clone(), description: proof.description.clone(), color,
+        label: territory_label(ffa,""), link: map_url(string(data,"territory")), mention: mention.clone() }
+    let viewport: Option<Section> = try std.json.decode<Section>(field(data,"map_section").encode())
+    if viewport is .Some(map) && valid_bounds(map.focus.bounds) {
+        card.label = territory_label(ffa,area_name(map.focus.bounds))
+        if maps { card.file = territory_png(map,color,hq,dir) }
+    }
+    territory_post(card)
+}

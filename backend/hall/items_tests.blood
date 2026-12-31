@@ -1,0 +1,97 @@
+namespace hall;
+
+priv const PNG: str = "iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAYAAABytg0kAAAADklEQVR4nGP4DwUMMAYAj4IP8TylVlEAAAAASUVORK5CYII="
+
+priv fn preview(id: str, text: str, item: Item) -> Client {
+    .GuildObservation { v: 2, id: id.clone(), author_username: "Quartz", content: text.clone(), item_shares: [item.clone()] }
+}
+
+@tag("postgres")
+test "late valid preview wins over invalid PNG and keeps its provenance after redaction" {
+    provide { crypto.Unaudited, std.sys.Host, tls.Disabled, Fake } {
+        let (db, _) = test_database(fixture)?
+        defer { db.close() }
+        let h = sample()
+        h.peers[1].version = "test-2"
+        let item = Item { kind: "wynntils", encoded: "󰀁", name: "Sample", color: 43, png: .Some("bad") }
+        observe(mut db,mut h,0,preview(FIRST,"buy 󰀁",item))?
+        assert scalar(mut db,"SELECT item_image_sources FROM bridge_events")? == "[null]"
+        item.png = .Some(PNG)
+        observe(mut db,mut h,1,preview(SECOND,"buy 󰀁",item))?
+        assert scalar(mut db,"SELECT item_shares->0->>'png' FROM bridge_events")? == PNG
+        assert scalar(mut db,"SELECT item_image_sources->0->>'reporter' FROM bridge_events")? == SECOND
+        assert scalar(mut db,"SELECT client_version FROM bridge_event_observers WHERE reporter_minecraft_uuid=$1",[SECOND])? == "test-2"
+        let before = scalar(mut db,"SELECT xmin::text FROM bridge_events")?
+        observe(mut db,mut h,2,preview(THIRD,"buy 󰀁",item))?
+        assert scalar(mut db,"SELECT xmin::text FROM bridge_events")? == before
+        let _ = rows(mut db,"UPDATE bridge_events SET retry_at=now()")?
+        deliver(mut db,h)?
+        assert Control.posts()[0].text == "buy [Sample]"
+        assert Control.posts()[0].items[0].png.is_some()
+        assert scalar(mut db,"SELECT item_shares->0->>'png' FROM bridge_events")?.is_empty()
+        let _ = rows(mut db,"UPDATE bridge_events SET accepted_at=now()-interval '24 hours'")?
+        retain(mut db)?
+        assert scalar(mut db,"SELECT item_shares FROM bridge_events")? == "[]"
+        assert scalar(mut db,"SELECT item_image_sources->0->>'client_version' FROM bridge_events")? == "test-2"
+    }
+}
+
+@tag("postgres")
+test "native items normalize with chat and unknown preview syntax leaves text intact" {
+    provide { crypto.Unaudited, std.sys.Host, tls.Disabled, Fake } {
+        let (db, _) = test_database(fixture)?
+        defer { db.close() }
+        let h = sample()
+        let item = Item { kind: "wynncraft", encoded: "[Épee]", name: "Épée", color: 2 }
+        observe(mut db,mut h,0,preview(FIRST,"buy [Épee]",item))?
+        assert claim(mut db,h)?.is_none()
+        assert scalar(mut db,"SELECT body FROM bridge_events")? == "buy [Épee]"
+        assert scalar(mut db,"SELECT item_shares->0->>'encoded' FROM bridge_events")? == "[Épee]"
+        let _ = rows(mut db,"UPDATE bridge_events SET retry_at=now()")?
+        deliver(mut db,h)?
+        assert Control.posts()[0].text == "buy [Épee]"
+        item.kind = "wynntils"
+        item.encoded = "󰀁 'Future'"
+        observe(mut db,mut h,0,preview(SECOND,"see 󰀁 'Future'",item))?
+        assert outcome(h,FIRST,SECOND).contains("accepted")
+        assert scalar(mut db,"SELECT item_shares FROM bridge_events WHERE body LIKE 'see %'")? == "[]"
+    }
+}
+
+@tag("postgres")
+test "encoded and bracketed items leave time for a witness with a preview" {
+    provide { crypto.Unaudited, std.sys.Host, tls.Disabled } {
+        let (db, _) = test_database(fixture)?
+        defer { db.close() }
+        for item in [Item { kind: "wynntils", encoded: "󰀁", name: "Sample", color: 43 },
+                     Item { kind: "wynncraft", encoded: "[Sample]", name: "Sample", color: 42 }] {
+            let h = sample()
+            observe(mut db,mut h,0,report(FIRST,item.encoded))?
+            assert claim(mut db,h)?.is_none()
+            observe(mut db,mut h,1,preview(SECOND,item.encoded,item))?
+            assert scalar(mut db,"SELECT item_shares->0->>'name' FROM bridge_events")? == "Sample"
+            let _ = rows(mut db,"DELETE FROM bridge_events")?
+        }
+    }
+}
+
+@tag("postgres")
+test "a second item can gain its own preview after the first image arrives" {
+    provide { crypto.Unaudited, std.sys.Host, tls.Disabled, Fake } {
+        let (db, _) = test_database(fixture)?
+        defer { db.close() }
+        let h = sample()
+        let left = Item { kind: "wynntils", encoded: "󰀁", name: "Shield", color: 43, png: .Some(PNG) }
+        let right = Item { kind: "wynntils", encoded: "󰀂", name: "Bow", color: 51, png: .None }
+        observe(mut db,mut h,0,.GuildObservation { v: 2, id: FIRST, author_username: "Quartz", content: "buy 󰀁 󰀂", item_shares: [left.clone(),right.clone()] })?
+        left.png = .None
+        right.png = .Some(PNG)
+        observe(mut db,mut h,1,.GuildObservation { v: 2, id: SECOND, author_username: "Quartz", content: "buy 󰀁 󰀂", item_shares: [left,right] })?
+        assert scalar(mut db,"SELECT item_image_sources->0->>'reporter' FROM bridge_events")? == FIRST
+        assert scalar(mut db,"SELECT item_image_sources->1->>'reporter' FROM bridge_events")? == SECOND
+        let _ = rows(mut db,"UPDATE bridge_events SET retry_at=now()")?
+        deliver(mut db,h)?
+        let items = Control.posts()[0].items
+        assert items.len()==2 && items[0].png.is_some() && items[1].png.is_some()
+    }
+}

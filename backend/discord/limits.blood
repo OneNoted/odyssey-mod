@@ -1,0 +1,113 @@
+namespace discord
+
+priv struct Route {
+    priv key: str
+    priv major: str
+    priv interaction: bool
+}
+
+priv fn route(method: Method, path: str, interaction: bool) -> Route fails { Error } {
+    if path.contains("#") || path.contains("\r") || path.contains("\n") || path.len() > 4096 {
+        fail .Malformed
+    }
+    let parts = path.split("?")[0].split("/")
+    if parts.len() < 2 || !parts[0].is_empty() { fail .Malformed }
+    let major = ""
+    if parts.len() >= 5 && parts[1] == "applications" && parts[3] == "guilds" {
+        major = "guilds/${Id.from_str(parts[4])?.text()}"
+    }
+    if parts[1] == "guilds" || parts[1] == "channels" || parts[1] == "webhooks" {
+        if parts.len() < 3 { fail .Malformed }
+        major = "${parts[1]}/${Id.from_str(parts[2])?.text()}"
+    }
+    if interaction {
+        if parts.len() < 4 { fail .Malformed }
+        major = "${parts[1]}/${parts[2]}/${parts[3]}"
+    }
+    for i in 1..parts.len() {
+        let p = parts[i]
+        if method != .Get && !valid_segment(p) && p != "@me" && p != "@original" { fail .Malformed }
+        if p.is_empty() || p == ".." || p == "." || p.contains("\\") { fail .Malformed }
+        if (i == 3 && (parts[1] == "webhooks" || parts[1] == "interactions")) ||
+            (i == 6 && parts[5] == "reactions") || (std.num.parse_u64(p) ?? 0) > 0 {
+            parts[i] = ":id"
+        }
+    }
+    let verb = match method {
+        .Get => "Get", .Post => "Post", .Patch => "Patch", .Put => "Put", .Delete => "Delete"
+    }
+    Route { key: "$verb ${std.text.join(parts, "/")}", major, interaction }
+}
+
+@derive(Copy)
+priv struct Bucket { priv left: u64, priv reset: u64 }
+
+priv struct Limits {
+    priv busy: Set<str> = Set.new()
+    priv names: Map<str, str> = Map.new()
+    priv buckets: Map<str, Bucket> = Map.new()
+    priv global_until: u64 = 0
+    priv starts: Vec<u64> = []
+    priv invalid: Vec<u64> = []
+    priv unauthorized: bool = false
+    priv dead: Set<str> = Set.new()
+}
+
+priv fn bucket_key(l: Limits, r: Route) -> str {
+    let name = l.names.get(r.key) ?? r.key.clone()
+    "$name/${r.major}"
+}
+
+priv fn reserve(mut l: Limits, r: Route, now: u64) -> u64 {
+    l.invalid.retain { until => until > now }
+    if l.invalid.len() >= 9999 { return l.invalid[0] - now }
+    if !r.interaction {
+        if now < l.global_until { return l.global_until - now }
+        l.starts.retain { until => until > now }
+        if l.starts.len() >= 50 { return l.starts[0] - now }
+    }
+    let key = bucket_key(l, r)
+    if l.buckets.lookup(key) is .Some(b) && b.reset > now {
+        if b.left == 0 { return b.reset - now }
+        l.buckets.insert(key, Bucket { left: b.left - 1, reset: b.reset })
+    }
+    if !r.interaction { l.starts.push(now + 1000 * MS) }
+    0
+}
+
+priv fn seconds(text: str, fallback: u64) -> u64 {
+    let n = std.num.parse_f64(text) ?? return fallback
+    if !(n >= 0.0 && n <= 86400.0) { return fallback }
+    (n * 1000.0).ceil().to_u64()
+}
+
+priv fn observe(mut l: Limits, r: Route, res: http.ClientResponse, now: u64) -> u64 {
+    let h = res.headers
+    let scope = h.get("X-RateLimit-Scope") ?? ""
+    if res.status == 401 || res.status == 403 || (res.status == 429 && scope != "shared") {
+        l.invalid.push(now + 600_000 * MS)
+    }
+    if h.get("X-RateLimit-Bucket") is .Some(name) { l.names.insert(r.key.clone(), name.clone()) }
+    let key = bucket_key(l, r)
+    if l.buckets.len() > 512 { l.buckets.retain { _, b => b.reset > now } }
+    let limit = std.num.parse_u64(h.get("X-RateLimit-Limit") ?? "") ?? std.u64.MAX
+    let left = std.num.min(limit, std.num.parse_u64(h.get("X-RateLimit-Remaining") ?? "") ?? limit)
+    if l.buckets.lookup(key) is .Some(active) && active.reset > now {
+        left = std.num.min(left, active.left)
+    }
+    let reset = seconds(h.get("X-RateLimit-Reset-After") ?? "", if left == 0 { 1000 } else { 0 })
+    if reset > 0 {
+        l.buckets.insert(key.clone(), Bucket { left, reset: now + reset * MS })
+    }
+    if res.status != 429 { return 0 }
+    let d = std.json.Value.parse_bytes(res.body) ?? std.json.Value.Null
+    let header = seconds(h.get("Retry-After") ?? "", 1000)
+    let delay = std.num.max(1, seconds(field(d, "retry_after").encode(), header))
+    let until = now + delay * MS
+    if scope == "global" || (h.get("X-RateLimit-Global") ?? "") == "true" ||
+        (field(d, "global").as_bool() ?? false) {
+        l.global_until = std.num.max(l.global_until, until)
+    }
+    l.buckets.insert(key, Bucket { left: 0, reset: std.num.max(until, now + reset * MS) })
+    delay
+}

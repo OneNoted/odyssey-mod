@@ -1,0 +1,292 @@
+namespace hall
+
+priv fn forget_service(mut db: pg.Conn) -> Service
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error, std.sys.IoError, Malformed } {
+    let path = if std.sys.Fs.exists("hall/baseline.sql")? { "hall/baseline.sql" } else { "baseline.sql" }
+    let svc = sandbox_service()?
+    svc.config.lab = .Some(1)
+    svc.config.features = features("progression,guests,applications,audit,prune")?
+    svc.config.progression = settings<Branding>("../branding.toml")?.progression
+    let _ = db.simple_query("SET search_path=pg_temp")?
+    let _ = db.simple_query(std.sys.Fs.read_text(path)?)?
+    assert baseline_layout(mut db)?
+    let book = install_book(mut db,svc.config)?
+    apply_book(mut svc,move book)
+    let _ = db.simple_query("""
+        INSERT INTO identity_links VALUES ('1','$FIRST','Quartz'),('2','$THIRD','Basalt');
+        INSERT INTO minecraft_sessions(token_hash,minecraft_uuid,expires_at) VALUES(sha256('old'),'$FIRST',now()+interval '1 hour');
+        """)?
+    install_accounts(mut db,"pg_temp")?
+    let _ = db.simple_query("""
+        INSERT INTO accounts VALUES('$SECOND','1','Gneiss',false);
+        INSERT INTO room_tokens(token_hash,minecraft_uuid) VALUES(sha256('1'),'$FIRST'),(sha256('2'),'$SECOND'),(sha256('3'),'$THIRD');
+        INSERT INTO ledger(guild,person,key,day,kind,reason,version,xp,coins)
+          VALUES('60','1','a',current_date,'raid','Raid',1,220,40),('60','2','b',current_date,'raid','Raid',1,10,10);
+        INSERT INTO ledger(guild,person,key,day,kind,reason,version,xp,coins,reverses,actor)
+          VALUES('60','1','c',current_date,'undo','Correction',1,-220,-40,1,'2'),
+                ('60','2','d',current_date,'undo','Correction',1,-10,-10,2,'1');
+        """)?
+    svc
+}
+
+@tag("postgres")
+test "Forget requires two private confirmations, signs out every account and lets the player start again tomorrow" {
+    provide { crypto.Unaudited, std.sys.Host, tls.Disabled } {
+        let (db, svc) = test_database(forget_service)?
+        defer { db.close() }
+        svc.hall.peers[0].v3 = true
+        room_frame(mut db,mut svc,0,HI3)?
+        let prompt = command(mut db,mut svc,"unlink")? ?? fail NotFound {}
+        assert prompt.body.contains("Unlink and delete my data")
+        let controls = array(field(array(field(std.json.Value.parse(prompt.body)?,"components"))[0],"components"))
+        let erase = string(controls[1],"custom_id")
+        assert command(mut db,mut svc,"","2",erase)?.is_none()
+        let next = command(mut db,mut svc,"","1",erase)? ?? fail NotFound {}
+        assert next.body.contains("shards") && next.body.contains("24 hours") && next.body.contains("Nothing on Discord")
+        assert (command(mut db,mut svc,"","1",string(controls[0],"custom_id"))? ?? fail NotFound {}).body.contains("expired")
+        assert v3_session(mut db,hash("1"))?.is_some()
+        let id = between(next.body,"\"custom_id\":\"","\"")
+        assert command(mut db,mut svc,"","2",id)?.is_none()
+        let _ = db.simple_query("""
+            CREATE FUNCTION pg_temp.deadlock() RETURNS trigger LANGUAGE plpgsql AS '
+                BEGIN RAISE EXCEPTION USING ERRCODE = ''40P01''; END';
+            CREATE TRIGGER deadlock BEFORE INSERT ON link_pause FOR EACH ROW EXECUTE FUNCTION pg_temp.deadlock()
+            """)?
+        assert (command(mut db,mut svc,"","1",id)? ?? fail NotFound {}).body.contains("Please try again in a moment.")
+        assert v3_session(mut db,hash("1"))?.is_some()
+        assert scalar(mut db,"SELECT count(*) FROM ledger")?=="4"
+        let _ = db.simple_query("DROP TRIGGER deadlock ON link_pause")?
+        assert (command(mut db,mut svc,"","1",id)? ?? fail NotFound {}).body.contains("data is deleted")
+        assert (command(mut db,mut svc,"","1",id)? ?? fail NotFound {}).body.contains("expired")
+        assert svc.hall.peers[0].close==4401
+        svc.hall.roster.until = 0
+        let server = std.sys.Net.listen(svc.config.bind,std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move server)
+        let client = std.sys.Net.connect(std.sys.SocketAddr.localhost(std.sys.Net.local_port(server)?),.None)?
+        defer std.sys.Net.close_quiet(move client)
+        let fd = std.sys.Net.accept_nonblocking(server)?
+        defer std.sys.Net.close_quiet(move fd)
+        let socket = Socket { number: 1, ip: "127.0.0.1", active_at: tick(), ping_at: tick()+20000, upgraded: true, peer: 0 }
+        let _ = step(mut db,mut svc,mut socket,fd)?
+        let received = std.bytes.Bytes.new()
+        std.sys.Net.set_nonblocking(client,true)?
+        let frame = next_server(client,mut received)?
+        assert string(std.json.Value.parse(std.bytes.to_str(frame.payload)?)?,"state")=="unlinked"
+        assert next_server(client,mut received)?.opcode==8
+        for key in ["1","2","old"] { assert v3_session(mut db,hash(key))?.is_none() }
+        assert v3_session(mut db,hash("3"))?.is_some()
+        let wait = command(mut db,mut svc,"link")? ?? fail NotFound {}
+        assert wait.body.contains(":R>") && wait.body.contains(":F>") && !wait.body.contains("url")
+        assert scalar(mut db,"SELECT count(*) FROM link_attempts")?=="0"
+        let _ = db.simple_query("UPDATE link_pause SET expires=now()")?
+        assert (command(mut db,mut svc,"link")? ?? fail NotFound {}).body.contains("url")
+        let fresh = selection(mut db,"1",FIRST)?
+        assert link_account(mut db,fresh)?==200
+        assert scalar(mut db,"SELECT count(*) FROM profile WHERE person='1'")?=="0"
+        assert scalar(mut db,"SELECT count(*) FROM ledger")?=="2"
+        assert (try db.simple_query("DELETE FROM ledger")).is_err()
+        assert (try db.simple_query("UPDATE ledger SET xp=5")).is_err()
+    }
+}
+
+@tag("postgres")
+test "Deletion rolls back as a unit and keeps shared decisions, other people and anonymous activity" {
+    provide { crypto.Unaudited, std.sys.Host, tls.Disabled } {
+        let (db, svc) = test_database(forget_service)?
+        defer { db.close() }
+        let secret = (sandbox_links()?).oauth.secret
+        let _ = db.simple_query("""
+            INSERT INTO application_forms(track,version,definition) VALUES('one',1,'{}');
+            INSERT INTO applications(id,track,form_version,discord_user_id,state,minecraft_username,member_display_name)
+              VALUES('$FIRST','one',1,'1','draft','Quartz','Red'),('$SECOND','one',1,'2','declined','Basalt','Blue'),
+                ('$THIRD','one',1,'3','submitted',NULL,NULL);
+            INSERT INTO application_answers VALUES('$FIRST','ign','"Quartz"'),('$SECOND','ign','"Basalt"');
+            INSERT INTO application_events(application_id,kind,actor_id,data)
+              VALUES('$FIRST','submitted','1','{"answers":{"ign":"Quartz"},"changes":{"ign":"Red"}}');
+            INSERT INTO application_votes(application_id,voter_id,vote)
+              VALUES('$FIRST','2','up'),('$SECOND','1','up'),('$THIRD','1','down'),('$THIRD','2','up');
+            INSERT INTO guest_passes(person,officer,reason,expires) VALUES('1','2','visit',now());
+            INSERT INTO room_visits VALUES('1',now(),1,now());
+            INSERT INTO card(guild,person,day,slot,version,kind,goal,label,icon,pay) VALUES('60','1',current_date,1,1,'raid',1,'Raid','r',1);
+            INSERT INTO counter VALUES('60','$SECOND','$HOME',1,'raid',20,now());
+            INSERT INTO gain(guild,account,home,joined,person,kind,amount,since,seen)
+              VALUES('60','$SECOND','$HOME',1,'1','raid',2,now()-interval '2 minutes',now());
+            INSERT INTO guild_activity(event_id,guild_uuid,accepted_at,event,confidence,actor_minecraft_uuid,actor_minecraft_name,actor_wynn_rank)
+              VALUES('$FIRST','$HOME',now(),'{"type":"member_kicked","actor":"Quartz","player":"Basalt"}','corroborated','$FIRST','Quartz','VIP');
+            INSERT INTO bridge_events(event_id,source,origin_guild_uuid,author_minecraft_uuid,canonical_minecraft_name,wynn_rank,
+              normalized_body_hash,body,confidence,delivery_state,guild_event)
+              SELECT event_id,'guild_event',guild_uuid,actor_minecraft_uuid,actor_minecraft_name,actor_wynn_rank,
+                sha256('chat'),'Quartz',confidence,'pending',event FROM guild_activity;
+            INSERT INTO bridge_event_observers VALUES('$FIRST','$SECOND','$SECOND'),('$FIRST','$THIRD','$THIRD');
+            INSERT INTO room_messages(id,sent,data,speaker,quoted,post)
+              VALUES('$FIRST',now(),'{"chat":{"from":"1"}}','1',NULL,NULL),
+              ('$SECOND',now(),'{"chat":{"from":"2","reply":{"from":"1","text":"old"}},"users":["1","3"]}','2','$FIRST','{"allowed_users":["1","3"]}');
+            INSERT INTO room_requests VALUES('${room_request("1",FIRST,"a")}','{"id":"a"}');
+            INSERT INTO audit_message_cache(message_id,channel_id,author_id,author_name,author_is_bot,created_at)
+              VALUES('15','17','1','Quartz',false,now());
+            INSERT INTO audit_log_events(category,event_type,actor_user_id,target_user_id,summary,payload)
+              VALUES('moderation','mute','1','2','Quartz','{"name":"Quartz"}');
+            INSERT INTO audit_pending(fact) VALUES('{"target":"1","message":"16"}');
+            INSERT INTO audit_attachment_cache(attachment_id,message_id,channel_id,filename,size_bytes,data)
+              VALUES('80','15','17','one',1,'x'),('81','16','17','two',1,'x');
+            INSERT INTO event(guild,creator,interaction,channel,version,template,label,icon,kind,starts,ends,settle,pay)
+              VALUES('60','1','80','17',1,'raid','Raid','r','raid',now(),now()+interval '1 hour',now()+interval '2 hours',1);
+            INSERT INTO event_person(event,person) VALUES(1,'1'),(1,'2');
+            INSERT INTO receipt VALUES('60','1','1','ok');
+            INSERT INTO account_moves(old_owner,new_owner,account,name) VALUES('1','2','$THIRD','Basalt');
+            ALTER TABLE link_pause ADD CONSTRAINT stop CHECK(false);
+            """)?
+        assert !forget(mut db,"pg_temp","1",secret,svc.hall.roster)?
+        let _ = db.simple_query("UPDATE applications SET state='declined',decision='reject',decline_note='Staff note' WHERE discord_user_id='1'")?
+        assert (try forget(mut db,"pg_temp","1",secret,svc.hall.roster)).is_err()
+        assert scalar(mut db,"SELECT count(*) FROM ledger")?=="4"
+        assert scalar(mut db,"SELECT count(*) FROM application_answers")?=="2"
+        assert scalar(mut db,"SELECT count(*) FROM accounts")?=="3"
+        let _ = db.simple_query("ALTER TABLE link_pause DROP CONSTRAINT stop")?
+        for _ in 0..2 { assert forget(mut db,"pg_temp","1",secret,svc.hall.roster)? }
+        assert scalar(mut db,"SELECT count(*) FROM audit_log_events WHERE event_type='data_deleted' AND actor_user_id IS NULL AND target_user_id IS NULL")?=="1"
+        assert scalar(mut db,"SELECT count(*) FROM ledger WHERE person='2' AND actor IS NULL")?=="2"
+        assert scalar(mut db,"SELECT actor_user_id='1' AND target_user_id='2' AND payload->>'name'='Quartz' FROM audit_log_events WHERE event_type='mute'")?=="t"
+        assert scalar(mut db,"SELECT person FROM event_person")?=="2"
+        assert scalar(mut db,"SELECT minecraft_uuid FROM accounts")?==THIRD
+        assert scalar(mut db,"SELECT count(*) FROM audit_attachment_cache")?=="2"
+        assert scalar(mut db,"SELECT author_id FROM audit_message_cache")?=="1"
+        assert scalar(mut db,"SELECT fact->>'target' FROM audit_pending")?=="1"
+        for table in ["account_moves","receipt","counter","gain","card","room_visits","guest_passes","room_requests","minecraft_sessions"] {
+            assert scalar(mut db,"SELECT count(*) FROM $table")?=="0"
+        }
+        assert scalar(mut db,"SELECT value#>>'{}' FROM application_answers")?=="Basalt"
+        assert scalar(mut db,"SELECT actor_id IS NULL AND data='{}' FROM application_events")?=="t"
+        assert anonymous_id(scalar(mut db,"SELECT discord_user_id FROM applications WHERE minecraft_username IS NULL AND member_display_name IS NULL AND decision='reject' AND decline_note='Staff note'")?)
+        assert anonymous_id(scalar(mut db,"SELECT voter_id FROM application_votes WHERE application_id='$SECOND'")?)
+        assert scalar(mut db,"SELECT count(*) FROM application_votes")?=="3"
+        assert scalar(mut db,"SELECT revision FROM applications WHERE id='$THIRD'")?=="2"
+        assert scalar(mut db,"SELECT actor_minecraft_uuid IS NULL AND event->>'actor'='[deleted]' AND event->>'player'='Basalt' FROM guild_activity")?=="t"
+        assert scalar(mut db,"SELECT author_minecraft_uuid IS NULL AND body IS NULL AND guild_event->>'actor'='[deleted]' FROM bridge_events")?=="t"
+        assert scalar(mut db,"SELECT reporter_minecraft_uuid FROM bridge_event_observers")?==THIRD
+        assert scalar(mut db,"SELECT quoted IS NULL AND data#>'{chat,reply}' IS NULL AND data->'users'='[\"3\"]' AND post->'allowed_users'='[\"3\"]' FROM room_messages")?=="t"
+    }
+}
+
+@tag("postgres")
+test "A roster match, server departure or operator can close a stuck offer during deletion" {
+    provide { crypto.Unaudited, std.sys.Host, tls.Disabled } {
+        let (db, svc) = test_database(forget_service)?
+        defer { db.close() }
+        let secret = (sandbox_links()?).oauth.secret
+        let _ = db.simple_query("""
+            INSERT INTO application_forms(track,version,definition) VALUES('one',1,'{}');
+            INSERT INTO applications(track,form_version,discord_user_id,state,minecraft_uuid,member_left,lane)
+              VALUES('one',1,'1','accepted','$FIRST',false,NULL),('one',1,'2','invited',NULL,true,NULL),
+                    ('one',1,'3','queued',NULL,true,'priority');
+            """)?
+        assert !forget(mut db,"pg_temp","1",secret,Roster {})?
+        assert forget(mut db,"pg_temp","1",secret,svc.hall.roster)?
+        assert forget(mut db,"pg_temp","2",secret,Roster {})?
+        assert !forget(mut db,"pg_temp","3",secret,Roster {})?
+        assert forget(mut db,"pg_temp","3",secret,Roster {},.Some([]))?
+        assert scalar(mut db,"SELECT count(*) FROM applications WHERE state='withdrawn' AND lane IS NULL")?=="3"
+    }
+}
+
+@tag("postgres")
+test "A former member can still delete their progress and an operator can supply unlinked UUIDs" {
+    provide { crypto.Unaudited, std.sys.Host, tls.Disabled } {
+        let (db, svc) = test_database(forget_service)?
+        defer { db.close() }
+        let secret = (sandbox_links()?).oauth.secret
+        let _ = db.simple_query("INSERT INTO counter VALUES('60','$SECOND','$HOME',1,'raid',20,now())")?
+        assert unlink(mut db,"1")?
+        let prompt = command(mut db,mut svc,"unlink")? ?? fail NotFound {}
+        let erase = string(array(field(array(field(std.json.Value.parse(prompt.body)?,"components"))[0],"components"))[1],"custom_id")
+        let next = command(mut db,mut svc,"","1",erase)? ?? fail NotFound {}
+        let id = between(next.body,"\"custom_id\":\"","\"")
+        assert (command(mut db,mut svc,"","1",id)? ?? fail NotFound {}).body.contains("data is deleted")
+        assert scalar(mut db,"SELECT count(*) FROM ledger WHERE person='1'")?=="0"
+        assert !forget(mut db,"pg_temp","1",secret,Roster {},.Some([SECOND,THIRD]))?
+        assert scalar(mut db,"SELECT count(*) FROM counter")?=="1"
+        assert forget(mut db,"pg_temp","1",secret,Roster {},.Some([FIRST,SECOND]))?
+        assert scalar(mut db,"SELECT count(*) FROM counter")?=="0"
+        assert scalar(mut db,"SELECT count(*) FROM audit_log_events")?=="1"
+    }
+}
+
+priv fn competing_forget(ns: str, port: u16) -> bool
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls, crypto.Crypto } {
+    let db = pg.connect(pg.Config { host: "127.0.0.1", port, user: "hall", database: "postgres", sslmode: .Disable }) ?? return false
+    defer { db.close() }
+    let _ = db.simple_query("SET search_path=$ns; SET lock_timeout='5s'") ?? return false
+    migrate(mut db,"pg_temp") ?? return false
+    install_room(mut db,"pg_temp") ?? return false
+    install_accounts(mut db,"pg_temp") ?? return false
+    forget(mut db,"pg_temp","1",std.Redacted.new("local"),Roster {}) ?? false
+}
+
+@tag("postgres")
+test "A reviewer holding an application can finish updating it before deletion" {
+    provide { crypto.Unaudited, std.sys.Host, tls.Disabled, std.tasks.PoolTasks } {
+        let db = local_database()?
+        defer { db.close() }
+        let ns = scalar(mut db,"SELECT 'test_'||replace(gen_random_uuid()::text,'-','')")?
+        let _ = db.simple_query("CREATE SCHEMA $ns; SET search_path=$ns")?
+        defer { let _ = try db.simple_query("ROLLBACK; DROP SCHEMA $ns CASCADE") }
+        let path = if std.sys.Fs.exists("hall/baseline.sql")? { "hall/baseline.sql" } else { "baseline.sql" }
+        let _ = db.simple_query(std.sys.Fs.read_text(path)?)?
+        let _ = db.simple_query("""
+            INSERT INTO application_forms(track,version,definition) VALUES('one',1,'{}');
+            INSERT INTO applications(track,form_version,discord_user_id,state) VALUES('one',1,'1','submitted');
+            """)?
+        let _ = db.simple_query("BEGIN; SET LOCAL statement_timeout='4s'; SELECT id FROM applications FOR UPDATE")?
+        let port = std.num.parse_u16(std.sys.Env.var("HALL_TEST_PORT") ?? "55481")?
+        scope {
+            let worker = fork { competing_forget(ns,port) }
+            let updated = try db.simple_query("""
+                DO 'BEGIN
+                  WHILE NOT EXISTS (SELECT FROM pg_locks WHERE relation=''applications''::regclass
+                    AND mode=''ExclusiveLock'' AND NOT granted) LOOP
+                    PERFORM pg_sleep(0.005);
+                  END LOOP;
+                END';
+                UPDATE applications SET state='declined',decision='reject';
+                COMMIT
+                """)
+            assert std.tasks.Task.join_ok(move worker)
+            assert updated.is_ok()
+        }
+        assert anonymous_id(scalar(mut db,"SELECT discord_user_id FROM applications WHERE decision='reject'")?)
+    }
+}
+
+@tag("postgres")
+test "deletion removes v3 author names from history, pending posts and unsent chat and quotes" {
+    provide { crypto.Unaudited, std.sys.Host, tls.Disabled } {
+        let (db, svc) = test_database(forget_service)?
+        defer { db.close() }
+        svc.hall.directory.members.insert("1",Member { name: "Violet", roles: ["42"] })
+        for i in [0u64,2u64] {
+            svc.hall.peers[i].v3 = true
+            let _ = v3_welcome(mut db,mut svc,i)?
+        }
+        room_frame(mut db,mut svc,0,r#"{"type":"say","id":"s","text":"original"}"#)?
+        let id = scalar(mut db,"SELECT id FROM room_messages WHERE post IS NOT NULL")?
+        ingest(mut db,mut svc.hall,room(),Incoming { person: "1", location: location("321"), text: "another", sent: std.time.format_rfc3339(std.sys.Clock.wall()) })?
+        room_frame(mut db,mut svc,2,std.json.encode(Request3.Say { id: "r", text: "kept", reply_to: .Some(id) }))?
+        assert scalar(mut db,"SELECT count(*) FROM room_messages WHERE data#>>'{chat,author}'='Violet'")?=="2"
+        let partial = svc.hall.peers[2].clone()
+        partial.tx.consume(10)
+        forget_queued(mut partial,"1")
+        assert partial.tx.is_empty() && partial.close==1013
+        svc.hall.peers[2].people_hash = ""
+        update_people(mut db,mut svc.hall,tick())?
+        assert !svc.hall.peers[2].people_hash.is_empty()
+        let confirm = ask_unlink(mut svc,"1",true)?
+        let button = between(confirm,"\"custom_id\":\"","\"")
+        assert (command(mut db,mut svc,"","1",button)? ?? fail NotFound {}).body.contains("data is deleted")
+        assert scalar(mut db,"SELECT count(*) FROM room_messages")?=="1"
+        assert scalar(mut db,"SELECT quoted IS NULL AND data#>'{chat,reply}' IS NULL AND data::text NOT LIKE '%Violet%' AND post IS NOT NULL AND post::text NOT LIKE '%Quartz%' FROM room_messages")?=="t"
+        assert svc.hall.peers[2].people_hash.is_empty()
+        let queued = v3_out(mut svc.hall.peers[2])?
+        assert queued.len()==2 && string(queued[0],"text")=="kept" && string(queued[1],"type")=="ack"
+        assert field(queued[0],"reply").is_null() && string(queued[0],"author")=="Basalt"
+    }
+}

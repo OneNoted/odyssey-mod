@@ -1,0 +1,8 @@
+{
+  "schemaVersion": 1,
+  "id": "odyssey-play",
+  "version": "0",
+  "environment": "client",
+  "entrypoints": { "fabric-client-gametest": ["odyssey.play.Run"] },
+  "mixins": ["odyssey-play.mixins.json"]
+}

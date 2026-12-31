@@ -1,0 +1,348 @@
+namespace hall
+
+priv fn import_applications(mut db: pg.Conn, mut b: Book) needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+    let source = scalar(mut db,"SELECT document FROM application_settings")?
+    if source.is_empty() { return }
+    b.doc.forms = form_drafts(mut db)?
+    b.doc.applications = .Some(std.json.Value.parse(source) ?? fail .Codec("application settings"))
+    let rev = scalar(mut db,"""
+        UPDATE ${b.space}.settings SET doc=$2::jsonb,rev=rev+1 WHERE guild=$1 AND rev=$3::bigint AND doc IS DISTINCT FROM $2::jsonb RETURNING rev
+        """,[b.guild.clone(),std.json.encode(b.doc),"${b.revision}"])?
+    if !rev.is_empty() { b.revision += 1 }
+}
+
+priv fn export_applications(mut db: pg.Conn, doc: Document, actor: str, summary: str) needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+    let _ = rows(mut db,"""
+        WITH saved AS (
+            UPDATE application_settings SET document=$1::jsonb,revision=revision+1,updated_by=$2,updated_at=now() RETURNING revision
+        )
+        INSERT INTO application_events(kind,actor_id,data)
+        SELECT 'settings_changed',$2,jsonb_build_object('revision',revision,'summary',$3::text) FROM saved
+        RETURNING pg_notify('application_settings_changed',data->>'revision')
+        """,[std.json.encode(doc.applications),actor.clone(),summary.clone()])?
+    let _ = db.simple_query("""
+        UPDATE applications a SET staff_rendered_revision=0 FROM application_settings s
+        WHERE state IN ('submitted','queued') OR (state IN ('accepted','invited') AND roles_applied_at IS NULL
+            AND s.document->'tracks'->a.track->>'role_set_when'='accepted')
+        """)?
+}
+
+priv fn with_key(v: std.json.Value, key: str, encoded: str) -> std.json.Value fails { pg.Error } {
+    let fields = std.json.decode<Map<str,std.json.Value>>(v.encode()) ?? Map.new()
+    fields.insert(key.clone(),std.json.Value.parse(encoded) ?? fail .Codec("setting value"))
+    std.json.Value.parse(std.json.encode(fields)) ?? fail .Codec("settings")
+}
+
+priv struct ApplicationGroup { id: str, title: str, fields: Vec<Setting> }
+
+priv fn app_field(key: str, label: str, kind: Kind, current: std.json.Value, help: str = "", max: u64 = 1, options: Vec<discord.Choice> = []) -> Setting {
+    let initial: Vec<str> = []
+    if current.is_array() { initial = std.json.decode<Vec<str>>(current.encode()) ?? [] }
+    else if !current.is_null() { initial.push(current.as_str() ?? current.encode()) }
+    Setting { key: key.clone(), label: label.clone(), topic: "applications", help: help.clone(), kind, initial, min: 0, max, options: options.clone() }
+}
+
+priv fn app_choices(values: Vec<(str,str)>) -> Vec<discord.Choice> {
+    values.map { pair => discord.Choice { value: pair.0.clone(), label: pair.1.clone() } }
+}
+
+priv fn application_groups(svc: Service, s: std.json.Value, page: str = "") -> Vec<ApplicationGroup> {
+    if !page.is_empty() && !page.starts_with("roles:") && page.contains(":") || page=="reminders" { return rule_groups(svc,s,page) }
+    let tracks = field(s,"tracks")
+    let open: Vec<str> = []
+    let choices: Vec<discord.Choice> = []
+    let sets: Vec<ApplicationGroup> = []
+    for key in svc.config.tracks.keys_view() {
+        let config = tracks.get_view(key) ?? continue
+        let track = svc.config.tracks.get_view(key) ?? continue
+        if field(config,"open").as_bool() ?? false { open.push(key.clone()) }
+        choices.push(discord.Choice { value: key.clone(), label: track.name.clone() })
+        let roles = std.json.Value.Null
+        for set in array(field(s,"role_sets")) { if string(set,"id")==string(config,"role_set") { roles=set.clone() } }
+        let fields: Vec<Setting> = []
+        if !track.prefix.is_empty() { fields.push(app_field("when","Apply when",.Choice,field(config,"role_set_when"),"",1,
+            app_choices([("joined","Joined the guild"),("accepted","Approved for an invite")]))) }
+        fields.push(app_field("add","Give roles",.Roles,field(roles,"add"),"",25))
+        fields.push(app_field("remove","Remove roles",.Roles,field(roles,"remove"),"",25))
+        sets.push(ApplicationGroup { id: "roles:$key", title: "${track.name} roles", fields })
+    }
+    let ch = field(s,"channels")
+    let staff = field(s,"staff_roles")
+    let q = field(s,"queue")
+    let groups: Vec<ApplicationGroup> = [
+        ApplicationGroup { id: "tracks", title: "Applications", fields: [
+            app_field("open","Accept applications for",.Categories,std.json.Value.parse(std.json.encode(open)) ?? .Null,"Clear all to pause new applications.",choices.len(),choices),
+            app_field("level","Combat level hint",.Number,field(s,"combat_level_hint"),"For reviewers only. Never blocks an application.",65535),
+            app_field("expiry","Invite expiry in days",.Number,.from_u64(duration_seconds(field(s,"accepted_expiry"),1209600)/86400),"",24855),
+            app_field("draft","Draft expiry in days",.Number,.from_u64(duration_seconds(field(s,"draft_expiry"),604800)/86400),"",24855)] },
+        ApplicationGroup { id: "channels", title: "Channels", fields: [
+            app_field("apply","Apply",.Channel,field(ch,"apply_channel"),"Public panel and private applicant threads."),
+            app_field("review","Review",.Channel,field(ch,"review_channel"),"Staff only. Applications and votes appear here.")] },
+        ApplicationGroup { id: "staff", title: "Staff roles", fields: [
+            app_field("voters","Voters",.Roles,field(staff,"voters"),"Can vote on applications.",25),
+            app_field("managers","Managers",.Roles,field(staff,"managers"),"Decide, override or reopen an application.",25),
+            app_field("inviters","Inviters",.Roles,field(staff,"inviters"),"Send the invitation in game.",25),
+            app_field("new_ping","New application ping",.Role,field(staff,"new_application_ping"),"A separate role staff can toggle with the bell.")] },
+        ApplicationGroup { id: "queue", title: "Queue", fields: [
+            app_field("mode","Show queue decisions",.Choice,field(q,"mode"),"",1,app_choices([("auto","When full"),("on","Always"),("off","Never")])),
+            app_field("capacity","Guild capacity",.Number,field(q,"capacity_override"),"Leave blank to use the guild level.",4294967295)] },
+    ]
+    groups.append_move(move sets)
+    groups
+}
+
+priv fn application_sections(mut rows: Vec<discord.Component>, svc: Service, p: Panel, page: str) {
+    let s = svc.hall.book.doc.applications ?? return
+    let tracks: Vec<discord.Choice> = []
+    svc.config.tracks.for_each { key, t =>
+        tracks.push(discord.Choice { value: key.clone(), label: t.name.clone(),description: .Some("Questions, vote rules and roles") })
+    }
+    let track = if page.starts_with("decisions:") { page[10..].clone() } else { "" }
+    let buttons: Vec<discord.Component> = []
+    if !page.is_empty() { buttons.push(discord.Component.button(panel_id(p,"app","home"),"Back",2,false)) }
+    if !track.is_empty() {
+        buttons.push(discord.Component.button(panel_id(p,"app","form:$track"),"Questions",1,false))
+        buttons.push(discord.Component.button(panel_id(p,"app","roles:$track"),"Role set",2,false))
+    }
+    buttons.push(discord.Component.button(panel_id(p,"app","reminders"),"Reminders",if page=="reminders" { 1 } else { 2 },false))
+    rows.push(discord.Component.row([discord.Component.select(panel_id(p,"app","track"),.Strings(tracks),"Questions, rules and roles by track")]))
+    rows.push(discord.Component.row(buttons))
+    for group in application_groups(svc,s,page) {
+        if group.id.starts_with("roles:") && svc.config.tracks.len()>3 { continue }
+        let text = "**${group.title}**"
+        for f in group.fields {
+            let words: Vec<str> = []
+            for v in f.initial {
+                let item = if f.options.find_index({ opt => opt.value == v }) is .Some(i) { f.options[i].label.clone() }
+                    else if f.kind is .Switch { if v=="true" { "On" } else { "Off" } } else if f.kind is .Channel { "<#$v>" } else if f.kind is .Role || f.kind is .Roles { "<@&$v>" } else { v.clone() }
+                words.push(item)
+            }
+            text.push("\n${f.label}  ·  ${if words.is_empty() { "None" } else { bounded(std.text.join(words,", "),180,1) }}")
+        }
+        let button = discord.Component.button(panel_id(p,"app",group.id),"Edit",2,false)
+        rows.push(discord.Component.section([discord.Component.text(text)],button))
+    }
+}
+
+priv fn app_modal(p: Panel, group: ApplicationGroup, draft: Values = Values {}) -> discord.Reply {
+    let labels: Vec<discord.Component> = []
+    for s in group.fields {
+        let items = draft.fields.get(s.key) ?? s.initial.clone()
+        let input = match s.kind {
+            .Channel | .Role | .Roles => discord.Component.select(s.key,if s.kind is .Channel { .Channels } else { .Roles },"Choose…",0,s.max,items,.Some(false)),
+            .Categories | .Choice => {
+                let options = s.options.clone()
+                for opt in mut options { opt.default = .Some(items.contains(opt.value)) }
+                if s.kind is .Categories && options.len()>10 { discord.Component.select(s.key,.Strings(options),"Choose tracks",0,s.max,[],.Some(false)) }
+                else if s.kind is .Choice { discord.Component.select(s.key,.Radio(options),"",1,1,[],.Some(true)) }
+                else { discord.Component.select(s.key,.Checkboxes(options),"",0,s.max,[],.Some(false)) }
+            },
+            .Aliases => discord.Component.input(s.key,if s.key=="options" { .Paragraph } else { .Short },s.key=="label",items.get_cloned(0) ?? "","",0,s.max),
+            .Switch => discord.Component.checkbox(s.key,items.contains("true")),
+            _ => discord.Component.input(s.key,.Short,s.key!="capacity" && s.key!="wait" && (s.key!="up" || s.kind is .Name),
+                items.get_cloned(0) ?? "","",0,if s.kind is .Name { 64 } else { 10 }),
+        }
+        labels.push(discord.Component.label(s.label,input,s.help))
+    }
+    let components = discord.components(labels) ?? return applicant_note("Check the application settings and try again.")
+    .Modal { custom_id: panel_id(p,"write",group.id), title: bounded(group.title,45,1), components }
+}
+
+priv fn app_values(svc: Service, group: ApplicationGroup, i: discord.Interaction, mut v: Values) -> str {
+    let fields = popup_fields(i.components) ?? return FORM_CHANGED
+    if i.custom_id.starts_with("odyssey_settings:") && i.custom_id.split(":")[1] != form_stamp(group) { return "Settings changed. Review the current values." }
+    for f in group.fields {
+        if f.key == "draft" && i.custom_id.starts_with("odyssey_settings:") {
+            v.fields.insert(f.key.clone(),f.initial.clone())
+            continue
+        }
+        let input = fields.get_view(f.key) ?? return FORM_CHANGED
+        let items = std.json.decode<Vec<str>>(field(input,"values").encode()) ?? [if f.kind is .Switch { field(input,"value").encode() } else { string(input,"value").trim() }]
+        v.fields.insert(f.key.clone(),items)
+    }
+    for f in group.fields {
+        let items = values(v,f.key)
+        if f.kind is .Number {
+            let value = one(v,f.key)
+            if value.is_empty() && (f.key=="capacity" || f.key=="wait" || f.key=="up") { continue }
+            let n = std.num.parse_u64(value) ?? return "Enter a whole number for ${f.label}."
+            let min = if f.key=="wait" || f.key=="votes" || f.key=="down" { 0u64 } else { 1 }
+            if n<min || n>f.max { return "${f.label} must be between $min and ${f.max}." }
+        } else if f.kind is .Switch {
+            if one(v,f.key)!="true" && one(v,f.key)!="false" { return FORM_CHANGED }
+        } else if f.kind is .Aliases {
+            if one(v,f.key).char_count()>f.max { return FORM_CHANGED }
+        } else if f.kind is .Name {
+            if setting_emoji(svc,one(v,f.key)).is_none() { return "Use a Unicode emoji or an available emoji from this server." }
+        } else if f.kind is .Role || f.kind is .Roles {
+            let issue = validate_field(f,v,svc.hall.book.doc,svc.hall.directory,svc.hall.book.guild)
+            if !issue.is_empty() { return issue }
+        } else {
+            if (f.kind is .Choice && items.is_empty()) || items.len()>f.max { return FORM_CHANGED }
+            for item in items {
+                if f.kind is .Channel {
+                    let channel = svc.hall.directory.access.get_view(item) ?? return "Choose an available channel."
+                    if channel.kind!=0 || !snowflake(item) { return "Choose a text channel." }
+                } else if !f.options.any({ opt => opt.value==item }) { return FORM_CHANGED }
+            }
+        }
+    }
+    if group.id.starts_with("emoji:") && one(v,"up").replace("️","")==one(v,"down").replace("️","") { return "Choose two different emoji." }
+    if one(v,"ping")=="roles" && values(v,"roles").is_empty() { return "Choose at least one role to notify." }
+    if group.id=="staff" {
+        let roles = ReviewRoles { voters: values(v,"voters"), managers: values(v,"managers"), inviters: values(v,"inviters"),
+            new_application_ping: optional_text(one(v,"new_ping")) }
+        if roles.new_application_ping.is_some() && notification_role(roles).is_none() { return "Choose a ping role without staff access." }
+    }
+    if group.id=="channels" && !one(v,"apply").is_empty() && one(v,"apply")==one(v,"review") { return "Use different apply and review channels." }
+    if group.id.starts_with("roles:") && has_any(values(v,"add"),values(v,"remove")) { return "A role can’t be both given and removed." }
+    ""
+}
+
+priv fn app_change(svc: Service, s: std.json.Value, group: str, v: Values) -> std.json.Value fails { pg.Error } {
+    let tracks = field(s,"tracks")
+    if group == "tracks" {
+        for key in svc.config.tracks.keys_view() {
+            let config = tracks.get(key) ?? continue
+            let updated = with_key(config,"open",std.json.encode(values(v,"open").contains(key)))?
+            tracks = with_key(tracks,key,updated.encode())?
+        }
+        let doc = with_key(s,"tracks",tracks.encode())?
+        doc = with_key(doc,"combat_level_hint",std.json.encode(std.num.parse_u64(one(v,"level")) ?? fail .Codec("combat level")))?
+        for (key,id) in [("accepted_expiry","expiry"),("draft_expiry","draft")] {
+            let days = std.num.parse_u64(one(v,id)) ?? fail .Codec("days")
+            doc = with_key(doc,key,"[${days*86400},0]")?
+        }
+        return doc
+    }
+    if group == "staff" {
+        let roles = ReviewRoles { voters: values(v,"voters"), managers: values(v,"managers"), inviters: values(v,"inviters"),
+            new_application_ping: optional_text(one(v,"new_ping")) }
+        return with_key(s,"staff_roles",std.json.encode(roles))?
+    }
+    if group == "channels" {
+        let apply = std.json.encode(optional_text(one(v,"apply")))
+        let review = std.json.encode(optional_text(one(v,"review")))
+        return with_key(s,"channels","{\"apply_channel\":$apply,\"review_channel\":$review}")?
+    }
+    if group == "queue" {
+        let capacity = std.json.encode((try std.num.parse_u64(one(v,"capacity"))).ok())
+        return with_key(s,"queue","{\"mode\":${std.json.encode(one(v,"mode"))},\"capacity_override\":$capacity}")?
+    }
+    if !group.starts_with("roles:") { return rule_change(svc,s,group,v)? }
+    let key = group[6..].clone()
+    let track = svc.config.tracks.get_view(key) ?? fail .Codec("track")
+    let config = field(tracks,key)
+    let id = string(config,"role_set")
+    let sets = std.json.decode<Vec<ApplicationRoles>>(field(s,"role_sets").encode()) ?? []
+    for other in svc.config.tracks.keys_view() {
+        if other!=key && string(field(tracks,other),"role_set")==id { id="" }
+    }
+    if id.is_empty() {
+        id=key.clone()
+        while sets.find_index({ r => r.id==id }).is_some() { id.push("_2") }
+    }
+    let set = ApplicationRoles { id: id.clone(), name: track.name.clone(), add: values(v,"add"), remove: values(v,"remove") }
+    if sets.find_index({ r => r.id==id }) is .Some(n) { set.name=sets[n].name.clone()
+        sets[n]=set } else { sets.push(set) }
+    config = with_key(config,"role_set",std.json.encode(id))?
+    config = with_key(config,"role_set_when",std.json.encode(if track.prefix.is_empty() { "accepted" } else { one(v,"when") }))?
+    tracks = with_key(tracks,key,config.encode())?
+    with_key(with_key(s,"tracks",tracks.encode())?,"role_sets",std.json.encode(sets))?
+}
+
+priv fn application_setting(mut db: pg.Conn, mut svc: Service, p: Panel, i: discord.Interaction, action: str, arg: str) -> discord.Reply
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { pg.Error } {
+    let doc = svc.hall.book.doc.clone()
+    let s = doc.applications ?? return applicant_note("Application settings are unavailable.")
+    let key = arg.clone()
+    let editor: Vec<str> = ["questions","form","pick","page","published","inspect","edit","add","up","down","ask_remove","remove","ask_discard","discard","publish"]
+    if editor.contains(arg.split(":")[0]) { return questions(mut db,mut svc,p,i,arg,action)? }
+    if key=="track" && i.values.len()==1 && svc.config.tracks.contains(i.values[0]) { key="decisions:${i.values[0]}" }
+    if arg=="rules" { key = "decisions:${svc.config.tracks.keys_view()[0]}" }
+    if key=="reminders" || key.starts_with("decisions:") { return .Update { body: screen(svc,p,"applications","",false,false,key) } }
+    let confirm = key.starts_with("confirm:")
+    let v = Values {}
+    if confirm {
+        let draft = svc.drafts.get(i.user.text()) ?? return applicant_note("Open the rule again.")
+        if draft.key!=key || draft.expires<=tick() || draft.revision!=p.revision { return applicant_note("Review the latest rule first.") }
+        v = draft.inputs.clone()
+        key = one(v,"group")
+    }
+    let groups = application_groups(svc,s,key)
+    let index = groups.find_index({ group => group.id==key }) ?? return .Update { body: screen(svc,p,"applications") }
+    let group = groups[index]
+    if !confirm && i.kind == 3 && action!="write" { return app_modal(p,group) }
+    if !confirm && (i.kind != 5 || (action!="write" && action!="legacy")) { return applicant_note("Open the current application settings and review your changes.") }
+    let problem = if confirm { "" } else { app_values(svc,group,i,mut v) }
+    if !problem.is_empty() {
+        svc.drafts.insert(i.user.text(),Draft { revision: p.revision, index: p.index, key: "app:$arg", inputs: v, expires: tick()+900000 })
+        return .Update { body: screen(svc,p,"applications","⚠️ $problem",false,true) }
+    }
+    let updated = app_change(svc,s,key,v)?
+    if scalar(mut db,"SELECT $1::jsonb=$2::jsonb",[updated.encode(),s.encode()])? == "t" { return .Update { body: screen(svc,p,"applications","No change.") } }
+    if !confirm && key.starts_with("rule:") { return preview_rule(mut db,mut svc,p,i.user.text(),group,v)? }
+    doc.applications = .Some(updated)
+    .Update { body: save_settings(mut db,mut svc,p,i,doc,"applications",false,"Applications  ·  ${group.title} updated")? }
+}
+
+priv fn form_stamp(group: ApplicationGroup) -> str {
+    let stamp = ""
+    for f in group.fields {
+        if f.key == "draft" { continue }
+        let items = f.initial.clone()
+        if f.kind is .Role || f.kind is .Roles { items.sort_by_key { id => std.num.parse_u64(id) ?? 0 } }
+        let value = if f.kind is .Number || f.kind is .Name || f.kind is .Aliases { std.json.encode(items.get_cloned(0) ?? "") } else { std.json.encode(items) }
+        if f.kind is .Switch { value = items.get_cloned(0) ?? "false" }
+        let digest = std.crypto.sha256("${f.key}:$value")
+        stamp.push(std.enc.base64_str(digest[0..6],.UrlNoPad))
+    }
+    stamp
+}
+
+priv fn needs_role_check(svc: Service, i: discord.Interaction, permissions: u64) -> bool {
+    if !owns(svc.config,.Applications) || i.app.text()!=svc.config.application || (i.guild ?? return false).text()!=svc.config.room.guild ||
+        permissions & 40 != 32 || permissions & 268435456 == 0 { return false }
+    if i.custom_id.starts_with("odyssey_settings:") { return i.kind==5 && (i.custom_id.ends_with(":staff") || i.custom_id.contains(":roles:")) }
+    let cid = settings_cid(svc,i.user.text()) ?? return false
+    let .Some((1,"hub",path)) = cid.open(i.custom_id) else { return false }
+    path.ends_with("/undo/") || path.ends_with("/write/staff") || path.contains("/write/roles:")
+}
+
+priv fn lower_roles(i: discord.Interaction, roles: Vec<std.json.Value>) -> Vec<str> {
+    let highest = 0u64
+    let order = std.u64.MAX
+    for role in roles {
+        let id = string(role,"id")
+        let n = std.num.parse_u64(id) ?? continue
+        let pos = number(role,"position")
+        if i.roles.find_index({ r => r.text()==id }).is_some() && (pos>highest || (pos==highest && n<order)) {
+            highest=pos
+            order=n
+        }
+    }
+    let ids: Vec<str> = []
+    for role in roles {
+        let id = string(role,"id")
+        let pos = field(role,"position").as_u64() ?? continue
+        let n = std.num.parse_u64(id) ?? continue
+        if pos<highest || (pos==highest && n>order) { ids.push(id) }
+    }
+    ids
+}
+
+priv fn allowed_grants(svc: Service, p: Panel, doc: Document) -> bool {
+    if p.admin { return true }
+    let old = application_groups(svc,svc.hall.book.doc.applications ?? return false)
+    for group in application_groups(svc,doc.applications ?? return false) {
+        let before = old.find_index({ g => g.id==group.id }) ?? return false
+        for f in group.fields {
+            if f.key!="add" && f.key!="remove" && f.key!="new_ping" { continue }
+            let prior = old[before].fields
+            let previous = prior[prior.find_index({ a => a.key==f.key }) ?? return false].initial
+            for id in previous { if !f.initial.contains(id) && !p.lower.contains(id) { return false } }
+            for id in f.initial { if !previous.contains(id) && !p.lower.contains(id) { return false } }
+        }
+    }
+    true
+}

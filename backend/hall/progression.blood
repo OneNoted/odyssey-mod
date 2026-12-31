@@ -1,0 +1,128 @@
+namespace hall
+
+priv fn quests_on(b: Book) -> bool {
+    personal_quests(b) || one(b.doc.root,"guild_quest")=="on"
+}
+
+priv fn private_progress(mut db: pg.Conn, h: Hall, changed: Set<str>, everyone: bool = false) -> Map<str,str>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { pg.Error } {
+    let states: Map<str,str> = Map.new()
+    for peer in h.peers {
+        let id = peer.access.person
+        if peer.v3 && in_room(peer.access) && !states.contains(id) && (everyone || changed.contains(id)) {
+            states.insert(id.clone(),me(mut db,h.book,id,peer.access)?)
+        }
+    }
+    states
+}
+
+priv fn push_progress(mut db: pg.Conn, mut h: Hall, states: Map<str,str>, seen: str = "")
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { pg.Error } {
+    let raids: Map<str,u64> = Map.new()
+    if !seen.is_empty() && !states.is_empty() && one(h.book.doc.root,"guild_quest")=="on" {
+        let ns = h.book.space
+        let contributions = rows(mut db,"""
+            SELECT 'g'||w.id||'/'||person,max(amount-covered) FROM $ns.gain g
+            JOIN $ns.guild_week w ON w.guild=g.guild AND w.day=g.guild_day
+            WHERE g.guild=$1 AND seen=$2::timestamptz AND kind='raid' GROUP BY w.id,person
+            """,[h.book.guild.clone(),seen.clone()])?
+        for row in contributions { raids.insert(row[0].clone(),std.num.parse_u64(row[1]) ?? continue) }
+    }
+    for person in states.keys_view() {
+        let .Some(was) = states.get_view(person) else { continue }
+        let .Some(i) = h.peers.find_index({ p => p.v3 && p.access.person==person && in_room(p.access) }) else { continue }
+        let current = me(mut db,h.book,person,h.peers[i].access)?
+        if current == was { continue }
+        send_person(mut h,person,current)
+        let before = std.json.Value.parse(was) ?? fail .Codec("progress")
+        let after = std.json.Value.parse(current) ?? fail .Codec("progress")
+        if number(after,"level") > number(before,"level") {
+            send_person(mut h,person,level_moment(number(after,"level")))
+        }
+        let old = array(field(before,"quests"))
+        for card in array(field(after,"quests")) {
+            let id = string(card,"id")
+            let prior = old.find({ c => string(c,"id") == id })
+            let was_done = if prior is .Some(c) { number(c,"done") } else { 0u64 }
+            let done = number(card,"done")
+            if done <= was_done { continue }
+            let shared = string(card,"kind")=="guild"
+            let by = if shared { raids.get("$id/$person") ?? continue } else { done-was_done }
+            queue_step(mut h,person,Step { id, icon: string(card,"icon"), text: string(card,"text"),
+                by, guild: shared, done: std.num.min(done,number(card,"goal")), goal: number(card,"goal") })
+        }
+    }
+}
+
+priv fn progress_roster(mut db: pg.Conn, mut h: Hall, fresh: Roster)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, tls.Tls } fails { pg.Error } {
+    let accounts = fresh.players.keys()
+    for r in fresh.readings { if r.home==OUTSIDE && r.admitted>0 { accounts.push(r.account.clone()) } }
+    let quests = quests_on(h.book)
+    let before = private_progress(mut db,h,Set.new(),quests)?
+    let changed = record_roster(mut db,h.book,fresh)?
+    let gains = !changed.is_empty()
+    let ns = h.book.space
+    if personal_quests(h.book) && one(h.book.doc.root,"record")=="on" {
+        let missing = rows(mut db,"""
+            WITH t AS (SELECT ($2::timestamptz AT TIME ZONE 'UTC')::date AS today)
+            SELECT DISTINCT discord_user_id FROM linked_accounts,t
+            WHERE linked_at<=$2::timestamptz AND minecraft_uuid IN (SELECT value::uuid FROM jsonb_array_elements_text($3::jsonb))
+              AND ($4::bool AND NOT EXISTS(SELECT FROM $ns.card WHERE guild=$1 AND person=discord_user_id AND day=today)
+                OR $5::bool AND NOT EXISTS(SELECT FROM $ns.week WHERE guild=$1 AND person=discord_user_id
+                  AND day=date_trunc('week',today::timestamp)::date))
+            """,[h.book.guild.clone(),fresh.refreshed_at.clone(),std.json.encode(accounts),
+                "${one(h.book.doc.root,"cards")=="on"}","${one(h.book.doc.root,"weekly")=="on"}"])?
+        for row in missing {
+            let _ = h.presence.remove(row[0])
+            let _ = changed.insert(row[0].clone())
+        }
+    }
+    if changed.is_empty() && !(quests && h.retry_quests) && one(h.book.doc.root,"guild_quest")!="on" { return push_progress(mut db,mut h,before)? }
+    if !quests { before = private_progress(mut db,h,changed)? }
+    if gains { settle_levels(mut db,h.book)? }
+    h.retry_quests = false
+    let awards = cards_on_roster(mut db,h.book,fresh.refreshed_at,accounts,fresh.players.keys()) catch {
+        pg.Error.Server(e) if request_error(e.code) => { h.retry_quests = true; log("card_deal_failed",h.peers.len()); [] },
+        _ => ?,
+    }
+    if gains && !before.is_empty() && one(h.book.doc.root,"events") == "on" {
+        event_steps(mut db,mut h,fresh.refreshed_at)?
+    }
+    push_progress(mut db,mut h,before,if gains { fresh.refreshed_at.clone() } else { "" })?
+    queue_awards(mut h,awards)
+}
+
+priv fn chat_credit(h: Hall, person: str, day: i64) -> bool {
+    h.book.progression && (h.presence.get(person) ?? -1)<day &&
+        (one(h.book.doc.root,"levels")=="on" || quests_on(h.book))
+}
+
+priv fn progress_chat(mut db: pg.Conn, mut h: Hall)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, tls.Tls } fails { pg.Error } {
+    let ns = h.book.space
+    let speakers = rows(mut db,"SELECT speaker,sent FROM $ns.room_messages WHERE speaker IS NOT NULL ORDER BY sent")?
+    let changed: Set<str> = Set.new()
+    for row in speakers { let _ = changed.insert(row[0].clone()) }
+    let before = private_progress(mut db,h,changed)?
+    let awards: Vec<Vec<str>> = []
+    for row in speakers {
+        let fresh = settle_levels(mut db,h.book,row[0],row[1]) catch {
+            pg.Error.Server(e) if request_error(e.code) && quests_on(h.book) => {
+                let levels = h.book.clone()
+                levels.doc.root.fields.insert("cards",["off"])
+                levels.doc.root.fields.insert("weekly",["off"])
+                levels.doc.root.fields.insert("guild_quest",["off"])
+                settle_levels(mut db,levels,row[0],row[1])?
+                let _ = h.presence.remove(row[0])
+                log("chat_card_failed",h.peers.len())
+                []
+            },
+            _ => ?,
+        }
+        for award in fresh { awards.push(award.clone()) }
+    }
+    h.chat_due = false
+    push_progress(mut db,mut h,before)?
+    queue_awards(mut h,awards)
+}

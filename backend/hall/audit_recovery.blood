@@ -1,0 +1,176 @@
+namespace hall
+
+priv struct AuditRecovery {
+    invites: Map<str,u64> = Map.new(), seeded: bool = false,
+    started: bool = false, after: str = "",
+}
+
+priv fn audit_parents(mut db: pg.Conn, mut journal: AuditLog)
+    needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+    let ns = journal.ns
+    for row in rows(mut db,"SELECT id,body->>'parent' FROM $ns.audit_context WHERE kind='history' AND body->>'parent' IS NOT NULL")? {
+        journal.parents.insert(row[0].clone(),row[1].clone())
+    }
+}
+
+priv fn audit_thread_change(kind: str) -> bool {
+    kind is "THREAD_CREATE" | "THREAD_UPDATE" | "THREAD_LIST_SYNC" | "THREAD_DELETE"
+}
+
+priv fn audit_sources(mut db: pg.Conn, journal: AuditLog, data: std.json.Value, changes: bool = false)
+    needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+    let ns = journal.ns
+    for key in ["channels","threads"] {
+        if changes && key == "channels" { continue }
+        let items = if changes && !field(data,"threads").is_array() { "[${data.encode()}]" } else {
+            let list = field(data,key)
+            if !list.is_array() { continue }
+            list.encode()
+        }
+        let _ = rows(mut db,"""
+            INSERT INTO $ns.audit_context(kind,id,body)
+            SELECT 'history',c->>'id',jsonb_build_object('parent',c->>'parent_id') ||
+              CASE WHEN $2::bool THEN '{}'::jsonb ELSE '{"ready":true}'::jsonb END
+            FROM jsonb_array_elements($1::jsonb) c
+            WHERE c->>'id' ~ '^[1-9][0-9]{0,19}$' AND
+              CASE WHEN $3='threads' THEN c->>'parent_id' ~ '^[1-9][0-9]{0,19}$' ELSE c->>'type' IN ('0','5') END
+            ON CONFLICT(kind,id) DO UPDATE SET body=audit_context.body || excluded.body,seen=now()
+            """,[items,"$changes",key.clone()])?
+    }
+}
+
+priv fn audit_retry(q: AuditBus, error: discord.Error) -> bool needs { std.sys.Clock } {
+    if error is .Api { status, .. } && (status is 400 | 401 | 403 | 404) { return false }
+    let delay = match error { .RateLimited { retry_ms } => std.num.max(5000u64,retry_ms), _ => 30000u64 }
+    arm_audit(q.recovery,tick()+delay)
+    true
+}
+
+priv fn audit_history(mut db: pg.Conn, rest: discord.Rest, mut journal: AuditLog, at: i64, q: AuditBus)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, discord.Transport, tls.Tls } fails { pg.Error } {
+    let ns = journal.ns
+    if journal.disabled.contains("messages") && journal.disabled.contains("reactions") && journal.disabled.contains("polls") { return }
+    let pending = rows(mut db,"SELECT id,body->>'parent' FROM $ns.audit_context WHERE kind='history' AND body->>'ready'='true' ORDER BY seen,id LIMIT 2")?
+    if pending.is_empty() { return }
+    let channel = pending[0][0]
+    if !pending[0][1].is_empty() { journal.parents.insert(channel.clone(),pending[0][1].clone()) }
+    if !audit_blocked(journal,channel,true) && snowflake(channel) {
+        let page = match try get(rest,"/channels/$channel/messages?limit=100") {
+            .Ok(items) => items,
+            .Err(error) => {
+                if audit_retry(q,error) {
+                    let _ = rows(mut db,"UPDATE $ns.audit_context SET seen=now() WHERE kind='history' AND id=$1",[channel.clone()])?
+                    return
+                }
+                []
+            },
+        }
+        page.sort_by_key { msg => std.num.parse_u64(string(msg,"id")) ?? 0 }
+        let _ = db.tx<bool>({ mut tx: pg.Conn =>
+            for m in page {
+                if audit_id(m,"channel_id") != channel { continue }
+                let ts = std.time.parse_rfc3339(string(m,"timestamp")) ?? continue
+                if ts.ns/1000000 < at-2592000000 { continue }
+                audit_message(mut tx,journal,m,at,false)?
+            }
+            true
+        })?
+        if !page.is_empty() { arm_audit(q.files,0) }
+    }
+    let _ = rows(mut db,"UPDATE $ns.audit_context SET body=body-'ready' WHERE kind='history' AND id=$1",[channel.clone()])?
+    if pending.len() > 1 { arm_audit(q.recovery,tick()+1000) }
+}
+
+priv fn audit_invites(mut db: pg.Conn, rest: discord.Rest, journal: AuditLog, mut state: AuditRecovery)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, discord.Transport, tls.Tls } fails { pg.Error } {
+    let ns = journal.ns
+    if journal.disabled.contains("members") { return }
+    let joins = rows(mut db,"SELECT id,fact FROM $ns.audit_pending WHERE fact->>'source'='GUILD_MEMBER_ADD' ORDER BY id LIMIT 2")?
+    if state.seeded && joins.is_empty() { return }
+    let current = get(rest,"/guilds/${journal.guild}/invites") ?? {
+        state.invites.clear()
+        state.seeded = true
+        return
+    }
+    let fresh: Map<str,u64> = Map.new()
+    let increased: Vec<str> = []
+    let total: u64 = 0
+    for invite in current {
+        let code = string(invite,"code")
+        let uses = number(invite,"uses")
+        let channel = audit_id(field(invite,"channel"),"id")
+        if code.is_empty() || audit_blocked(journal,channel,true) { continue }
+        fresh.insert(code.clone(),uses)
+        let old = state.invites.get(code) ?? continue
+        if uses <= old { continue }
+        total = total.saturating_add(uses-old)
+        let author = audit_id(field(invite,"inviter"),"id")
+        let label = audit_quote(code)
+        if !author.is_empty() { label.push("  ·  Created by <@$author>") }
+        increased.push(label)
+    }
+    state.invites = fresh
+    state.seeded = true
+    if joins.len() == 1 && total == 1 && increased.len() == 1 {
+        let e = std.json.decode<AuditFact>(joins[0][1]) ?? fail .Codec("join")
+        fact_field(mut e,"Likely invite",increased[0])
+        let _ = rows(mut db,"UPDATE $ns.audit_pending SET fact=$2::jsonb WHERE id=$1 AND fact=$3::jsonb",
+            [joins[0][0].clone(),std.json.encode(e),joins[0][1].clone()])?
+    }
+}
+
+priv fn audit_poll(mut db: pg.Conn, rest: discord.Rest, journal: AuditLog, mut state: AuditRecovery, at: i64, q: AuditBus)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, discord.Transport, tls.Tls } fails { pg.Error } {
+    let ns = journal.ns
+    let floor = scalar(mut db,"SELECT started FROM $ns.audit_scan WHERE guild=$1",[journal.guild.clone()])?
+    let start = std.num.parse_i64(floor) ?? return
+    if state.after.is_empty() {
+        let saved = scalar(mut db,"SELECT checked FROM $ns.audit_scan WHERE guild=$1",[journal.guild.clone()])?
+        state.after = since_id(std.num.max(at-2592000000,(std.num.parse_i64(saved) ?? start)-300000))
+    }
+    let reply = match try discord_object(rest,"/guilds/${journal.guild}/audit-logs?after=${state.after}&limit=100") {
+        .Ok(data) => data,
+        .Err(error) => {
+            if !audit_retry(q,error) { state.after = "" }
+            return
+        },
+    }
+    let page = field(reply,"audit_log_entries")
+    if !page.is_array() { let _ = audit_retry(q,.Malformed); return }
+    let high = std.num.parse_u64(state.after) ?? fail .Codec("scan")
+    for entry in array(page) {
+        let id = std.num.parse_u64(audit_id(entry,"id")) ?? continue
+        high = std.num.max(high,id)
+        let happened = (id>>22).to_i64()+1420070400000
+        let _ = db.tx<bool>({ mut tx: pg.Conn =>
+            audit_native(mut tx,journal,entry,happened,happened<start,at)?
+            true
+        })?
+    }
+    if page.len() == 100 && "$high" != state.after {
+        state.after = "$high"
+        arm_audit(q.recovery,tick()+1000)
+    } else {
+        state.after = ""
+        let _ = rows(mut db,"UPDATE $ns.audit_scan SET checked=$2 WHERE guild=$1",[journal.guild.clone(),"$at"])?
+    }
+    if page.len() > 0 { arm_audit(q.store,0) }
+}
+
+priv fn audit_recover(mut db: pg.Conn, rest: discord.Rest, mut journal: AuditLog, mut state: AuditRecovery, at: i64, q: AuditBus)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, discord.Transport, tls.Tls } fails { pg.Error } {
+    let ns = journal.ns
+    if q.rescan.swap(false,.AcqRel) {
+        state.started = false
+        state.seeded = false
+        state.invites.clear()
+    }
+    let pending = scalar(mut db,"SELECT 1 FROM $ns.audit_pending WHERE fact->>'claim' IN ('26','27','72') OR fact->>'source'='GAP' LIMIT 1")?
+    if !state.started || !pending.is_empty() || !state.after.is_empty() {
+        audit_parents(mut db,mut journal)?
+        audit_poll(mut db,rest,journal,mut state,at,q)?
+        state.started = true
+    }
+    audit_invites(mut db,rest,journal,mut state)?
+    audit_history(mut db,rest,mut journal,at,q)?
+}

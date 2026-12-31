@@ -1,0 +1,80 @@
+namespace hall
+
+priv fn install_guild_quest(mut db: pg.Conn,ns: str) needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+    let _ = db.simple_query("""
+        CREATE TABLE IF NOT EXISTS $ns.guild_week(
+          id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY, guild text NOT NULL, day date NOT NULL,
+          version bigint NOT NULL REFERENCES $ns.rules, goal bigint NOT NULL CHECK(goal>0),
+          label text NOT NULL, icon text NOT NULL, pay integer NOT NULL,
+          done bigint NOT NULL DEFAULT 0, people integer NOT NULL DEFAULT 0, UNIQUE(guild,day));
+        CREATE TABLE IF NOT EXISTS $ns.guild_active(
+          quest bigint REFERENCES $ns.guild_week, person text, PRIMARY KEY(quest,person));
+        ALTER TABLE $ns.gain ADD COLUMN IF NOT EXISTS for_guild boolean NOT NULL DEFAULT false,
+          ADD COLUMN IF NOT EXISTS guild_day date;
+        CREATE INDEX IF NOT EXISTS gain_guild_week ON $ns.gain(guild,guild_day) WHERE guild_day IS NOT NULL;
+        """)?
+}
+
+priv fn guild_quest(mut db: pg.Conn,b: Book,at: str,speaker: str = "") -> Vec<Vec<str>> needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+    let ns = b.space
+    let _ = rows(mut db,"""
+        WITH plan AS (
+          SELECT version,doc,doc->>'guild_goal' AS target FROM $ns.rules
+          WHERE guild=$1 AND starts<=($2::timestamptz AT TIME ZONE 'UTC')::date ORDER BY version DESC LIMIT 1
+        )
+        INSERT INTO $ns.guild_week(guild,day,version,goal,label,icon,pay)
+        SELECT $1,date_trunc('week',$2::timestamptz AT TIME ZONE 'UTC')::date,version,target::bigint,
+          replace(doc#>>'{cards,together,one}','{goal}',target),doc#>>'{icons,raid}',(doc->>'guild')::int
+        FROM plan WHERE target::bigint>0 AND doc#>>'{cards,together,one}' IS NOT NULL ON CONFLICT DO NOTHING
+        """,[b.guild.clone(),at.clone()])?
+    if speaker.is_empty() {
+        let _ = rows(mut db,"""
+            WITH raids AS (
+              SELECT DISTINCT ON(g.home,g.seen) g.home,g.seen,w.day FROM $ns.raid_gain g JOIN $ns.guild_week w USING(guild)
+              WHERE g.guild=$1 AND g.guild_day IS NULL AND g.for_guild AND g.seen<=$2::timestamptz
+                AND g.seen>=$2::timestamptz-interval '8 days' AND g.seen>=(w.day::timestamp AT TIME ZONE 'UTC')
+                AND g.since<((w.day+7)::timestamp AT TIME ZONE 'UTC') AND ($2::timestamptz AT TIME ZONE 'UTC')::date<=w.day+7
+              ORDER BY g.home,g.seen,w.done>=w.goal,w.day
+            ), counted AS (
+              UPDATE $ns.raid_gain g SET guild_day=r.day FROM raids r WHERE g.guild=$1 AND g.home=r.home AND g.seen=r.seen
+            ), eligible AS (
+              SELECT DISTINCT ON(g.id) g.id,w.day FROM $ns.gain g JOIN $ns.guild_week w USING(guild)
+              WHERE g.guild=$1 AND g.guild_day IS NULL AND g.for_guild AND g.person IS NOT NULL
+                AND g.home!='$OUTSIDE' AND g.amount>g.covered AND g.seen<=$2::timestamptz AND g.seen>=$2::timestamptz-interval '8 days'
+                AND g.seen>=(w.day::timestamp AT TIME ZONE 'UTC') AND g.since<((w.day+7)::timestamp AT TIME ZONE 'UTC')
+                AND ($2::timestamptz AT TIME ZONE 'UTC')::date<=w.day+7
+              ORDER BY g.id,w.done>=w.goal,w.day
+            ), assigned AS (
+              UPDATE $ns.gain g SET guild_day=e.day FROM eligible e WHERE g.id=e.id RETURNING g.guild,g.guild_day,g.person
+            )
+            INSERT INTO $ns.guild_active SELECT DISTINCT w.id,a.person FROM assigned a
+              JOIN $ns.guild_week w ON w.guild=a.guild AND w.day=a.guild_day ON CONFLICT DO NOTHING
+            """,[b.guild.clone(),at.clone()])?
+        let _ = rows(mut db,"""
+            UPDATE $ns.guild_week w SET done=t.total,people=t.people,pay=CASE WHEN t.total>=w.goal AND NOT $3::bool THEN 0 ELSE pay END
+            FROM (
+              SELECT q.id,coalesce((SELECT sum(amount) FROM $ns.raid_gain WHERE guild=q.guild AND guild_day=q.day
+                  AND seen>=(q.day::timestamp AT TIME ZONE 'UTC')),0) AS total,
+                (SELECT count(DISTINCT person) FROM $ns.gain WHERE guild=q.guild AND kind='raid' AND guild_day=q.day) AS people
+              FROM $ns.guild_week q WHERE q.guild=$1 AND q.done<q.goal AND ($2::timestamptz AT TIME ZONE 'UTC')::date BETWEEN q.day AND q.day+7
+            ) t WHERE w.id=t.id
+              AND (w.done,w.people) IS DISTINCT FROM (t.total,t.people)
+            """,[b.guild.clone(),at.clone(),"${one(b.doc.root,"coins")=="on"}"])?
+    } else {
+        let _ = rows(mut db,"""
+            INSERT INTO $ns.guild_active SELECT id,$3 FROM $ns.guild_week
+            WHERE guild=$1 AND ($2::timestamptz AT TIME ZONE 'UTC')::date BETWEEN day AND day+6
+              AND NOT EXISTS(SELECT FROM $ns.history WHERE guild=$1 AND key LIKE 'guild_quest/%' AND changed>=$2::timestamptz)
+            ON CONFLICT DO NOTHING
+            """,[b.guild.clone(),at.clone(),speaker.clone()])?
+    }
+    rows(mut db,"""
+        INSERT INTO $ns.ledger(guild,person,day,key,version,kind,reason,coins)
+        SELECT guild,person,day,'guild/'||id,version,'guild',label,CASE WHEN $3::bool THEN pay ELSE 0 END
+        FROM $ns.guild_week w JOIN $ns.guild_active a ON a.quest=w.id
+        WHERE guild=$1 AND done>=goal AND ($2::timestamptz AT TIME ZONE 'UTC')::date BETWEEN day AND day+7
+          AND ($4='' OR person=$4) AND NOT EXISTS(SELECT FROM $ns.ledger l WHERE l.guild=w.guild AND l.person=a.person AND l.key='guild/'||w.id)
+        ORDER BY person,id ON CONFLICT DO NOTHING
+        RETURNING person,'g'||split_part(key,'/',2),reason,coins
+        """,[b.guild.clone(),at.clone(),"${one(b.doc.root,"coins")=="on"}",speaker.clone()])?
+}

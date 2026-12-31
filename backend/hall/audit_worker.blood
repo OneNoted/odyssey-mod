@@ -1,0 +1,251 @@
+namespace hall
+
+priv struct AuditAlarm {
+    at: std.sync.Atomic<u64> = std.sync.Atomic.new(0),
+    wake: std.sync.Channel<bool> = std.sync.Channel.new(1),
+    poll: Option<std.sys.Waker> = .None,
+}
+
+priv fn arm_audit(alarm: AuditAlarm, at: u64) {
+    loop {
+        let old = alarm.at.load(.Acquire)
+        if old <= at { return }
+        if alarm.at.compare_exchange(old,at,.AcqRel,.Acquire).1 {
+            if alarm.poll is .Some(poll) { poll.wake() }
+            return
+        }
+    }
+}
+
+priv fn release_alarm(move alarm: AuditAlarm) {
+    let _ = alarm.at.into_inner()
+    alarm.wake.release()
+    match move alarm.poll { .Some(poll) => poll.release(), .None => {} }
+}
+
+priv struct AuditBus {
+    seen: std.sync.Atomic<u64> = std.sync.Atomic.new(0),
+    saved: std.sync.Atomic<u64> = std.sync.Atomic.new(0),
+    inbox: std.sync.Channel<AuditFrame> = std.sync.Channel.new(512),
+    session: std.sync.Atomic<u64> = std.sync.Atomic.new(0),
+    lost: std.sync.Atomic<u64> = std.sync.Atomic.new(0),
+    bytes: std.sync.Atomic<u64> = std.sync.Atomic.new(0),
+    bridge: std.sync.Atomic<u64> = std.sync.Atomic.new(0),
+    refresh_members: std.sync.Atomic<bool> = std.sync.Atomic.new(false),
+    reduced: std.sync.Atomic<bool> = std.sync.Atomic.new(false),
+    rescan: std.sync.Atomic<bool> = std.sync.Atomic.new(false),
+    store: AuditAlarm = AuditAlarm {},
+    files: AuditAlarm = AuditAlarm {},
+    posts: AuditAlarm = AuditAlarm {},
+    recovery: AuditAlarm = AuditAlarm {},
+}
+
+priv fn release_audit(move q: AuditBus) {
+    q.inbox.release()
+    let _ = q.seen.into_inner()
+    let _ = q.saved.into_inner()
+    let _ = q.session.into_inner()
+    let _ = q.lost.into_inner()
+    let _ = q.bytes.into_inner()
+    let _ = q.bridge.into_inner()
+    let _ = q.refresh_members.into_inner()
+    let _ = q.reduced.into_inner()
+    let _ = q.rescan.into_inner()
+    release_alarm(move q.store)
+    release_alarm(move q.files)
+    release_alarm(move q.posts)
+    release_alarm(move q.recovery)
+}
+
+priv fn audit_alarms(poll: std.sys.Waker) -> AuditBus {
+    AuditBus {
+        store: AuditAlarm { poll: .Some(poll.share()) }, files: AuditAlarm { poll: .Some(poll.share()) },
+        posts: AuditAlarm { poll: .Some(poll.share()) }, recovery: AuditAlarm { poll: .Some(poll.share()) },
+    }
+}
+
+priv fn audit_deadline(q: AuditBus) -> u64 {
+    std.num.min(std.num.min(q.store.at.load(.Acquire),q.files.at.load(.Acquire)),
+        std.num.min(q.posts.at.load(.Acquire),q.recovery.at.load(.Acquire)))
+}
+
+priv fn audit_tick(q: AuditBus, bridge: str, now: u64) {
+    q.bridge.store(std.num.parse_u64(bridge) ?? 0,.Release)
+    fire_audit(q.store,now)
+    fire_audit(q.files,now)
+    fire_audit(q.posts,now)
+    fire_audit(q.recovery,now)
+}
+
+priv fn fire_audit(alarm: AuditAlarm, now: u64) {
+    let due = alarm.at.load(.Acquire)
+    if due <= now && alarm.at.compare_exchange(due,std.u64.MAX,.AcqRel,.Acquire).1 {
+        let _ = alarm.wake.try_send(true)
+    }
+}
+
+priv fn audit_session(id: str) -> u64 { std.bytes.load_u64_le(std.crypto.sha256(id),0) }
+
+priv fn audit_capture(q: AuditBus, event: discord.Event, at: i64, check: str = "", busy: bool = false) -> bool {
+    if event is .Ready { session, .. } {
+        q.seen.store(0,.Release)
+        q.saved.store(0,.Release)
+        q.session.store(audit_session(session),.Release)
+    }
+    let .Dispatch { kind, seq, data, .. } = event else { return true }
+    let needed = kind == "GUILD_CREATE" || kind == "GUILD_MEMBERS_CHUNK" || kind.starts_with("GUILD_MEMBER_")
+        || kind == "GUILD_BAN_ADD" || kind == "GUILD_AUDIT_LOG_ENTRY_CREATE" || kind.starts_with("THREAD_")
+        || kind.starts_with("MESSAGE_") || kind == "VOICE_STATE_UPDATE" || kind.starts_with("GUILD_SCHEDULED_EVENT_")
+        || kind == "AUTO_MODERATION_ACTION_EXECUTION" || kind == "INVITE_CREATE" || kind == "INVITE_DELETE"
+    let forward = kind == "GUILD_SCHEDULED_EVENT_DELETE" || kind == "GUILD_SCHEDULED_EVENT_UPDATE"
+        || kind == "INTERACTION_CREATE" || kind == "GUILD_CREATE" || kind.starts_with("GUILD_MEMBER")
+        || kind.starts_with("GUILD_ROLE_") || kind == "GUILD_EMOJIS_UPDATE" || kind.starts_with("CHANNEL_")
+    let previous = q.seen.swap(seq,.AcqRel)
+    let jump = previous != 0 && seq != previous+1
+    if !needed && !jump && kind != "READY" && kind != "RESUMED" { return forward }
+    let first = if jump || kind == "READY" { seq } else { q.saved.load(.Acquire)+1 }
+    q.saved.store(seq,.Release)
+    let bytes = if needed { data.len() } else { 2u64 }
+    let buffered = q.bytes.fetch_add(bytes,.AcqRel)
+    if q.lost.load(.Acquire) != 0 || buffered+bytes>16777216 ||
+        q.inbox.try_send(AuditFrame { session: "${q.session.load(.Acquire)}", at, seq, first, gap: jump, kind: kind.clone(),
+            data: if needed { data.clone() } else { "{}" } }).is_err() {
+        let _ = q.bytes.fetch_sub(bytes,.AcqRel)
+        q.lost.store(seq,.Release)
+    }
+    arm_audit(q.store,0)
+    if kind == "MESSAGE_CREATE" || kind == "MESSAGE_DELETE" || kind == "MESSAGE_DELETE_BULK" {
+        let bridge = q.bridge.load(.Acquire)
+        if bridge == 0 { return true }
+        let channel = string(std.json.Value.parse(data) ?? return true,"channel_id")
+        return channel == "$bridge" || (kind == "MESSAGE_CREATE" && channel == check)
+    }
+    if busy && kind.starts_with("GUILD_MEMBER") {
+        q.refresh_members.store(true,.Release)
+        return false
+    }
+    forward
+}
+
+priv fn audit_drain(q: AuditBus, mut frames: Vec<AuditFrame>, at: i64) {
+    if !frames.is_empty() { return }
+    for _ in 0..128 {
+        let .Ok(f) = q.inbox.try_recv() else { break }
+        let _ = q.bytes.fetch_sub(f.data.len(),.AcqRel)
+        frames.push(move f)
+    }
+    if q.inbox.len() == 0 {
+        let lost = q.lost.swap(0,.AcqRel)
+        if lost > 0 { frames.push(AuditFrame { kind: "OVERFLOW", data: "{}", seq: lost, at, session: "${q.session.load(.Acquire)}" }) }
+    }
+}
+
+@derive(Copy)
+priv enum AuditTask { Store, Files, Posts, Recovery }
+
+priv struct AuditState {
+    pending: Vec<AuditFrame> = [],
+    cleanup: u64 = 0, send: u64 = 0, refresh: u64 = 0, settle: u64 = std.u64.MAX,
+    recovery: AuditRecovery = AuditRecovery {},
+}
+
+priv fn audit_pass(mut db: pg.Conn, mut state: AuditState, mut journal: AuditLog, q: AuditBus, rest: discord.Rest, task: AuditTask)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, discord.Transport, http.Client, tls.Tls } fails { pg.Error } {
+    let now = tick()
+    let at = std.sys.Clock.wall().ns/1000000
+    let ns = journal.ns
+    match task {
+        .Store => {
+            let changed = false
+            if now >= state.cleanup {
+                if state.cleanup == 0 { audit_parents(mut db,mut journal)? }
+                retain_audit(mut db,journal)?
+                state.cleanup = now+3600000
+                changed = true
+            }
+            audit_drain(q,mut state.pending,at)
+            if !state.pending.is_empty() {
+                audit_filters(mut db,mut journal)?
+                for frame in state.pending {
+                    let fresh = audit_ingest(mut db,journal,frame)?
+                    if frame.kind == "GUILD_CREATE" || audit_thread_change(frame.kind) { audit_parents(mut db,mut journal)? }
+                    if !fresh { continue }
+                    changed = true
+                    if frame.kind == "MESSAGE_CREATE" || frame.kind == "MESSAGE_UPDATE" { arm_audit(q.files,0) }
+                    let rescan = frame.gap || frame.kind == "GUILD_CREATE" || frame.kind == "RESUMED"
+                        || frame.kind == "OVERFLOW" || frame.kind.starts_with("INVITE_")
+                    if rescan { q.rescan.store(true,.Release) }
+                    if rescan || frame.kind == "GUILD_MEMBER_ADD"
+                        || frame.kind.starts_with("MESSAGE_DELETE") || frame.kind == "VOICE_STATE_UPDATE" {
+                        arm_audit(q.recovery,now+250)
+                    }
+                }
+                state.pending.clear()
+                if q.inbox.len() > 0 { arm_audit(q.store,0) }
+            }
+            if q.reduced.swap(false,.AcqRel) {
+                audit_gap(mut db,journal,at,"Discord refused audit intents. Guild chat is connected with reduced coverage.")?
+                changed = true
+            }
+            if now >= state.settle {
+                if audit_settle(mut db,journal)? > 0 { arm_audit(q.posts,0) }
+                changed = true
+            }
+            if changed || state.settle == std.u64.MAX { state.settle = audit_due(mut db,ns,now)? }
+            arm_audit(q.store,std.num.min(state.cleanup,state.settle))
+        },
+        .Files => {
+            for _ in 0..4 { if !archive_next(mut db,journal)? { return } }
+            arm_audit(q.files,0)
+        },
+        .Posts => {
+            if now < state.send { arm_audit(q.posts,state.send); return }
+            provide { AuditQueue(journal.channel,journal.ns) } {
+                if deliver_bot(mut db,rest,journal.bot)? { state.send = tick()+1000 }
+            }
+            let delay = scalar(mut db,"""
+                SELECT greatest(0,extract(epoch FROM greatest(lease_until,next_attempt_at)-now())*1000)::bigint
+                FROM audit_log_events WHERE delivery_state='pending' ORDER BY event_id LIMIT 1
+                """)?
+            if !delay.is_empty() { arm_audit(q.posts,std.num.max(state.send,tick()+(std.num.parse_u64(delay) ?? 1000))) }
+        },
+        .Recovery => {
+            if now < state.refresh { arm_audit(q.recovery,state.refresh); return }
+            state.refresh = now+1000
+            audit_filters(mut db,mut journal)?
+            audit_recover(mut db,rest,mut journal,mut state.recovery,at,q)?
+        },
+    }
+}
+
+priv fn audit_due(mut db: pg.Conn, ns: str, now: u64) -> u64 needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+    let delay = scalar(mut db,"""
+        SELECT greatest(0,extract(epoch FROM least(min(queued)+interval '4 seconds',
+          CASE WHEN NOT EXISTS (SELECT 1 FROM $ns.audit_downloads) THEN max(queued)+interval '1.5 seconds' END)-now())*1000)::bigint
+        FROM (SELECT queued FROM $ns.audit_pending ORDER BY id LIMIT 4096) batch HAVING count(*)>0
+        """)?
+    if delay.is_empty() { return std.u64.MAX }
+    now+(std.num.parse_u64(delay) ?? 1500)
+}
+
+priv fn audit_worker(bus: Bus, rest: discord.Rest, cfg: Config, connection: pg.Config, task: AuditTask, alarm: AuditAlarm)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Stdio, tls.Tls, crypto.Crypto } {
+    if !owns(cfg,.Audit) { return }
+    let journal = AuditLog { guild: cfg.room.guild.clone(), channel: cfg.audit_channel.clone(), bot: cfg.application.clone(), brand: cfg.brand.clone() }
+    let state = AuditState {}
+    provide { http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: cfg.lab.is_some(), allow_private_ips: cfg.lab.is_some() }), discord.Online } {
+        while !bus.stop.load(.Acquire) {
+            let _ = alarm.wake.recv() ?? return
+            let db = pg.connect(connection) ?? { log("audit_database_unavailable",0); arm_audit(alarm,tick()+5000); continue }
+            defer { db.close() }
+            while !bus.stop.load(.Acquire) {
+                if (try audit_pass(mut db,mut state,mut journal,bus.audit,rest,task)).is_err() {
+                    log("audit_retry",0)
+                    arm_audit(alarm,tick()+5000)
+                    break
+                }
+                let _ = alarm.wake.recv() ?? return
+            }
+        }
+    }
+}

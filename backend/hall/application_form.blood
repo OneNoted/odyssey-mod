@@ -1,0 +1,138 @@
+namespace hall
+
+@derive(std.Json)
+priv struct Form { pages: Vec<FormPage> }
+
+@derive(std.Json)
+priv struct FormPage { title: str, questions: Vec<Question> }
+
+@derive(std.Json)
+priv struct Question {
+    key: str, label: str, description: Option<str>, required: bool,
+    kind: Map<str,QuestionSpec>, condition: Option<ShowIf>,
+}
+
+@derive(std.Json)
+priv struct ShowIf { question: str, value: str }
+
+@derive(std.Json)
+priv struct QuestionSpec {
+    min: u64 = 1, max: u64 = 1, options: Vec<discord.Choice> = [],
+    style: str = "", placeholder: Option<str>,
+}
+
+@derive(std.Json, Eq)
+priv struct FormAnswer {
+    @std.Json(omit_empty) text: Option<str> = .None,
+    @std.Json(omit_empty) choice: Option<str> = .None,
+    @std.Json(omit_empty) choices: Option<Vec<str>> = .None,
+}
+
+priv fn selected(a: FormAnswer) -> Vec<str> {
+    if a.choice is .Some(value) { return [value.clone()] }
+    a.choices.clone() ?? []
+}
+
+priv fn visible(q: Question, answers: Map<str,FormAnswer>) -> bool {
+    let .Some(c) = q.condition else { return true }
+    let .Some(a) = answers.get_view(c.question) else { return false }
+    selected(a).contains(c.value)
+}
+
+priv fn dropdown(q: Question) -> bool { q.kind.contains("single_choice") || q.kind.contains("multi_choice") }
+
+priv fn spec(q: Question) -> QuestionSpec { q.kind.values_view()[0].clone() }
+
+priv fn valid_form(form: Form) -> bool {
+    let keys: Set<str> = Set.new()
+    if form.pages.is_empty() { return false }
+    for page in form.pages {
+        if page.questions.is_empty() || page.questions.len() > 5 { return false }
+        for q in page.questions {
+            if q.kind.len() != 1 || q.key.is_empty() || q.label.trim().is_empty() || q.label.char_count() > 45 || !keys.insert(q.key.clone()) { return false }
+            let s = spec(q)
+            if s.min > s.max || s.max == 0 { return false }
+            if dropdown(q) {
+                if s.options.len() < s.max || s.options.len() > 25 { return false }
+            } else if !(q.kind.contains("short_text") || q.kind.contains("paragraph")) || s.max > 4000 { return false }
+        }
+    }
+    true
+}
+
+priv fn single_popup(form: Form) -> bool {
+    let written: u64 = 0
+    let choices: u64 = 0
+    let always = false
+    for page in form.pages {
+        for q in page.questions {
+            if dropdown(q) { choices += 1 }
+            else {
+                written += 1
+                always = always || q.condition.is_none()
+            }
+        }
+    }
+    always && written <= 5 && choices <= 12
+}
+
+priv fn accepts(q: Question, a: FormAnswer) -> bool {
+    let s = spec(q)
+    if !dropdown(q) {
+        let .Some(text) = a.text else { return false }
+        let n = text.char_count()
+        return !text.trim().is_empty() && n >= s.min && n <= s.max && a.choice.is_none() && a.choices.is_none()
+    }
+    if a.text.is_some() || a.choice.is_some() != q.kind.contains("single_choice")
+        || a.choices.is_some() != q.kind.contains("multi_choice") { return false }
+    let values = selected(a)
+    if values.len() < s.min || values.len() > s.max || values.is_empty() { return false }
+    let seen: Set<str> = Set.new()
+    for v in values {
+        if !seen.insert(v.clone()) || s.options.find_index({ opt => opt.value == v }).is_none() { return false }
+    }
+    true
+}
+
+priv fn check_answers(form: Form, mut answers: Map<str,FormAnswer>) -> str {
+    let problem = ""
+    for i in 0..form.pages.len() {
+        for q in form.pages[i].questions {
+            if !visible(q,answers) {
+                let _ = answers.remove(q.key)
+                continue
+            }
+            let ok = if answers.get_view(q.key) is .Some(answer) { accepts(q,answer) } else { !q.required }
+            if !ok && problem.is_empty() { problem = "Please check “${q.label}”." }
+        }
+    }
+    problem
+}
+
+priv fn pick_answer(q: Question, values: Vec<str>) -> Option<FormAnswer> {
+    if values.is_empty() { return .None }
+    if q.kind.contains("single_choice") && values.len() == 1 { return .Some(FormAnswer { choice: .Some(values[0].clone()) }) }
+    .Some(FormAnswer { choices: .Some(values.clone()) })
+}
+
+priv fn popup_fields(source: str) -> Option<Map<str,std.json.Value>> {
+    let fields = std.json.decode<Vec<std.json.Value>>(source) ?? return .None
+    if fields.is_empty() || fields.len() > 5 { return .None }
+    let out: Map<str,std.json.Value> = Map.new()
+    for label in fields {
+        let input = field(label,"component")
+        let key = string(input,"custom_id")
+        if key.is_empty() || out.contains(key) { return .None }
+        out.insert(key,input)
+    }
+    .Some(out)
+}
+
+priv fn read_field(q: Question, input: std.json.Value) -> Option<FormAnswer> fails { Malformed } {
+    let kind = number(input,"type")
+    if kind != 4 { fail Malformed { at: 0 } }
+    let value = field(input,"value").as_str() ?? fail Malformed { at: 0 }
+    if value.contains("\0") || value.char_count() > spec(q).max { fail Malformed { at: 0 } }
+    if value.trim().is_empty() && !q.required { return .None }
+    .Some(FormAnswer { text: .Some(if q.key == "ign" { value.trim() } else { value.clone() }) })
+}

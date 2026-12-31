@@ -1,0 +1,353 @@
+namespace hall
+
+priv const VISITOR: str = "22222222-aaaa-4444-9999-eeeeeeeeeeee"
+
+priv fn territory_fixture(mut db: pg.Conn) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, tls.Tls } fails { std.sys.IoError, pg.Error, Malformed } {
+    let path = if std.sys.Fs.exists("hall/territory_test.sql")? { "hall/" } else { "" }
+    let _ = db.simple_query(std.sys.Fs.read_text("${path}territory_test.sql")?)?
+}
+
+priv fn land(name: str, owner: str = HOME, date: str = "2026-01-03T00:00:00Z", x: i64 = 10) -> str {
+    let tag = if owner == HOME { "Ash" } else if owner == VISITOR { "Elm" } else { "Oak" }
+    """
+    "${name}":{"guild":{"name":"${tag} Lodge","uuid":"$owner","prefix":"$tag","hq":"Spring"},"acquired":"$date",
+    "location":{"start":[$x,-1700],"end":[${x+150},-1560]}}
+    """
+}
+
+test "territory lists reject incomplete owners and dates but tolerate missing map data" {
+    let body = "{${land("Spring")}}"
+    for bad in ["{}",body.replace("\"guild\"","\"lost\""),body.replace("\"prefix\"","\"other\""),
+        body.replace("2026-01","bad"),body.replace(HOME,"unknown"),body.replace("acquired","missing")] {
+        assert (try territory_list(bad)).is_err()
+    }
+    let item = territory_list(body.replace("-1700","0"))?
+    assert item[0].hq == .Some(true) && item[0].location.is_none()
+    assert territory_list(r#"{"Field":{"guild":{"name":null,"prefix":null,"uuid":null},"acquired":null}}"#)?[0].uuid.is_none()
+}
+
+test "territory lists carry treasury, defences and resources in one fixed order" {
+    let entry = r#"{"Field":{"guild":null,"acquired":null,"treasury":"VERY_LOW","defences":"HIGH","resources":[
+        {"type":"CROP","baseGeneration":3600,"generation":3600,"stored":7,"limit":1200},{"type":"SALT","baseGeneration":1,"generation":1,"stored":1,"limit":1},
+        {"type":"EMERALD","baseGeneration":18000,"generation":9900,"stored":19955,"limit":3000000000},{"type":"ORE","baseGeneration":3600,"generation":-1,"stored":0,"limit":0}]}}"#
+    let works = territory_list(entry)?[0].works
+    assert works.treasury == .Some(0) && works.defences == .Some(3)
+    assert works.base == [18000,0,0,0,3600] && works.production == [9900,0,0,0,3600] && works.stored == [19955,0,0,0,7] && works.limit == [1000000000,0,0,0,1200]
+    let old = territory_list(entry.replace("\"baseGeneration\":18000,",""))?[0].works
+    assert old.base.is_empty() && old.production == works.production && old.stored == works.stored && old.limit == works.limit
+    let bare = territory_list(entry.replace("VERY_LOW","SOON").replace("\"generation","\"rate"))?[0].works
+    assert bare.treasury.is_none() && bare.base.is_empty() && bare.production.is_empty() && bare.stored.is_empty() && bare.limit.is_empty()
+}
+
+@tag("postgres")
+test "territory ledger seeds silently and freezes home transitions once in acquisition order" {
+    provide { crypto.Unaudited, std.sys.Host, tls.Disabled, discord.Offline, TerritoryQueue("82","47",true,"") } {
+        let (db, _) = test_database(territory_fixture)?
+        defer { db.close() }
+        let home: Vec<str> = [HOME,FIRST]
+        let seed = territory_list("{${land("Spring")},${land("Hill",VISITOR,"2026-01-04T00:00:00Z",200)},${land("Wood")}}")?
+        let changed = territory_list("{${land("Spring",VISITOR,"2026-01-04T00:00:00Z")},${land("Hill",HOME,"2026-01-05T00:00:00Z",200)},${land("Wood",FIRST,"2026-01-06T00:00:00Z")}}")?
+        assert capture_territories(mut db,"1",seed,home,"47")? == 0
+        assert capture_territories(mut db,"3",changed,home,"47")? == 3
+        assert capture_territories(mut db,"2",seed,home,"47")? == 0
+        assert capture_territories(mut db,"4",changed,home,"47")? == 0
+        assert capture_territories(mut db,"5",seed,home,"47")? == 0
+        let future = territory_list("{${land("Spring",HOME,"2099-01-01T00:00:00Z")}}")?
+        assert capture_territories(mut db,"6",future,home,"47")? == 0
+        let result = rows(mut db,"SELECT change,alert_role_id,previous_guild_territories,previous_hq,map_section FROM territory_transitions ORDER BY transition_id")?
+        assert result.len() == 3 && result[0][0] == "loss" && result[1][0] == "gain" && result[2][0] == "transfer"
+        assert result[0][1] == "47" && result[0][2] == "1" && result[0][3] == "t" && result[2][1].is_empty()
+        let map = std.json.decode<Section>(result[0][4])?
+        assert map.focus.prefix == .Some("Elm") && map.neighbours.len() == 2 && area_name(map.focus.bounds) == "Detlas"
+        let png = territory_png(map,0xed4245,true) ?? fail NotFound {}
+        let pixels = image.png_decode(png.bytes,image.Caps.default(),.Libpng)?
+        assert pixels.w == 960 && pixels.h == 480
+        assert pixels.pixels[0] == 0x16 && pixels.pixels[960*4+4] == 0x0b
+        let fallback = territory_png(map,0xed4245,true,"missing") ?? fail NotFound {}
+        assert fallback.bytes == png.bytes
+        let rest = test_bot()?
+        defer rest.close()
+        discord.Fake.reply(200,r#"{"id":"11"}"#)
+        assert deliver_bot(mut db,rest,"90")?
+        assert discord.Fake.requests()[0].body is .Bytes { .. }
+    }
+}
+priv fn recent_losses(mut db: pg.Conn) needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+    let _ = db.simple_query("""
+        INSERT INTO territory_transitions(territory,change,previous_guild_uuid,previous_guild_name,previous_guild_prefix,
+          previous_guild_territories,acquired_at,observed_at,alert_role_id,previous_acquired_at)
+        SELECT x,'loss','aaaaaaaa-2222-4333-8444-555555555555','Ash Lodge','Ash',2,
+          now()-interval '10 minutes',now(),'47',now()-interval '72 minutes' FROM unnest(ARRAY['Spring','Hill','Grove','Wood']) x;
+        INSERT INTO territory_ffa VALUES ('Spring');
+        UPDATE territory_transitions SET acquired_at=now()-interval '2 hours' WHERE territory='Wood'
+        """)?
+}
+
+@tag("postgres")
+test "territory cards only ping recent non FFA losses once an hour" {
+    provide { crypto.Unaudited, std.sys.Host, tls.Disabled, discord.Offline, TerritoryQueue("82","47",true,"") } {
+        let (db, _) = test_database(territory_fixture)?
+        defer { db.close() }
+        recent_losses(mut db)?
+        let rest = test_bot()?
+        defer rest.close()
+        for n in 0..4 {
+            if n == 3 { let _ = db.simple_query("DELETE FROM territory_alert_mentions")? }
+            discord.Fake.reply(200,"{\"id\":\"${n+10}\"}")
+            assert deliver_bot(mut db,rest,"90")?
+            let .Json { data } = discord.Fake.requests()[n].body else { fail NotFound {} }
+            assert data.contains("<@&47>") == (n == 1)
+            assert data.contains("Held for 1h 2m") == (n != 3)
+            assert data.contains("t${n+1}") && data.contains("\"enforce_nonce\":true")
+            if n == 0 { assert data.contains("🌸 FFA") }
+        }
+        assert !deliver_bot(mut db,rest,"90")?
+        assert scalar(mut db,"SELECT count(*) FROM territory_transitions WHERE delivery_state='delivered'")? == "4"
+    }
+}
+
+@tag("postgres")
+test "an uncertain territory post recovers from the original card without resending" {
+    provide { crypto.Unaudited, std.sys.Host, tls.Disabled, discord.Offline, TerritoryQueue("82","47",false,"") } {
+        let (db, _) = test_database(territory_fixture)?
+        defer { db.close() }
+        recent_losses(mut db)?
+        let rest = test_bot()?
+        defer rest.close()
+        discord.Fake.push(.LostResponse)
+        discord.Fake.push(.LostResponse)
+        discord.Fake.push(.LostResponse)
+        let _ = deliver_bot(mut db,rest,"90")?
+        let _ = db.simple_query("UPDATE territory_transitions SET next_attempt_at=now(),unconfirmed_since=now()-interval '1 minute' WHERE transition_id=1")?
+        let stamp = scalar(mut db,"SELECT floor(extract(epoch FROM acquired_at))::bigint FROM territory_transitions WHERE transition_id=1")?
+        discord.Fake.reply(200,"""
+            [{"id":"65","channel_id":"82","author":{"id":"90"},"embeds":[{"title":"Ash lost Spring","description":${std.json.encode("Ash Lodge [Ash] (2) → Unclaimed\nAcquired <t:$stamp:f>")}}]}]
+            """)
+        assert deliver_bot(mut db,rest,"90")?
+        assert scalar(mut db,"SELECT discord_message_id FROM territory_transitions WHERE transition_id=1")? == "65"
+        assert discord.Fake.requests().len() == 4 && discord.Fake.requests()[3].method is .Get
+    }
+}
+priv fn atlas_job(mut db: pg.Conn, mut svc: Service, data: str, kind: u64 = 2, permissions: str = "32", channel: str = "82")
+    -> Option<ResponseJob> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } fails { pg.Error } {
+    let raw = """
+        {"id":"7","guild_id":"60","channel_id":"$channel","type":$kind,"token":"fake","application_id":"90","app_permissions":"32768",
+        "message":{"id":"101","author":{"id":"90"}},"member":{"user":{"id":"1"},"permissions":"$permissions"},"data":$data}
+        """
+    let i = discord.parse_interaction(raw,std.sys.Clock.now()) ?? fail .Codec("interaction")
+    interaction(mut db,mut svc,i,std.json.Value.parse(raw) ?? fail .Codec("command"))?
+}
+
+@tag("postgres")
+test "FFA suggestions, atomic edits, buttons and context lookups honour guild ownership and Manage Server" {
+    provide { crypto.Unaudited, std.sys.Host, tls.Disabled } {
+        let (db, _) = test_database(territory_fixture)?
+        defer { db.close() }
+        let svc = sandbox_service()?
+        svc.config.territory_channel = "82"
+        let check = r#"{"name":"ffa","options":[{"name":"check","options":[{"name":"territory","value":"spring"}]}]}"#
+        assert atlas_job(mut db,mut svc,check)?.is_none()
+        svc.config.features = [.Territory]
+        let home: Vec<str> = [HOME]
+        let seed = territory_list("{${land("Spring")},${land("Hill")}}")?
+        let _ = capture_territories(mut db,"1",seed,home,"47")?
+        let suggestions = atlas_job(mut db,mut svc,check.replace("spring","detl"),4)? ?? fail NotFound {}
+        let .Some(.Autocomplete { choices }) = suggestions.reply else { fail NotFound {} }
+        assert choices.contains("Spring") && choices.contains("Hill")
+        let detail = atlas_job(mut db,mut svc,check)? ?? fail NotFound {}
+        let info = ffa_answer(mut db,svc.config,detail)?
+        assert info.files.len() == 1 && info.body.contains("Ash HQ") && info.body.contains("$FFA_CODE:add:Spring")
+        let add = check.replace("check","add").replace("spring","Spring, Hill")
+        let denied = atlas_job(mut db,mut svc,add,2,"0")? ?? fail NotFound {}
+        assert ffa_answer(mut db,svc.config,denied)?.body.contains("Manage Server")
+        let bad = atlas_job(mut db,mut svc,add.replace("Hill","Unknown"))? ?? fail NotFound {}
+        assert ffa_answer(mut db,svc.config,bad)?.body.contains("Nothing changed")
+        assert scalar(mut db,"SELECT count(*) FROM territory_ffa")? == "0"
+        let good = atlas_job(mut db,mut svc,add)? ?? fail NotFound {}
+        assert ffa_answer(mut db,svc.config,good)?.body.contains("2 changed")
+        let list = atlas_job(mut db,mut svc,r#"{"name":"ffa","options":[{"name":"list"}]}"#)? ?? fail NotFound {}
+        assert ffa_answer(mut db,svc.config,list)?.body.contains("Detlas")
+        let button = "{\"component_type\":2,\"custom_id\":\"$FFA_CODE:remove:Spring\"}"
+        let refused = atlas_job(mut db,mut svc,button,3,"0")? ?? fail NotFound {}
+        assert ffa_answer(mut db,svc.config,refused)?.body.contains("Manage Server")
+        let remove = atlas_job(mut db,mut svc,button,3)? ?? fail NotFound {}
+        assert remove.reply is .Some(.DeferUpdate) && ffa_answer(mut db,svc.config,remove)?.body.contains("1 changed")
+        assert scalar(mut db,"SELECT territory FROM territory_ffa")? == "Hill"
+        let _ = capture_territories(mut db,"2",territory_list("{${land("Hill",VISITOR,"2026-01-04T00:00:00Z")}}")?,home,"47")?
+        assert scalar(mut db,"SELECT alert_role_id FROM territory_transitions")?.is_empty()
+        let _ = db.simple_query("UPDATE territory_transitions SET discord_message_id='77',delivery_state='delivered',terminal_at=now()")?
+        let menu = r#"{"name":"Territory details","target_id":"77"}"#
+        let other = atlas_job(mut db,mut svc,menu,2,"32","80")? ?? fail NotFound {}
+        assert ffa_answer(mut db,svc.config,other)?.body.contains("Select a territory alert")
+        let posted = atlas_job(mut db,mut svc,menu,2,"0")? ?? fail NotFound {}
+        let lookup = ffa_answer(mut db,svc.config,posted)?
+        assert lookup.body.contains("Hill") && lookup.body.contains("FFA") && !lookup.body.contains(FFA_CODE)
+    }
+}
+
+@tag("postgres")
+test "the territory poll refuses damaged responses without advancing the watermark" {
+    provide { crypto.Unaudited, std.sys.Host, tls.Disabled, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let (db, _) = test_database(territory_fixture)?
+        defer { db.close() }
+        let svc = sandbox_service()?
+        let homes: Vec<str> = [HOME]
+        let alarm = AuditAlarm {}
+        defer release_alarm(move alarm)
+        let rich = land("Hill").replace("\"acquired\"",r#""treasury":"HIGH","resources":[{"type":"FISH","baseGeneration":7200,"generation":3600,"stored":5,"limit":1200}],"acquired""#)
+        http.ClientStubCtrl.on_get("/v3/guild/list/territory",200,"{$rich}")
+        let scan = poll_territories(mut db,svc.config,homes,alarm)?
+        assert scalar(mut db,"SELECT territory FROM territory_owners")? == "Hill"
+        let shown = territory_json(mut db,scan)?
+        assert shown.contains(r#""treasury":3,"base":[0,0,0,7200,0],"production":[0,0,0,3600,0],"stored":[0,0,0,5,0],"limit":[0,0,0,1200,0]"#) && !shown.contains("defences")
+        assert !territory_json(mut db)?.contains("treasury")
+        http.ClientStubCtrl.on_get("/api/territories",200,"""
+            {"Hill":{"guild":{"uuid":"$HOME","color":[30,60,90],"name":"Other"}}}
+            """)
+        refresh_colors(mut db,.None)?
+        assert scalar(mut db,"SELECT guild_name FROM territory_owners")? == "Ash Lodge"
+        let .Some(plot) = places(mut db)?[0].plot else { fail NotFound {} }
+        assert plot.color == [30,60,90]
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on_get("/v3/guild/list/territory",200,r#"{"Hill":{"acquired":null}}"#)
+        assert (try poll_territories(mut db,svc.config,homes,alarm)).is_err()
+        assert scalar(mut db,"SELECT ticket FROM territory_list_watermark")? == "1"
+    }
+}
+@tag("postgres")
+test "a quiet Hall wakes on the next scan and posts a loss without an idle sender tick" {
+    provide { crypto.Unaudited, std.sys.Host, tls.Disabled, discord.Offline, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let (db, _) = test_database(territory_fixture)?
+        defer { db.close() }
+        let poll = std.sys.Poll.open()?
+        defer std.sys.Poll.close(mut poll)?
+        let wake = poll.waker(std.sys.Token { raw: 0 })?
+        let bus = Bus { land_send: AuditAlarm { poll: .Some(wake.share()) }, wake: move wake }
+        defer release_bus(move bus)
+        let svc = sandbox_service()?
+        svc.config.features = [.Territory]
+        svc.config.territory_channel = "82"
+        svc.hall.directory.connected = false
+        svc.hall.peers.clear()
+        let due = Timers { roster: std.u64.MAX, presentation: std.u64.MAX, cleanup: std.u64.MAX, heartbeat: std.u64.MAX }
+        let sockets: Vec<Socket> = []
+        let rest = test_bot()?
+        defer rest.close()
+        provide { std.sim.SimClockStore, std.sim.SimClock } {
+            for turn in 0..4 {
+                work(mut db,mut svc,mut due,bus,mut sockets)?
+                if turn == 0 {
+                    assert bus.land_send.wake.try_recv().is_ok()
+                    territory_pass(mut db,rest,svc.config,bus.land_send)?
+                }
+                let .Ok(homes) = bus.land_scan.try_recv() else { fail NotFound {} }
+                http.ClientStubCtrl.clear_routes()
+                let holding = if turn == 0 { land("Hill") } else { land("Hill",VISITOR,"2026-01-04T00:00:00Z") }
+                http.ClientStubCtrl.on_get("/v3/guild/list/territory",200,"{$holding}")
+                let _ = poll_territories(mut db,svc.config,homes,bus.land_send)?
+                if turn == 1 {
+                    assert bus.wake.signal_count() == 1
+                    work(mut db,mut svc,mut due,bus,mut sockets)?
+                    assert bus.land_send.wake.try_recv().is_ok()
+                    mod_guild("90","84992")
+                    discord.Fake.reply(200,r#"{"id":"82","name":"alerts","type":0,"guild_id":"60","permission_overwrites":[]}"#)
+                    discord.Fake.reply(200,r#"{"id":"65"}"#)
+                    territory_pass(mut db,rest,svc.config,bus.land_send)?
+                    assert scalar(mut db,"SELECT discord_message_id FROM territory_transitions WHERE change='loss'")? == "65"
+                }
+                assert bus.land_send.at.load(.Acquire) == std.u64.MAX && bus.land_send.wake.try_recv().is_err()
+                assert deadline(svc,due,tick()) == tick()+10000
+                std.sys.Clock.sleep(std.time.seconds(10))
+            }
+            assert discord.Fake.requests().len() == 4 && bus.wake.signal_count() == 1
+        }
+    }
+}
+
+@tag("postgres")
+test "public territories share one version across callers and expire without a scan" {
+    provide { crypto.Unaudited, std.sys.Host, tls.Disabled } {
+        let (db, _) = test_database(territory_fixture)?
+        defer { db.close() }
+        let svc = sandbox_service()?
+        let path = "/api/v3/territories"
+        assert routed(mut db,mut svc,path)?.status == 404
+        svc.config.features = [.Territory]
+        let cold = routed(mut db,mut svc,path)?
+        assert cold.status == 503 && response(cold).contains("Cache-Control: no-store")
+        let _ = db.simple_query("""
+            INSERT INTO territory_owners(territory,guild_uuid,guild_name,guild_prefix,acquired_at,observed_at,is_hq) VALUES
+            ('Spring','$HOME','Ash Lodge','Ash',null,now(),true),
+            ('King''s Ridge','$HOME','Ash Lodge','Ash',to_timestamp(1760000000),now(),false),
+            ('Brook',null,null,null,null,now(),null),
+            ('Wood','$VISITOR','Elm Lodge','Elm',to_timestamp(1760000030),now(),false);
+            INSERT INTO territory_guild_colors VALUES ('$HOME',1193046);
+            INSERT INTO territory_ffa VALUES ('Brook'),('Hidden')
+            """)?
+        let body = territory_json(mut db)?
+        let list = std.json.decode<TerritoryList>(body)?
+        assert list.guilds.len() == 2 && list.territories.len() == 4 && !body.contains("Hidden")
+        assert list.guilds[0].id == HOME && list.guilds[0].color == 1193046
+        assert list.guilds[1].color == std.hash.crc32("Elm Lodge")>>8
+        assert list.territories[0].guild.is_none() && list.territories[0].since.is_none()
+        assert list.territories[1].name == "King's Ridge" && list.territories[1].since == .Some(1760000000)
+        assert list.territories[1].guild == .Some(0) && list.territories[2].guild == .Some(0) && list.territories[2].hq
+        assert list.territories[3].guild == .Some(1) && list.territories[2].since.is_none()
+        let _ = db.simple_query("DELETE FROM territory_ffa; UPDATE territory_owners SET observed_at=now()")?
+        assert territory_json(mut db)? == body
+        let _ = db.simple_query("UPDATE territory_guild_colors SET rgb=0")?
+        let changed = territory_json(mut db)?
+        assert changed != body
+        let _ = db.simple_query("UPDATE territory_owners SET guild_uuid='$VISITOR',guild_name='Elm Lodge',guild_prefix='Elm' WHERE territory='Spring'")?
+        assert territory_json(mut db)? != changed
+        let _ = db.simple_query("DROP TABLE pg_temp.territory_owners,pg_temp.territory_guild_colors")?
+        provide { std.sim.SimClockStore, std.sim.SimClock } {
+            update_map(mut svc.territories,body,tick()+90000)
+            let first = routed(mut db,mut svc,path)?
+            assert first.status == 200 && first.body == body
+            let wire = response(first)
+            assert wire.contains("Cache-Control: public, max-age=5\r\n") && !wire.contains("no-store")
+            let tag = between(wire,"ETag: ","\r\n")
+            assert tag == "\"${hash(body)}\""
+            let cached = "GET $path HTTP/1.1\r\nHost: ridge.example\r\nAuthorization: Bearer ignored\r\nIf-None-Match: $tag\r\n\r\n"
+            let scan: u64 = 0
+            let .Whole { req } = http.next_request(cached,mut scan,8192) else { fail NotFound {} }
+            let hit = route(mut db,mut svc,req,cached,"192.0.2.2",9)?
+            assert hit.status == 304 && hit.body.is_empty() && hit.headers == first.headers
+            assert response(hit).contains("public, max-age=5") && !response(hit).contains("Content-Length")
+            for _ in 1..30 { assert routed(mut db,mut svc,path)?.status == 200 }
+            let busy = routed(mut db,mut svc,path)?
+            assert busy.status == 429 && response(busy).contains("no-store")
+            for _ in 0..128 { assert routed(mut db,mut svc,path)?.status == 429 }
+            assert route(mut db,mut svc,req,cached,"192.0.2.2",9)?.status == 304
+            std.sys.Clock.sleep(std.time.seconds(60))
+            update_map(mut svc.territories,body,tick()+90000)
+            std.sys.Clock.sleep(std.time.seconds(60))
+            assert route(mut db,mut svc,req,cached,"192.0.2.2",9)?.status == 304
+            update_map(mut svc.territories,changed,tick()+90000)
+            let new = route(mut db,mut svc,req,cached,"192.0.2.2",9)?
+            assert new.status == 200 && new.body == changed && new.headers != first.headers
+            std.sys.Clock.sleep(std.time.seconds(90))
+            assert routed(mut db,mut svc,path)?.status == 503
+        }
+    }
+}
+
+@tag("postgres")
+test "the map fits hundreds of holdings and never sends an oversized partial list" {
+    provide { crypto.Unaudited, std.sys.Host, tls.Disabled } {
+        let (db, _) = test_database(territory_fixture)?
+        defer { db.close() }
+        let seed = """
+            INSERT INTO territory_owners(territory,guild_uuid,guild_name,guild_prefix,acquired_at,observed_at)
+            SELECT 'High Meadow '||n,md5((n%100)::text)::uuid,'Flint Lodge '||(n%100),'F'||(n%100),to_timestamp(1760000000),now()
+            FROM generate_series(1,500) n
+            """
+        let _ = db.simple_query(seed)?
+        let body = territory_json(mut db)?
+        let list = std.json.decode<TerritoryList>(body)?
+        assert list.guilds.len() == 100 && list.territories.len() == 500 && body.len() < 65536
+        let _ = db.simple_query(seed.replace("1,500","501,4096"))?
+        assert (try territory_json(mut db)).is_err()
+    }
+}

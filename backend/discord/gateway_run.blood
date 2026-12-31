@@ -1,0 +1,174 @@
+namespace discord
+
+@derive(Copy, std.Json)
+priv struct Starts {
+    priv total: u64
+    priv remaining: u64
+    priv reset_after: u64
+    priv max_concurrency: u64
+}
+
+@derive(std.Json)
+priv struct Gateway { priv url: str, priv session_start_limit: Starts }
+
+priv fn pause(stop: std.sync.Atomic<bool>, ms: u64) needs { std.sys.Clock } {
+    let end = std.sys.Clock.now().saturating_add(ms.saturating_mul(MS))
+    while !stop.load(.Acquire) {
+        let left = end.saturating_sub(std.sys.Clock.now())
+        if left == 0 { return }
+        std.sys.Clock.sleep(std.time.nanos(std.num.min(left, 250 * MS)))
+    }
+}
+
+priv fn discover(rest: Rest, stop: std.sync.Atomic<bool>) -> str
+    needs { Transport, std.sys.Clock, std.sys.Random } fails { Stop }
+{
+    let backoff: u64 = 1000
+    while !stop.load(.Acquire) {
+        let response = rest.call(Request { method: .Get, path: "/gateway/bot" }) catch {
+            e => {
+                if e is .RateLimited { retry_ms } {
+                    pause(stop, std.num.max(1,retry_ms))
+                    continue
+                }
+                if e is .Api { status: 401, .. } { fail Stop.Unauthorized }
+                if e is .Api { status, .. } && status >= 400 && status < 500 && status != 408 {
+                    fail Stop.InvalidGateway
+                }
+                pause(stop, backoff)
+                backoff = std.num.min(backoff * 2, 60_000)
+                continue
+            }
+        }
+        let info = json<Gateway>(response.body) ?? fail Stop.InvalidGateway
+        let limit = info.session_start_limit
+        if limit.max_concurrency == 0 || limit.total < limit.remaining { fail .InvalidGateway }
+        if limit.remaining <= 1 { fail .SessionLimit { reset_after_ms: limit.reset_after } }
+        let url = gateway_url(info.url) ?? fail Stop.InvalidGateway
+        if limit.remaining <= limit.total/10 {
+            pause(stop, limit.reset_after / (limit.remaining - 1))
+        }
+        if stop.load(.Acquire) { fail .Closed }
+        return url
+    }
+    fail .Closed
+}
+
+priv fn read_gateway(mut ws: http.WsConn, mut s: Session, now: u64) -> Vec<Effect>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls }
+{
+    let until = std.num.min(now + 250 * MS, s.next_deadline() ?? std.u64.MAX)
+    let event = ws.next_event(until) catch {
+        e => {
+            if e is .Transport(.Timeout {}) { return [] }
+            if e is .Transport(.Tls { err: .Io { fault, .. } }) && fault.kind is .TimedOut { return [] }
+            return s.closed(.None, now)
+        }
+    }
+    let arrived = std.sys.Clock.now()
+    match event {
+        .Some(.Message(.Text(frame))) => s.receive(frame, arrived)
+        .Some(.Closed(.Clean(.Status { code, .. }))) => s.closed(.Some(code), arrived)
+        .None | .Some(.Closed(_)) | .Some(.Message(.Binary(_))) => s.closed(.None, arrived)
+        _ => []
+    }
+}
+
+@derive(Copy)
+pub enum Identify { Check, Begin }
+
+priv fn pump(mut ws: http.WsConn, mut s: Session, config: Config, stop: std.sync.Atomic<bool>, on: Event -> (), gate: Identify -> u64)
+    -> u64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } fails { Stop }
+{
+    let login_by = std.sys.Clock.now() + 30_000 * MS
+    let logged_in = false
+    while !stop.load(.Acquire) {
+        let now = std.sys.Clock.now()
+        let identifying = s.interval == 0 && s.seq.is_none()
+        let effects = if !logged_in && now >= login_by { s.closed(.None, now) }
+            else if (s.next_deadline() ?? std.u64.MAX) <= now { s.tick(now) }
+            else { read_gateway(mut ws, mut s, now) }
+        for effect in effects {
+            match effect {
+                .Stop(reason) => fail reason
+                .Reconnect { after_ms } => return after_ms
+                .Send(frame) => {
+                    if identifying && s.interval != 0 && gate(.Begin) != 0 { fail .Closed }
+                    ws.send_text(frame, now + 5000 * MS) ?? return reconnect(mut s)
+                }
+                .Event(event) => {
+                    if event is .Ready { application, .. } && application != config.application {
+                        fail .WrongApplication
+                    }
+                    if event is .Ready { .. } || event is .Resumed { logged_in = true }
+                    on(event)
+                    if event is .Dispatch { kind: "GUILD_CREATE", data, .. } && config.intents.bits & 2 != 0 {
+                        let guild = std.json.Cursor.new(data).opt_str("id") ?? .None
+                        if guild == .Some(config.guild.text()) {
+                            ws.send_text(request_members(config.guild), now + 5000 * MS) ?? return reconnect(mut s)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    fail .Closed
+}
+
+priv fn reconnect(mut s: Session) -> u64 {
+    let effects = s.closed(.None, 0)
+    if effects[0] is .Reconnect { after_ms } { return after_ms }
+    1000
+}
+
+pub fn run(rest: Rest, stop: std.sync.Atomic<bool>, on: Event -> (), intents: Option<Intents> = .None) -> Stop
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, tls.Tls }
+{
+    run_guarded(rest, stop, on, intents, { _ => 0u64 })
+}
+
+pub fn run_guarded(rest: Rest, stop: std.sync.Atomic<bool>, on: Event -> (), intents: Option<Intents>, gate: Identify -> u64, saved: Option<Resume> = .None) -> Stop
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, tls.Tls }
+{
+    provide { http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: rest.loopback.is_some(), allow_private_ips: rest.loopback.is_some() }), Online } {
+        let config = rest.config.clone()
+        if intents is .Some(requested) { config.intents = requested }
+        let s = Session.new(config.token, config.intents, 0.0)
+        if saved is .Some(previous) { restore(mut s,previous) }
+        let client = http.WsClientConfig { max_frame_bytes: 8 * 1024 * 1024, max_message_bytes: 8 * 1024 * 1024 }
+        while !stop.load(.Acquire) {
+            s.jitter = random_unit()
+            let url = if s.resume_url.is_empty() {
+                let gateway = discover(rest, stop) catch {
+                    Stop.SessionLimit { reset_after_ms } => {
+                        pause(stop, std.num.max(5000,reset_after_ms))
+                        continue
+                    }
+                    reason => return reason
+                }
+                let delay = gate(.Check)
+                if delay == std.u64.MAX { return .Closed }
+                pause(stop, delay)
+                if stop.load(.Acquire) { return .Closed }
+                gateway
+            } else { s.resume_url.clone() }
+            let target = if rest.loopback is .Some(port) { "ws://127.0.0.1:$port/gateway" } else { url }
+            let ws = http.WsConn.connect(target, [], .None, http.WsDialConfig { client, allow_insecure: rest.loopback.is_some(), allow_private_ips: rest.loopback.is_some() }) catch {
+                http.WsConnError.Protocol(_) | http.WsConnError.Transport(_) => {
+                    pause(stop, reconnect(mut s))
+                    continue
+                }
+            }
+            let wait = pump(mut ws, mut s, config, stop, on, gate) catch {
+                reason => {
+                    ws.close(.Status { code: 4000, reason: "handover" }, 1000)
+                    return reason
+                }
+            }
+            on(.Disconnected)
+            ws.close(.Status { code: 4000, reason: "reconnect" }, 1000)
+            pause(stop, if s.resume_url.is_empty() { std.num.max(5000,wait) } else { wait })
+        }
+        Stop.Closed
+    }
+}

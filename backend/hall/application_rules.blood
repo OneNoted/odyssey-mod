@@ -1,0 +1,126 @@
+namespace hall
+
+priv fn literal(text: str) -> std.json.Value { std.json.Value.parse(std.json.encode(text)) ?? .Null }
+
+priv fn rule_groups(svc: Service, s: std.json.Value, page: str) -> Vec<ApplicationGroup> {
+    let groups: Vec<ApplicationGroup> = []
+    if page=="reminders" || page.starts_with("reminder:") {
+        for (key,title) in [("ready_to_decide","Ready for a decision"),("no_votes","Still waiting for votes"),
+            ("accepted_not_joined","Invite still unclaimed"),("accepted_online","Approved player online")] {
+            let rule = field(field(s,"reminders"),key)
+            let ping = field(rule,"ping")
+            let day = key=="no_votes" || key=="accepted_not_joined"
+            let who = ping.as_str() ?? if ping.is_object() { "roles" } else if key=="no_votes" { "voters" } else if key=="ready_to_decide" { "managers" } else { "inviters" }
+            let first = duration_seconds(field(rule,"first_after"),if day { 86400 } else { 0 })/3600
+            let repeat = if rule.is_null() && day { 24u64 } else if rule.is_null() && key=="ready_to_decide" { 12 } else { duration_seconds(field(rule,"repeat_every"),0)/3600 }
+            let fields: Vec<Setting> = [
+                app_field("on","Send reminders",.Switch,literal("${field(rule,"enabled").as_bool() ?? true}")),
+                app_field("ping","Notify",.Choice,literal(who),"",1,app_choices([("voters","Voters"),("managers","Managers"),("inviters","Inviters"),("roles","Specific roles")])),
+                app_field("roles","Specific roles",.Roles,field(ping,"roles"),"Only used for specific roles.",25),
+                app_field("first","First reminder",.Choice,literal("$first"),"",1,app_choices([("0","Right away"),("1","After 1 hour"),("6","After 6 hours"),("24","After a day")])),
+            ]
+            if key!="accepted_online" {
+                fields.push(app_field("repeat","Repeat",.Choice,literal(if repeat==0 { "never" } else { "$repeat" }),"",1,
+                    app_choices([("never","Never"),("12","Every 12 hours"),("24","Daily"),("48","Every other day")])))
+            }
+            groups.push(ApplicationGroup { id: "reminder:$key", title: title.clone(), fields })
+        }
+        return groups
+    }
+    let parts = page.split(":")
+    if parts.len()<2 { return [] }
+    let key = parts[1]
+    let track = svc.config.tracks.get_view(key) ?? return []
+    let local = track.prefix.is_empty()
+    let ops: Vec<str> = if local { ["accept","reject"] } else { ["invite","priority","guild","reject"] }
+    for op in ops {
+        let r = track_rule(s,key,local,op) ?? continue
+        let approval = app_choices([("none","None"),("half","Half"),("two","Two thirds"),("three","Three quarters")])
+        let ratio = match std.json.encode(r.min_approval) { "[1,2]" => "half", "[2,3]" => "two", "[3,4]" => "three", "null" => "none", _ => "current" }
+        if ratio=="current" && r.min_approval is .Some(pair) {
+            approval.push(discord.Choice { value: "current", label: "${pair[0]} of ${pair[1]}" })
+        }
+        groups.push(ApplicationGroup { id: "rule:$key:${decision_key(op)}", title: "${track.name} · ${decision_name(op)}", fields: [
+            app_field("wait","Wait in hours",.Number,if r.wait is .Some(w) { .from_u64(w[0]/3600) } else { .Null },"Leave blank for no wait.",4294967295),
+            app_field("votes","Votes needed",.Number,.from_u64(r.min_votes),"",4294967295),
+            app_field("approval","Approval",.Choice,literal(ratio),"",1,approval),
+            app_field("up","Fast-track upvotes",.Number,if r.fast_track is .Some(f) { .from_u64(f.min_up) } else { .Null },"Leave blank to turn off fast tracking.",4294967295),
+            app_field("down","Maximum downvotes for fast track",.Number,.from_u64(if r.fast_track is .Some(f) { f.max_down } else { 0 }),"",4294967295)] })
+    }
+    groups.push(ApplicationGroup { id: "emoji:$key", title: "Vote emoji for all tracks", fields: [
+        app_field("up","In favour",.Name,literal(vote_glyph(s,"up")),"Unicode or a server emoji like <:name:id>.",64),
+        app_field("down","Against",.Name,literal(vote_glyph(s,"down")),"Unicode or a server emoji like <:name:id>.",64)] })
+    groups
+}
+
+priv fn setting_emoji(svc: Service, text: str) -> Option<str> {
+    if text.starts_with("<") && text.ends_with(">") && svc.hall.directory.emoji.values_view().find_index({ e => e==text }).is_some() {
+        let inside = text[1..text.len()-1].clone()
+        let parts = inside.split(":")
+        if parts.len()!=3 { return .None }
+        let icon = discord.Emoji { name: parts[1].clone(), id: .Some(parts[2].clone()), animated: .Some(parts[0]=="a") }
+        return .Some("{\"custom\":${std.json.encode(icon)}}")
+    }
+    if text.is_empty() || std.text.grapheme_count(text)!=1 || !svc.config.vote_symbols.contains(" $text ") { return .None }
+    .Some("{\"unicode\":${std.json.encode(text)}}")
+}
+
+priv fn rule_change(svc: Service, s: std.json.Value, group: str, v: Values) -> std.json.Value fails { pg.Error } {
+    let path = group.split(":")
+    let key = path[1]
+    if path[0]=="reminder" {
+        let ping = std.json.encode(one(v,"ping"))
+        if one(v,"ping")=="roles" { ping = "{\"roles\":${std.json.encode(values(v,"roles"))}}" }
+        let first = std.num.parse_u64(one(v,"first")) ?? fail .Codec("first reminder")
+        let repeat = if (try std.num.parse_u64(one(v,"repeat"))).ok() is .Some(n) { "[${3600*n},0]" } else { "null" }
+        let data = """
+            {"enabled":${one(v,"on")},"ping":$ping,"first_after":[${3600*first},0],"repeat_every":$repeat}
+            """
+        return with_key(s,"reminders",with_key(field(s,"reminders"),key,data)?.encode())?
+    }
+    if path[0]=="emoji" {
+        let up = setting_emoji(svc,one(v,"up")) ?? fail .Codec("up")
+        let down = setting_emoji(svc,one(v,"down")) ?? fail .Codec("down")
+        return with_key(s,"vote_emoji","{\"up\":$up,\"down\":$down}")?
+    }
+    let rule = VoteRule { min_votes: std.num.parse_u64(one(v,"votes")) ?? fail .Codec("votes"),
+        min_approval: match one(v,"approval") {
+            "half" => .Some([1,2]), "two" => .Some([2,3]), "three" => .Some([3,4]), "none" => .None,
+            "current" => (track_rule(s,key,false,path[2]) ?? fail .Codec("approval")).min_approval,
+            _ => fail .Codec("approval"),
+        } }
+    if (try std.num.parse_u64(one(v,"wait"))).ok() is .Some(n) { rule.wait = .Some([n*3600,0]) }
+    if (try std.num.parse_u64(one(v,"up"))).ok() is .Some(n) {
+        rule.fast_track = .Some(FastTrack { min_up: n, max_down: std.num.parse_u64(one(v,"down")) ?? fail .Codec("down") })
+    }
+    let tracks = field(s,"tracks")
+    let track = field(tracks,key)
+    let rules = with_key(field(track,"rules"),path[2],std.json.encode(rule))?
+    with_key(s,"tracks",with_key(tracks,key,with_key(track,"rules",rules.encode())?.encode())?.encode())?
+}
+
+priv fn preview_rule(mut db: pg.Conn, mut svc: Service, p: Panel, actor: str, group: ApplicationGroup, v: Values) -> discord.Reply
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { pg.Error } {
+    let path = group.id.split(":")
+    let count = scalar(mut db,"""
+        SELECT count(*) FROM applications WHERE track=$1 AND (state='submitted' OR (state='queued' AND $2='reject'))
+        """,[path[1].clone(),path[2].clone()])?
+    let digest = std.crypto.sha256("${group.id}:${std.json.encode(v)}")
+    let key = "confirm:${std.enc.base64_str(digest[0..8],.UrlNoPad)}"
+    let inputs = v.clone()
+    inputs.fields.insert("group",[group.id.clone()])
+    svc.drafts.insert(actor.clone(),Draft { revision: p.revision, index: p.index, key: key.clone(), inputs, expires: tick()+900000 })
+    let details = "## ${group.title}\nThis change applies to **$count** open application${if count=="1" { "" } else { "s" }}. Staff still make the decision."
+    for f in group.fields {
+        let old = f.initial.get_cloned(0) ?? ""
+        let item = one(v,f.key)
+        for opt in f.options {
+            if opt.value==old { old=opt.label.clone() }
+            if opt.value==item { item=opt.label.clone() }
+        }
+        if old!=item { details.push("\n**${f.label}**  ·  ${if old.is_empty() { "None" } else { old }} → ${if item.is_empty() { "None" } else { item }}") }
+    }
+    settings_update(svc,[discord.Component.text(details),discord.Component.row([
+        discord.Component.button(panel_id(p,"app",key),"Save rule",1,false),
+        discord.Component.button(panel_id(p,"app","decisions:${path[1]}"),"Cancel",2,false)])])
+}

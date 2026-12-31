@@ -1,0 +1,190 @@
+namespace hall;
+
+priv fn install_room(mut db: pg.Conn, ns: str) needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+    let _ = db.simple_query("""
+        CREATE SEQUENCE IF NOT EXISTS $ns.relay_grant;
+        CREATE TABLE IF NOT EXISTS $ns.room_messages(
+            seq bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY, id uuid UNIQUE NOT NULL,
+            sent timestamptz NOT NULL, data jsonb NOT NULL, discord text UNIQUE,
+            quoted uuid, gone boolean NOT NULL DEFAULT false, uploader text,
+            post jsonb, retry_at timestamptz, first_try timestamptz, attempts integer NOT NULL DEFAULT 0);
+        ALTER TABLE $ns.room_messages ADD COLUMN IF NOT EXISTS speaker text, ADD COLUMN IF NOT EXISTS member_chat boolean NOT NULL DEFAULT false;
+        CREATE INDEX IF NOT EXISTS pending_chat ON $ns.room_messages(speaker,sent) WHERE speaker IS NOT NULL;
+        CREATE INDEX IF NOT EXISTS room_message_expiry ON $ns.room_messages(sent);
+        CREATE INDEX IF NOT EXISTS room_pending ON $ns.room_messages(seq) WHERE retry_at IS NOT NULL;
+        CREATE INDEX IF NOT EXISTS room_replies ON $ns.room_messages(quoted) WHERE quoted IS NOT NULL;
+        CREATE TABLE IF NOT EXISTS $ns.room_requests(
+            request uuid PRIMARY KEY, answer text NOT NULL, created timestamptz NOT NULL DEFAULT now());
+        ALTER TABLE $ns.room_requests ADD COLUMN IF NOT EXISTS person text;
+        CREATE TABLE IF NOT EXISTS $ns.room_visits(
+            person text PRIMARY KEY, expires timestamptz NOT NULL, floor bigint NOT NULL, entered timestamptz NOT NULL);
+        ALTER TABLE $ns.room_visits ADD COLUMN IF NOT EXISTS guild_floor bigint;
+        ALTER TABLE $ns.room_messages ADD COLUMN IF NOT EXISTS notify_on integer NOT NULL DEFAULT 1;
+        """)?
+}
+
+priv fn expire_room(mut db: pg.Conn, ns: str) needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+    let _ = db.simple_query("""
+        WITH expired AS (
+          DELETE FROM $ns.room_messages WHERE sent<=now()-interval '24 hours' RETURNING id
+        )
+        UPDATE $ns.room_messages SET data=data #- '{chat,reply,text}' #- '{chat,reply,from}'
+          WHERE quoted IN (SELECT id FROM expired) AND sent>now()-interval '24 hours';
+        DELETE FROM $ns.room_requests WHERE created<=now()-interval '30 days';
+        DELETE FROM $ns.room_visits WHERE expires<=now();
+        """)?
+}
+
+priv fn room_request(person: str, uuid: str, id: str) -> str {
+    review_uuid(hash("room/$person/$uuid/$id")[0..32].clone()) ?? ""
+}
+
+priv fn remember_ack(mut db: pg.Conn, ns: str, key: str, ack: Ack, person: str) -> str
+    needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+    scalar(mut db,"""
+        INSERT INTO $ns.room_requests(request,answer,person) VALUES($1::uuid,$2,$3)
+        ON CONFLICT(request) DO UPDATE SET answer=room_requests.answer RETURNING answer
+        """,[key.clone(),std.json.encode(ack),person.clone()])?
+}
+
+priv fn save_message(mut db: pg.Conn, ns: str, m: RoomMessage, post: str = "", uploader: str = "", speaker: str = "", member_chat: bool = false) -> u64
+    needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+    let quote = if m.chat.reply is .Some(q) { q.id.clone() } else { "" }
+    let seq = scalar(mut db,"""
+        INSERT INTO $ns.room_messages(id,sent,data,quoted,post,retry_at,uploader,speaker,member_chat)
+        VALUES($1::uuid,$2::timestamptz,$3::jsonb,nullif($4,'')::uuid,nullif($5,'')::jsonb,
+            CASE WHEN $5<>'' THEN now() END,nullif($6,''),nullif($7,''),$8::bool) RETURNING seq
+        """,[m.chat.id.clone(),m.chat.sent_at.clone(),std.json.encode(m),quote,post.clone(),uploader.clone(),speaker.clone(),"$member_chat"])?
+    std.num.parse_u64(seq) ?? fail .Codec("seq")
+}
+
+priv fn read_message(row: Vec<str>) -> RoomMessage needs { std.sys.Clock } fails { pg.Error } {
+    let m = std.json.decode<RoomMessage>(row[2]) ?? fail .Codec("message")
+    if m.chat.reply is .Some(q) {
+        let sent = (try std.time.parse_rfc3339(m.quoted_at)).ok()
+        if !(sent is .Some(at) && at.ns > std.sys.Clock.wall().ns-86400000000000) {
+            m.chat.reply = .Some(Quote { id: q.id.clone() })
+        }
+    }
+    m.chat.id = row[1].clone()
+    m.chat.seq = std.num.parse_u64(row[0]) ?? fail .Codec("seq")
+    m
+}
+
+priv fn quote_message(mut m: RoomMessage, target: RoomChat) {
+    m.quoted_guild = target.source == "guild"
+    m.quoted_seq = target.seq
+    m.quoted_at = target.sent_at.clone()
+    m.chat.reply = .Some(Quote { id: target.id.clone(), from: target.from.clone(), text: .Some(bounded(plain(target.text,[]),200,1)) })
+}
+
+priv fn resume_room(mut db: pg.Conn, mut p: Peer, ns: str, d: Directory, after: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { pg.Error } {
+    let since = std.num.max(p.floor,after)
+    if since >= 9223372036854775807 { return }
+    let history = rows(mut db,"""
+        WITH visible AS NOT MATERIALIZED (
+          SELECT seq,id,data,sent FROM $ns.room_messages WHERE seq>$1::bigint AND NOT gone
+            AND (data->'chat'->>'guild' IS NULL OR ($2::boolean AND seq>$5::bigint AND data->'chat'->>'guild'<>$3))
+            AND (nullif($4,'')::timestamptz IS NULL OR sent>=nullif($4,'')::timestamptz)
+        )
+        (SELECT seq,id,data FROM visible WHERE sent>now()-interval '10 minutes' ORDER BY seq DESC LIMIT 201)
+        UNION ALL (SELECT 0,NULL,NULL FROM visible WHERE sent<=now()-interval '10 minutes' LIMIT 1)
+        ORDER BY seq DESC
+        """,["$since","${p.access.guild_chat}",p.guild.clone(),p.entered.clone(),"${p.guild_floor}"])?
+    let gap = !history.is_empty() && history[history.len()-1][0]=="0"
+    if gap { let _ = history.try_pop() }
+    let notice = r#"{"type":"notice","code":"gap","text":"Some messages were missed."}"#
+    let used = p.tx.len()+frame_size(notice)
+    let frames: Vec<str> = []
+    for row in history {
+        if frames.len()==200 { gap = true; break }
+        let .Some(text) = room_payload(p,read_message(row)?,d) else { continue }
+        used += frame_size(text)
+        if used>TX_LIMIT || text.len()>65536 { gap = true; break }
+        frames.push(text)
+    }
+    if gap && p.tx.len()+frame_size(notice)<=TX_LIMIT { send(mut p,notice) }
+    while frames.try_pop() is .Some(text) { send(mut p,text) }
+}
+
+priv fn remove_messages(mut db: pg.Conn, mut hall: Hall, room: Room, event: std.json.Value)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { pg.Error } {
+    if string(event,"guild_id") != room.guild || string(event,"channel_id") != room.channel { return }
+    let ids: Vec<str> = []
+    let single = string(event,"id")
+    if snowflake(single) { ids.push(single) }
+    for raw in array(field(event,"ids")) {
+        let id = raw.as_str() ?? continue
+        if snowflake(id) { ids.push(id) }
+    }
+    if ids.is_empty() { return }
+    let ns = hall.book.space
+    let removed = rows(mut db,"""
+        WITH deleted AS (
+          UPDATE $ns.room_messages SET gone=true, data=data #- '{chat,text}' #- '{chat,files}' #- '{chat,items}' #- '{chat,reply}',
+            post=NULL, retry_at=NULL, uploader=NULL
+          WHERE NOT gone AND discord IN (SELECT jsonb_array_elements_text($1::jsonb))
+          RETURNING seq,id,data->'chat'->>'guild' AS guild,data->'chat'->>'sent_at' AS stamp
+        ), replies AS (
+          UPDATE $ns.room_messages SET data=data #- '{chat,reply,text}' #- '{chat,reply,from}'
+          WHERE quoted IN (SELECT id FROM deleted) AND coalesce(discord,'') NOT IN (SELECT jsonb_array_elements_text($1::jsonb))
+        ), erased AS (
+          UPDATE bridge_events SET body=NULL,item_shares='[]',redacted_at=now(),retry_at=NULL
+          WHERE event_id IN (SELECT id FROM deleted) AND source IN ('discord','wynn')
+        ) SELECT seq,id,guild,stamp FROM deleted
+        """,[std.json.encode(ids)])?
+    for row in removed {
+        let seq = std.num.parse_u64(row[0]) ?? fail .Codec("seq")
+        let guild: Option<str> = if row[2].is_empty() { .None } else { .Some(row[2].clone()) }
+        let json = std.json.encode(Gone { id: row[1].clone() })
+        hall.replay.lines.retain { c => c.id != row[1] }
+        for line in mut hall.replay.lines {
+            if line.reply.clone() is .Some(q) && q.discord_message is .Some(ref) && ids.contains(ref.message_id) { line.reply = .Some(Reply {}) }
+        }
+        for p in mut hall.peers {
+            if can_receive(p,seq,guild) && since_entry(p,row[3]) { send(mut p,json) }
+        }
+    }
+}
+priv fn guild_message(mut db: pg.Conn, h: Hall, r: Round, id: str, actor: Option<Player>) -> Option<RoomMessage>
+    needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+    let ns = h.book.space
+    let first = r.accepted.is_empty()
+    let fresh: Option<RoomMessage> = .None
+    let seq: Option<u64> = .None
+    let uploader = ""
+    if r.event.is_none() && first && actor is .Some(author) {
+        let sent = scalar(mut db,"SELECT to_char(accepted_at AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"') FROM bridge_events WHERE event_id=$1::uuid",[id.clone()])?
+        let chat = RoomChat { id: id.clone(), source: "guild", text: r.body.clone(), sent_at: sent,
+            guild: .Some(r.guild.clone()), author: .Some(author.username.clone()) }
+        for item in r.previews.items {
+            chat.items.push(Shared { kind: item.kind.clone(), encoded: item.encoded.clone(), color: item.color, name: item.name.clone() })
+        }
+        if !chat.items.is_empty() && r.previews.items[0].png.is_none() {
+            for w in r.witnesses {
+                if !w.request.is_empty() { uploader = w.digest.clone(); break }
+            }
+        }
+        let m = RoomMessage { chat }
+        if r.body.contains("@") {
+            let post = Post { event_id: id.clone(), channel: "bridge", username: author.username.clone(), text: r.body.clone(),
+                avatar: author.uuid.clone(), items: r.previews.items.clone() }
+            prepare_mentions(mut db,h,r.guild,mut post)?
+            m.users = post.allowed_users.clone()
+            m.roles = post.allowed_roles.clone()
+        }
+        m.chat.seq = save_message(mut db,ns,m,"",uploader)?
+        seq = .Some(m.chat.seq)
+        fresh = .Some(move m)
+    } else if r.event.is_none() {
+        seq = (try std.num.parse_u64(scalar(mut db,"SELECT seq FROM $ns.room_messages WHERE id=$1::uuid",[id.clone()])?)).ok()
+    }
+    for w in r.witnesses {
+        if w.request.is_empty() || (!first && w.id != r.witnesses[r.witnesses.len()-1].id) { continue }
+        let ack = Ack { id: w.request.clone(), ok: true, seq }
+        if !uploader.is_empty() && w.digest == uploader { ack.image = .Some(id.clone()) }
+        let _ = remember_ack(mut db,ns,w.id,ack,w.person)?
+    }
+    fresh
+}

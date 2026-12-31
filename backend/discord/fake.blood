@@ -1,0 +1,110 @@
+namespace discord
+
+pub enum Fault {
+    RateLimited { retry_after_ms: u64, global: bool }
+    Response(http.ClientResponse)
+    Disconnect
+    LostResponse
+    Accept
+    Timeout
+    ServerError
+}
+
+pub service Fake {
+    fn push(fault: Fault)
+    fn delay(ms: i64)
+    fn requests() -> Vec<http.ClientRequest>
+    fn accepted() -> u64
+}
+
+priv struct Script {
+    priv latency: i64 = 0
+    priv calls: Vec<http.ClientRequest> = []
+    priv replies: Vec<Fault> = []
+    priv nonces: Map<str, u64> = Map.new()
+    priv accepted: u64 = 0
+}
+
+priv fn accept(mut s: Script, req: http.ClientRequest) -> u64 {
+    let nonce = ""
+    if req.body is .Json { data } && req.url.contains("/channels/") && req.url.ends_with("/messages") {
+        let v = std.json.Value.parse(data) ?? std.json.Value.Null
+        if field(v, "enforce_nonce").as_bool() == .Some(true) { nonce = string(v, "nonce") }
+    }
+    if s.nonces.lookup(nonce) is .Some(id) { return id }
+    s.accepted += 1
+    if !nonce.is_empty() { s.nonces.insert(nonce, s.accepted) }
+    s.accepted
+}
+
+priv fn accepted_message(req: http.ClientRequest, id: u64) -> str {
+    let plain = "{\"id\":\"$id\"}"
+    let payload = match req.body {
+        .Bytes { data } => {
+            let at = std.bytes.find(data,0,data.len(),"\r\n\r\n")+4
+            if at>=data.len() { return plain }
+            let end = std.bytes.find(data,at,data.len(),"\r\n")
+            std.json.Value.parse_bytes(data[at..end]) ?? return plain
+        },
+        .Json { data } => std.json.Value.parse(data) ?? return plain,
+        _ => return plain,
+    }
+    let file = field(payload,"attachments").at(0) ?? return plain
+    let name = string(file,"filename")
+    let parts = field(payload,"components").encode()
+    let url = std.json.encode("attachment://$name")
+    if !parts.contains(url) { return plain }
+    let attachment = field(file,"id").as_str() ?? "$id"
+    let cdn = std.json.encode("https://cdn.discordapp.com/attachments/13/$attachment/$name?ex=deadbeef")
+    let gallery = parts.replace(url,"$cdn,\"attachment_id\":\"$attachment\"")
+    "{\"id\":\"$id\",\"attachments\":[],\"components\":$gallery}"
+}
+
+pub layer Offline: Transport, Fake needs { std.sys.Clock } {
+    let store: std.sync.Mutex<Script> = std.sync.Mutex.new(Script {})
+
+    fn push(fault: Fault) { store.with { mut s => s.replies.push(fault.clone()) } }
+    fn delay(ms: i64) { store.with { mut s => s.latency = ms } }
+    fn requests() -> Vec<http.ClientRequest> { store.with { mut s => s.calls.clone() } }
+
+    fn accepted() -> u64 { store.with { mut s => s.accepted } }
+
+    fn send(req: http.ClientRequest) -> http.ClientResponse fails { http.ClientError } {
+        let ms = store.with { mut s => s.latency }
+        if ms > 0 { std.sys.Clock.sleep(std.time.millis(ms)) }
+        let next = store.with { mut s =>
+            let item = s.replies.get_cloned(s.calls.len())
+            s.calls.push(req.clone())
+            item
+        }
+        let fault = next ?? fail http.ClientError.Request {
+            method: req.method, url: req.url.clone(), kind: .Cancelled
+        }
+        let kind: http.RequestError = match fault {
+            .Disconnect => .Connect { detail: "before write" }
+            .LostResponse | .Accept => {
+                let id = store.with { mut s => accept(mut s, req) }
+                if fault is .Accept {
+                    return http.ClientResponse { status: 200, body: std.bytes.of_str(accepted_message(req,id)) }
+                }
+                .Transport { detail: "after write" }
+            }
+            .Timeout => {
+                std.sys.Clock.sleep(std.time.nanos(req.timeout.total_ms * MS))
+                .Timeout { phase: .Idle }
+            }
+            .Response(r) => return r.clone()
+            .ServerError => return http.ClientResponse { status: 503 }
+            .RateLimited { retry_after_ms, global } => {
+                let seconds = retry_after_ms.to_f64() / 1000.0
+                let body = "{\"retry_after\":$seconds,\"global\":$global}"
+                return http.ClientResponse { status: 429, body: std.bytes.of_str(body) }
+            }
+        }
+        fail .Request { method: req.method, url: req.url.clone(), kind }
+    }
+}
+
+pub fn Fake.reply(status: u16, body: str) needs { Fake } {
+    Fake.push(.Response(http.ClientResponse { status, body: std.bytes.of_str(body) }))
+}

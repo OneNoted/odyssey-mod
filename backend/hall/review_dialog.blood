@@ -1,0 +1,106 @@
+namespace hall
+
+priv fn decline_choices() -> Vec<str> {
+    ["Doesn't meet the requirements","Not the right fit right now","Incomplete application","Other"]
+}
+
+priv fn manager_dialog(mut db: pg.Conn, a: GuildApplication, actor: str, cycle: str, op: str, options: Vec<str>) -> discord.Reply
+    needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+    let saved = scalar(mut db,"""
+        SELECT to_jsonb(d) FROM application_review_inputs d
+        WHERE application_id=$1::uuid AND actor_id=$2 AND review_cycle::text=$3 AND action=$4
+        """,[a.id.clone(),actor.clone(),cycle.clone(),op.clone()])?
+    let input = std.json.decode<ReviewInput>(saved) ?? ReviewInput { share: true }
+    let title = match op {
+        "reject" => "Reject application", "override" => "Decide anyway", "joined" => "Mark joined",
+        "reopen" => "Reopen application", "close" => "Close unclaimed invite",
+        _ => return applicant_note("Open the latest review card."),
+    }
+    let fields: Vec<discord.Component> = []
+    let decline = op == "reject"
+    if decline || op == "override" {
+        let choices: Vec<discord.Choice> = []
+        for v in if decline { decline_choices() } else { options.clone() } {
+            choices.push(discord.Choice { value: v.clone(), label: if decline { v.clone() } else { decision_name(v) },
+                default: .Some(input.choice == .Some(v.clone())) })
+        }
+        let radio = discord.Component.select(if decline { "reason" } else { "decision" },.Radio(choices),"",1,1,[],.Some(true))
+        fields.push(discord.Component.label(if decline { "Reason" } else { "Decision" },radio))
+    }
+    let required = !decline && op != "joined"
+    fields.push(discord.Component.label(if required { "Reason" } else { "Note" },
+        discord.Component.input("note",.Paragraph,required,input.note,"",if required { 1 } else { 0 },500)))
+    if decline { fields.push(discord.Component.label("Tell the applicant why",discord.Component.checkbox("share",input.share))) }
+    .Modal { custom_id: review_id(a,op), title, components: discord.components(fields) ?? return applicant_note("Reopen the review card.") }
+}
+
+priv fn save_review_input(mut db: pg.Conn, a: GuildApplication, i: discord.Interaction, cycle: str, op: str) -> Option<ReviewInput>
+    needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+    let fields = popup_fields(i.components) ?? return .None
+    let note = field(fields.get_view("note") ?? return .None,"value").as_str() ?? return .None
+    if note.char_count() > 500 || note.contains("\0") { return .None }
+    let input = ReviewInput { note }
+    if op == "reject" || op == "override" {
+        let item = fields.get_view(if op == "reject" { "reason" } else { "decision" }) ?? return .None
+        let choice = string(item,"value")
+        if op == "reject" {
+            if !decline_choices().contains(choice) { return .None }
+            input.share = field(fields.get_view("share") ?? return .None,"value").as_bool() ?? return .None
+        } else if decision_name(choice).is_empty() { return .None }
+        input.choice = .Some(choice)
+    }
+    let _ = rows(mut db,"""
+        INSERT INTO application_review_inputs(application_id,review_cycle,actor_id,action,note,choice,share)
+        VALUES ($1::uuid,$2::integer,$3,$4,$5,NULLIF($6,''),$7::boolean)
+        ON CONFLICT(application_id,review_cycle,actor_id,action) DO UPDATE SET note=excluded.note,choice=excluded.choice,share=excluded.share
+        """,[a.id.clone(),cycle.clone(),i.user.text(),op.clone(),input.note.clone(),input.choice.clone() ?? "","${input.share}"])?
+    .Some(input)
+}
+
+priv fn retry_review(i: discord.Interaction, text: str) -> discord.Reply {
+    if i.kind != 5 { return applicant_note(text) }
+    let id = i.custom_id.replace("odyssey_review:","odyssey_review:retry-")
+    applicant_reply(application_card([discord.Component.text("$text Your note is saved."),
+        discord.Component.row([discord.Component.button(id,"Try again",1,false)])],0xf0ac2f))
+}
+
+priv fn role_list(ids: Vec<str>) -> str {
+    let names = ids.map { id => "<@&$id>" }
+    if names.is_empty() { "Set a role in /settings" } else { std.text.join(names," ") }
+}
+
+priv fn review_help(a: GuildApplication, settings: std.json.Value, roles: ReviewRoles, options: Vec<str>) -> discord.Reply {
+    let text = "## Reviewing ${a.route.name}\n**Vote**  ${role_list(roles.voters)}\n**Decide**  ${role_list(roles.managers)}\n**Invite**  ${role_list(roles.inviters)}"
+    text.push("\n\nTap your vote again to take it back. Managers make the final decision.")
+    for op in options {
+        let rule = decision_rule(settings,a,op) ?? continue
+        let needs: Vec<str> = []
+        if rule.wait is .Some(wait) { needs.push("${wait[0]/60} minutes after submission") }
+        if rule.min_votes > 0 { needs.push("${rule.min_votes} votes") }
+        if rule.min_approval is .Some(ratio) { needs.push("${ratio[0]}/${ratio[1]} in favour") }
+        let detail = if needs.is_empty() { "Available now" } else { std.text.join(needs,", ") }
+        if rule.fast_track is .Some(f) { detail.push(" or ${f.min_up} up and at most ${f.max_down} down") }
+        if op == "invite" && a.state == "queued" { detail = "Available now from the queue" }
+        text.push("\n**${decision_name(op)}**  $detail")
+    }
+    applicant_note(text)
+}
+
+priv fn vote_glyph(settings: std.json.Value, vote: str) -> str {
+    let icon = vote_emoji(settings,vote)
+    let prefix = if icon.animated ?? false { "a" } else { "" }
+    if icon.id is .Some(id) { "<$prefix:${icon.name}:$id>" } else { icon.name.clone() }
+}
+
+priv fn voters(mut db: pg.Conn, a: GuildApplication, settings: std.json.Value) -> discord.Reply
+    needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+    let text = "## ${a.up} in favour · ${a.down} against"
+    for row in rows(mut db,"""
+        SELECT voter_id,vote,floor(extract(epoch FROM voted_at)) FROM application_votes
+        WHERE application_id=$1::uuid AND vote IS NOT NULL ORDER BY voted_at
+        """,[a.id.clone()])? {
+        let who = if anonymous_id(row[0]) { "Deleted user" } else { "<@${row[0]}>" }
+        text.push("\n${vote_glyph(settings,row[1])}  $who  <t:${row[2]}:R>")
+    }
+    applicant_note(bounded(text,3950,100))
+}

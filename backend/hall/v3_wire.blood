@@ -1,0 +1,180 @@
+namespace hall;
+
+@derive(std.Json)
+@std.Json(tag: "type", rename_all: "snake_case")
+priv enum Request3 {
+    Hello { mod: str, minecraft: str, after: u64 },
+    Say { id: str, text: str, @std.Json(omit_empty) reply_to: Option<str> },
+    Line { id: str, grant: u64, author: str, text: str, @std.Json(omit_empty, default) items: Vec<Shared> },
+    Event { id: str, grant: u64, event: std.json.Value, @std.Json(omit_empty) actor: Option<str> },
+}
+
+@derive(std.Json)
+priv struct Shared { kind: str, encoded: str, name: str, color: u32 }
+
+@derive(std.Json, Eq)
+priv struct Relay { grant: u64, guild: str, roster: Vec<str> }
+
+@derive(std.Json)
+priv struct AccessFrame {
+    type: str = "access",
+    state: str,
+    @std.Json(omit_empty) person: Option<str> = .None,
+    @std.Json(omit_empty) accounts: Option<Vec<OwnAccount>> = .None,
+    @std.Json(omit_empty) guild_chat: Option<bool> = .None,
+    @std.Json(omit_empty) guild: Option<str> = .None,
+    @std.Json(omit_empty) until: Option<str> = .None,
+    @std.Json(omit_empty) link: Option<str> = .None,
+    @std.Json(omit_empty) relay: Option<Relay> = .None,
+}
+
+@derive(std.Json)
+priv struct PublicAccount {
+    uuid: str, name: str,
+    @std.Json(omit_empty) world: Option<str> = .None,
+    @std.Json(omit_empty) online: Option<bool> = .None,
+}
+
+@derive(std.Json)
+priv struct PublicRole { label: str, colors: Vec<u32> }
+
+@derive(std.Json)
+priv struct PersonFrame {
+    id: str, name: str, accounts: Vec<PublicAccount> = [], role: Option<PublicRole> = .None,
+    level: Option<u64> = .None, look: Map<str,str> = Map.new(), guest: bool,
+}
+
+@derive(std.Json)
+priv struct PeopleFrame {
+    type: str = "people",
+    @std.Json(omit_empty) full: Option<bool> = .None,
+    set: Vec<PersonFrame> = [],
+    @std.Json(omit_empty) remove: Vec<str> = [],
+}
+
+@derive(std.Json)
+priv struct Quote {
+    id: str,
+    @std.Json(omit_empty) from: Option<str> = .None,
+    @std.Json(omit_empty) text: Option<str> = .None,
+}
+
+@derive(std.Json)
+priv struct Media {
+    url: str, name: str, type: str, size: u64,
+    @std.Json(omit_empty) width: Option<u64> = .None,
+    @std.Json(omit_empty) height: Option<u64> = .None,
+}
+
+priv const ROOM_TEXT_LIMIT: u64 = 4000
+
+@derive(std.Json)
+priv struct RoomChat {
+    type: str = "chat", seq: u64 = 0, id: str = "", source: str, text: str, sent_at: str,
+    @std.Json(omit_empty) from: Option<str> = .None,
+    @std.Json(omit_empty) account: Option<str> = .None,
+    @std.Json(omit_empty) guild: Option<str> = .None,
+    @std.Json(omit_empty) author: Option<str> = .None,
+    @std.Json(omit_empty) reply: Option<Quote> = .None,
+    @std.Json(omit_empty) ping: Option<bool> = .None,
+    @std.Json(omit_empty) items: Vec<Shared> = [],
+    @std.Json(omit_empty) files: Vec<Media> = [],
+}
+
+@derive(std.Json)
+priv struct Gone { type: str = "gone", id: str }
+
+@derive(std.Json)
+priv struct Ack {
+    type: str = "ack", id: str, ok: bool,
+    @std.Json(omit_empty) seq: Option<u64> = .None,
+    @std.Json(omit_empty) image: Option<str> = .None,
+    @std.Json(omit_empty) reason: Option<str> = .None,
+}
+
+@derive(std.Json)
+priv struct RoomMessage {
+    chat: RoomChat, quoted_guild: bool = false, quoted_seq: u64 = 0, quoted_at: str = "",
+    users: Vec<str> = [], roles: Vec<str> = [],
+}
+
+priv fn can_receive(p: Peer, seq: u64, guild: Option<str>) -> bool needs { std.sys.Clock } {
+    if !p.v3 || p.close != 0 || !in_room(p.access) || seq <= p.floor { return false }
+    if guild is .Some(id) { return p.access.guild_chat && seq > p.guild_floor && p.guild != id }
+    true
+}
+
+priv fn since_entry(p: Peer, sent: str) -> bool {
+    if p.entered.is_empty() { return true }
+    let arrival = std.time.parse_rfc3339(p.entered) ?? return false
+    let at = std.time.parse_rfc3339(sent) ?? return false
+    at.ns >= arrival.ns
+}
+
+priv fn can_read_chat(p: Peer, m: RoomMessage) -> bool needs { std.sys.Clock } {
+    can_receive(p,m.chat.seq,m.chat.guild) && since_entry(p,m.chat.sent_at)
+}
+
+priv fn deliver_room(mut p: Peer, m: RoomMessage, directory: Directory) needs { std.sys.Clock } {
+    if room_payload(p,m,directory) is .Some(text) { send(mut p,text) }
+}
+
+priv fn room_payload(p: Peer, m: RoomMessage, directory: Directory) -> Option<str> needs { std.sys.Clock } {
+    if !can_read_chat(p,m) { return .None }
+    let chat = m.chat.clone()
+    if chat.text.len() > ROOM_TEXT_LIMIT && chat.text.char_count() > ROOM_TEXT_LIMIT {
+        chat.text = bounded(chat.text,ROOM_TEXT_LIMIT,8)
+    }
+    if chat.reply is .Some(q) {
+        if (m.quoted_guild && (!p.access.guild_chat || m.quoted_seq <= p.guild_floor)) || m.quoted_seq <= p.floor || !since_entry(p,m.quoted_at) {
+            chat.reply = .Some(Quote { id: q.id.clone() })
+        }
+    }
+    let person = p.access.person
+    let ping = m.users.contains(person)
+    if !m.roles.is_empty() && member(directory,person) is .Some(user) {
+        for role in user.roles { if m.roles.contains(role) { ping = true } }
+    }
+    if ping && chat.from != .Some(person.clone()) { chat.ping = .Some(true) }
+    .Some(std.json.encode(chat))
+}
+
+priv fn forget_queued(mut p: Peer, person: str) {
+    if !p.v3 || p.tx.is_empty() || p.account.person==person { return }
+    let pending = std.mem.take(mut p.tx)
+    while !pending.is_empty() {
+        let .Frame { frame, consumed } = http.ws_decode_frame(pending.view_of(),65536) else { p.close = 1013; return }
+        let fields = std.json.decode_bytes<Map<str,std.json.Value>>(frame.payload) ?? { p.close = 1013; return }
+        let kind = (fields.get("type") ?? .Null).as_str() ?? ""
+        let sender = (fields.get("from") ?? .Null).as_str() ?? ""
+        if kind=="people" {
+            p.people_hash = ""
+        } else if kind!="chat" || sender!=person {
+            if kind=="chat" && string(fields.get("reply") ?? .Null,"from")==person {
+                let _ = fields.remove("reply")
+                send(mut p,std.json.encode(fields))
+            } else { p.tx.push_bytes(pending.view_of()[0..consumed]) }
+        }
+        pending.consume(consumed)
+    }
+}
+
+priv fn broadcast(mut db: pg.Conn, mut hall: Hall, message: RoomMessage)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { pg.Error } {
+    if hall.directory.people_changed && tick() < hall.roster.until { update_people(mut db,mut hall,tick())? }
+    send_chat(mut hall,message)
+}
+
+priv fn send_chat(mut hall: Hall, message: RoomMessage) needs { std.sys.Clock } {
+    if tick() >= hall.roster.until { return }
+    let common = message.chat.reply.is_none() && message.users.is_empty() && message.roles.is_empty()
+        && message.chat.text.len() <= ROOM_TEXT_LIMIT
+    let frame = ""
+    for p in mut hall.peers {
+        if !p.v3 { continue }
+        if !common { deliver_room(mut p,message,hall.directory); continue }
+        if !can_read_chat(p,message) { continue }
+        if frame.is_empty() { frame = std.json.encode(message.chat) }
+        send(mut p,frame)
+    }
+}

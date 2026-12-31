@@ -1,0 +1,196 @@
+namespace hall
+
+@derive(std.Json)
+priv struct AuditFile { id: str, filename: str, url: str, size: u64, @std.Json(omit_empty) content_type: Option<str> = .None }
+
+@derive(std.Json)
+priv struct AuditPoll { question: str, answers: Vec<Vec<std.json.Value>> = [] }
+
+@derive(std.Json)
+priv struct AuditSnapshot {
+    message_id: str, channel_id: str, author_id: str, author_name: str, author_avatar_url: Option<str>,
+    author_is_bot: bool, webhook_id: Option<str>, content: str, attachments: Vec<AuditFile> = [],
+    stickers: Vec<str> = [], reply_to_message_id: Option<str>, poll: Option<AuditPoll>,
+    created_at: str, edited_at: Option<str>,
+}
+
+priv fn optional_text(s: str) -> Option<str> { if s.is_empty() { .None } else { .Some(s.clone()) } }
+
+priv fn audit_avatar(user: std.json.Value) -> str {
+    let avatar = string(user,"avatar")
+    let id = audit_id(user,"id")
+    if id.is_empty() || avatar.is_empty() || avatar.len()>64 { return "" }
+    for i in 0..avatar.len() {
+        if !std.text.is_ascii_alnum(avatar.byte(i)) && avatar.byte(i) != 95 { return "" }
+    }
+    "https://cdn.discordapp.com/avatars/$id/$avatar.png"
+}
+
+priv fn audit_snapshot(mut db: pg.Conn, message: str, channel: str) -> Option<AuditSnapshot>
+    needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+    let raw = scalar(mut db,"SELECT to_json(m) FROM audit_message_cache m WHERE message_id=$1 AND channel_id=$2 AND cached_at>=now()-interval '30 days'",
+        [message.clone(),channel.clone()])?
+    if raw.is_empty() { return .None }
+    .Some(std.json.decode<AuditSnapshot>(raw) ?? fail .Codec("audit message"))
+}
+
+priv fn audit_excerpt(mut db: pg.Conn, mut e: AuditFact, data: std.json.Value)
+    needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+    let .Some(s) = audit_snapshot(mut db,e.message,e.channel)? else { return }
+    e.target = s.author_id.clone()
+    if data.get_view("answer_id").is_some() && s.poll is .Some(poll) {
+        fact_field(mut e,"Poll",audit_quote(poll.question))
+        for answer in poll.answers {
+            if answer.len() == 2 && answer[0].as_u64() == .Some(number(data,"answer_id")) { fact_field(mut e,"Answer",audit_quote(audit_value(answer[1]))) }
+        }
+    } else if !s.content.is_empty() { fact_field(mut e,"Message",audit_quote(audit_clip(s.content,800))) }
+}
+
+priv fn new_snapshot(data: std.json.Value) -> Option<AuditSnapshot> {
+    let user = field(data,"author")
+    let name = display(user,string(field(data,"member"),"nick"))
+    let author = audit_id(user,"id")
+    let created = string(data,"timestamp")
+    if author.is_empty() || (try std.time.parse_rfc3339(created)).is_err() { return .None }
+    .Some(AuditSnapshot { message_id: audit_id(data,"id"), channel_id: audit_id(data,"channel_id"), author_id: author,
+        author_name: if name.is_empty() { "Unknown" } else { audit_clip(name,256) },
+        author_avatar_url: optional_text(audit_avatar(user)), author_is_bot: field(user,"bot").as_bool() ?? false,
+        webhook_id: optional_text(audit_id(data,"webhook_id")), content: "", poll: .None, edited_at: .None, created_at: created,
+        reply_to_message_id: optional_text(audit_id(field(data,"message_reference"),"message_id")) })
+}
+
+priv fn audit_patch(mut s: AuditSnapshot, data: std.json.Value) {
+    if field(data,"content").as_str() is .Some(body) { s.content = body.clone() }
+    if data.get_view("attachments") is .Some(files) {
+        s.attachments = std.json.decode<Vec<AuditFile>>(files.encode()) ?? []
+    }
+    if data.get_view("sticker_items") is .Some(stickers) {
+        s.stickers.clear()
+        for item in array(stickers) { s.stickers.push(string(item,"name")) }
+    }
+    if data.get_view("poll") is .Some(poll) && poll.is_object() {
+        let p = AuditPoll { question: string(field(poll,"question"),"text") }
+        for a in array(field(poll,"answers")) { p.answers.push([field(a,"answer_id"),.Str { value: string(field(a,"poll_media"),"text") }]) }
+        s.poll = .Some(p)
+    }
+    if field(data,"edited_timestamp").as_str() is .Some(at) { s.edited_at = .Some(at.clone()) }
+}
+
+priv fn removed_files(mut e: AuditFact, old: Vec<AuditFile>, kept: Vec<AuditFile>) {
+    let lines: Vec<str> = []
+    for file in old {
+        if kept.find_index({ f => f.id == file.id }).is_some() { continue }
+        lines.push("${audit_quote(file.filename)}  (${file.size} bytes)")
+        if snowflake(file.id) { e.files.push(file.id.clone()) }
+    }
+    fact_field(mut e,if e.source == "72" { "Attachments" } else { "Attachments removed" },std.text.join(lines,"\n"))
+}
+
+priv fn audit_message(mut db: pg.Conn, log: AuditLog, data: std.json.Value, at: i64, edit: bool)
+    needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+    let channel = audit_id(data,"channel_id")
+    let message = audit_id(data,"id")
+    if channel.is_empty() || message.is_empty() || audit_blocked(log,channel,true) { return }
+    if log.disabled.contains("messages") && log.disabled.contains("reactions") && log.disabled.contains("polls") { return }
+    let ns = log.ns
+    let _ = rows(mut db,"SELECT pg_advisory_xact_lock(hashtextextended($1,9371))",[message.clone()])?
+    if scalar(mut db,"SELECT 1 FROM $ns.audit_deleted WHERE message=$1",[message.clone()])? == "1" { return }
+    let before = audit_snapshot(mut db,message,channel)?
+    let stamp = string(data,"edited_timestamp")
+    if !stamp.is_empty() {
+        let incoming = std.time.parse_rfc3339(stamp) ?? return
+        if before is .Some(old) && old.edited_at is .Some(seen) && (try std.time.parse_rfc3339(seen)) is .Ok(prior)
+            && (incoming.ns < prior.ns || (!edit && incoming.ns == prior.ns)) { return }
+    } else if edit != before.is_some() { return }
+    let s = before.clone() ?? new_snapshot(data) ?? {
+        if edit && !log.disabled.contains("messages") && field(data,"content").as_str() is .Some(body) {
+            let e = AuditFact { source: "MESSAGE_UPDATE", at, channel, message }
+            fact_field(mut e,"Before","Original message unavailable.")
+            fact_field(mut e,"After",audit_quote(body))
+            audit_queue(mut db,log,e)?
+        }
+        return
+    }
+    audit_patch(mut s,data)
+    if edit && before is .Some(old) && std.json.encode(old) == std.json.encode(s) { return }
+    let _ = rows(mut db,"""
+        INSERT INTO audit_message_cache(message_id,channel_id,author_id,author_name,author_avatar_url,author_is_bot,
+          webhook_id,content,attachments,stickers,reply_to_message_id,poll,created_at,edited_at)
+        SELECT message_id,channel_id,author_id,author_name,author_avatar_url,author_is_bot,
+          webhook_id,content,attachments,stickers,reply_to_message_id,poll,created_at,edited_at
+        FROM jsonb_populate_record(null::audit_message_cache,$1::jsonb)
+        ON CONFLICT(message_id) DO UPDATE SET content=excluded.content,attachments=excluded.attachments,
+          stickers=excluded.stickers,poll=excluded.poll,edited_at=excluded.edited_at,cached_at=now()
+        WHERE audit_message_cache.channel_id=excluded.channel_id
+        """,[std.json.encode(s)])?
+    queue_archive(mut db,log,s)?
+    if !edit || log.disabled.contains("messages") { return }
+    let e = AuditFact { source: "MESSAGE_UPDATE", at, channel, message, target: s.author_id.clone(), actor: s.author_id.clone(),
+        name: s.author_name.clone(), avatar: s.author_avatar_url ?? "" }
+    if before is .Some(old) {
+        if old.content != s.content {
+            fact_field(mut e,"Before",audit_quote(old.content))
+            fact_field(mut e,"After",audit_quote(s.content))
+        }
+        removed_files(mut e,old.attachments,s.attachments)
+        if old.stickers != s.stickers {
+            fact_field(mut e,"Stickers","${audit_quote(std.text.join(old.stickers,", "))} → ${audit_quote(std.text.join(s.stickers,", "))}")
+        }
+    } else {
+        fact_field(mut e,"Before","Sent before recording began.")
+        fact_field(mut e,"After",audit_quote(s.content))
+    }
+    if !e.changes.is_empty() { audit_queue(mut db,log,e)? }
+}
+
+priv fn audit_delete(mut db: pg.Conn, log: AuditLog, channel: str, ids: Vec<str>, at: i64, bulk: bool)
+    needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+    if channel.is_empty() || ids.is_empty() { return }
+    let ns = log.ns
+    let visible = !audit_blocked(log,channel,true) && !log.disabled.contains("messages")
+    let code = if bulk { "73" } else { "72" }
+    let e = AuditFact { source: code.clone(), claim: code.clone(), at, channel: channel.clone(), count: 0 }
+    let ordered = ids.clone()
+    ordered.sort_by_key { id => std.num.parse_u64(id) ?? 0 }
+    for id in ordered {
+        if !snowflake(id) { continue }
+        let _ = rows(mut db,"SELECT pg_advisory_xact_lock(hashtextextended($1,9371))",[id.clone()])?
+        if scalar(mut db,"INSERT INTO $ns.audit_deleted(message) VALUES($1) ON CONFLICT DO NOTHING RETURNING message",[id.clone()])?.is_empty() { continue }
+        let snapshot = audit_snapshot(mut db,id,channel)?
+        let _ = rows(mut db,"DELETE FROM audit_message_cache WHERE message_id=$1 AND channel_id=$2",[id.clone(),channel.clone()])?
+        if !visible || bulk {
+            let _ = rows(mut db,"""
+                DELETE FROM $ns.audit_downloads d WHERE message=$1
+                  AND NOT EXISTS (SELECT 1 FROM $ns.audit_pending WHERE fact->'files' ? d.id)
+                """,[id.clone()])?
+        }
+        if !visible {
+            let _ = rows(mut db,"DELETE FROM audit_attachment_cache WHERE message_id=$1 AND NOT retained_for_delivery",[id.clone()])?
+            continue
+        }
+        e.count += 1
+        if bulk {
+            let _ = rows(mut db,"DELETE FROM audit_attachment_cache WHERE message_id=$1 AND NOT retained_for_delivery",[id.clone()])?
+            e.transcript.push("Message $id\n")
+            if snapshot is .Some(s) {
+                e.transcript.push("${s.created_at}    ${s.author_name} (${s.author_id})\n${s.content}\n")
+                for f in s.attachments { e.transcript.push("File  ${f.filename}\n") }
+            } else { e.transcript.push("No saved copy\n") }
+            e.transcript.push("\n")
+        } else {
+            e.message = id.clone()
+            if snapshot is .Some(s) {
+                e.target = s.author_id.clone()
+                e.name = s.author_name.clone()
+                e.avatar = s.author_avatar_url ?? ""
+                if !s.content.is_empty() { fact_field(mut e,"Message",audit_quote(s.content)) }
+                if !s.stickers.is_empty() { fact_field(mut e,"Stickers",audit_quote(std.text.join(s.stickers,", "))) }
+                if s.reply_to_message_id is .Some(reply) && snowflake(reply) {
+                    fact_field(mut e,"Reply to","[Open message](https://discord.com/channels/${log.guild}/$channel/$reply)")
+                }
+                removed_files(mut e,s.attachments,[])
+            } else { fact_field(mut e,"Message","No saved copy. The original text is unavailable.") }
+        }
+    }
+    if e.count != 0 { audit_queue(mut db,log,e)? }
+}

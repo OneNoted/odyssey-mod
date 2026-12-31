@@ -1,0 +1,14 @@
+package odyssey.play.mixin;
+
+import com.llamalad7.mixinextras.injector.ModifyReturnValue;
+import odyssey.play.Rest;
+import net.minecraft.client.Minecraft;
+import net.minecraft.client.multiplayer.ServerData;
+import org.spongepowered.asm.mixin.Mixin;
+import org.spongepowered.asm.mixin.injection.At;
+
+@Mixin(Minecraft.class)
+abstract class ServerMixin {
+    @ModifyReturnValue(method = "getCurrentServer", at = @At("RETURN"))
+    private ServerData play$server(ServerData real) { return Rest.address == null ? real : Rest.address; }
+}

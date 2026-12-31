@@ -1,0 +1,60 @@
+namespace hall
+
+@derive(std.Json)
+priv struct MapGuild { id: str, name: str, prefix: str, color: u32 }
+
+@derive(std.Json)
+priv struct MapTerritory {
+    name: str, guild: Option<u64>, since: Option<i64>, hq: bool,
+    @std.Json(flatten: true) works: Works,
+}
+
+@derive(std.Json)
+priv struct TerritoryList { guilds: Vec<MapGuild> = [], territories: Vec<MapTerritory> = [] }
+
+priv struct MapSnapshot { body: str = "", tag: str = "", until: u64 = 0 }
+
+priv fn territory_json(mut db: pg.Conn, scan: Vec<Holding> = []) -> str needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+    let list = TerritoryList {}
+    let ids: Map<str,u64> = Map.new()
+    let works: Map<str,Works> = Map.new()
+    for item in scan { works.insert(item.territory.clone(),item.works.clone()) }
+    for row in rows(mut db,"""
+        SELECT territory,guild_uuid,guild_name,guild_prefix,rgb,floor(extract(epoch FROM acquired_at))::bigint,is_hq
+        FROM territory_owners LEFT JOIN territory_guild_colors USING(guild_uuid)
+        ORDER BY territory COLLATE "C" LIMIT 4097
+        """)? {
+        let id = row[1]
+        if !id.is_empty() && !ids.contains(id) {
+            ids.insert(id.clone(),list.guilds.len())
+            list.guilds.push(MapGuild { id: id.clone(), name: row[2].clone(), prefix: row[3].clone(), color: guild_rgb(row[2],row[4]) })
+        }
+        let since: Option<i64> = if id.is_empty() { .None } else { (try std.num.parse_i64(row[5])).ok() }
+        list.territories.push(MapTerritory {
+            name: row[0].clone(), guild: ids.lookup(id), since, hq: !id.is_empty() && row[6] == "t",
+            works: works.get(row[0]) ?? Works {},
+        })
+    }
+    if list.territories.is_empty() || list.territories.len() > 4096 { fail .Codec("territory count") }
+    let body = std.json.encode(list)
+    if body.len() > 262144 { fail .Codec("territory size") }
+    body
+}
+
+priv fn update_map(mut cache: MapSnapshot, body: str, until: u64) {
+    if body != cache.body {
+        cache.body = body.clone()
+        cache.tag = "\"${hash(body)}\""
+    }
+    cache.until = until
+}
+
+priv fn public_map(cache: MapSnapshot, mut limits: Map<str,Vec<u64>>, ip: str, req: http.WireRequest, raw: [u8]) -> Response
+    needs { std.sys.Clock } {
+    let now = tick()
+    if now >= cache.until { return problem(503,"map_unavailable","Map unavailable") }
+    if limited(mut limits,"$ip/map",now,30,60000) || limited(mut limits,"map",now,128,1000) {
+        return problem(429,"rate_limited","Rate limit exceeded")
+    }
+    list_response(req,raw,cache.body,cache.tag,std.num.min(5u64,(cache.until-now)/1000))
+}

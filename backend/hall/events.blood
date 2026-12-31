@@ -1,0 +1,102 @@
+namespace hall;
+
+@derive(std.Json)
+@std.Json(tag: "type", rename_all: "snake_case", deny_unknown_fields)
+priv enum Event {
+    MemberJoined { player: str },
+    MemberLeft { player: str },
+    MemberKicked { actor: str, player: str },
+    MemberInvited { actor: str, player: str },
+    MemberUninvited { actor: str, player: str },
+    RankChanged { actor: str, player: str, from: str, to: str },
+    AllianceFormed { actor: str, guild: str },
+    AllianceRevoked { actor: str, guild: str },
+    BankDeposit { player: str, count: u16, item: str },
+    BankWithdrawal { player: str, count: u16, item: str },
+    MemberRewarded { actor: str, player: str, reward: str },
+    TributeScheduled { sender: str, amount: u32, resource: str, guild: str },
+    ResourceGifted { sender: str, amount: u32, resource: str, guild: str },
+    TerritoryUpgradesChanged { actor: str, count: u16, territory: str },
+    TerritoryBonusSet { actor: str, bonus: str, level: u16, territory: str },
+    TerritoryBonusesChanged { actor: str, count: u16, territory: str },
+    TerritoryLoadoutApplied { actor: str, loadout: str, territory: str },
+}
+
+priv fn spaced(s: str) -> bool {
+    !s.is_empty() && s.trim() == s && !s.contains("  ")
+}
+
+priv fn name(s: str, guild: bool) -> bool {
+    if !spaced(s) || s.len() > 32 { return false }
+    for c in s.chars() {
+        if c == 32 || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) { continue }
+        if guild || (c != 95 && (c < 48 || c > 57)) { return false }
+    }
+    true
+}
+
+priv fn label(s: str) -> bool {
+    if !spaced(s) || std.text.char_count(s) > 64 { return false }
+    for c in s.chars() {
+        if c < 32 || (c >= 127 && c <= 159) || c == 167 || c == 173 || c == 0x61c || c == 0x180e
+            || (c >= 0x200b && c <= 0x200f) || (c >= 0x2028 && c <= 0x202e)
+            || (c >= 0x2060 && c <= 0x206f) || (c >= 0xe000 && c <= 0xf8ff)
+            || (c >= 0xfe00 && c <= 0xfe0f) || c == 0xfeff || (c >= 0xfff9 && c <= 0xfffb)
+            || (c >= 0xe0000 && c <= 0xe007f) || c >= 0xf0000 { return false }
+    }
+    true
+}
+
+priv fn ranks() -> Vec<str> { ["recruit","recruiter","captain","strategist","chief","owner"] }
+
+priv struct Notice {
+    actor: str,
+    text: str,
+    valid: bool,
+    channel: str = "bridge",
+    ambiguous: bool = false,
+    management: bool = false,
+    optional_actor: bool = false,
+}
+
+priv fn describe(e: Event) -> Notice {
+    match e {
+        .MemberJoined { player } => Notice { actor: player.clone(), text: "$player joined the guild.", valid: true, optional_actor: true },
+        .MemberLeft { player } => Notice { actor: player.clone(), text: "$player left the guild.", valid: true, optional_actor: true },
+        .MemberKicked { actor, player } => Notice { actor: actor.clone(), text: "$actor kicked $player.", valid: name(player, false) },
+        .MemberInvited { actor, player } => Notice { actor: actor.clone(), text: "$actor invited $player.", valid: name(player, false) },
+        .MemberUninvited { actor, player } => Notice { actor: actor.clone(), text: "$actor withdrew the invitation for $player.", valid: name(player, false) },
+        .RankChanged { actor, player, from, to } => Notice {
+            actor: actor.clone(), text: "$actor changed $player from $from to $to.",
+            valid: name(player, false) && from != to && ranks().contains(from) && ranks().contains(to),
+        },
+        .AllianceFormed { actor, guild } => Notice { actor: actor.clone(), text: "$actor formed an alliance with $guild.", valid: name(guild, true), channel: "eco", ambiguous: true },
+        .AllianceRevoked { actor, guild } => Notice { actor: actor.clone(), text: "$actor revoked the alliance with $guild.", valid: name(guild, true), channel: "eco", ambiguous: true },
+        .BankDeposit { player, count, item } => Notice { actor: player.clone(), text: "$player deposited $count × $item.", valid: count >= 1 && count <= 9999 && label(item), channel: "eco" },
+        .BankWithdrawal { player, count, item } => Notice { actor: player.clone(), text: "$player withdrew $count × $item.", valid: count >= 1 && count <= 9999 && label(item), channel: "eco" },
+        .MemberRewarded { actor, player, reward } => Notice { actor: actor.clone(), text: "$actor rewarded $player with $reward.", valid: name(player, false) && label(reward), channel: "eco" },
+        .TributeScheduled { sender, amount, resource, guild } => transfer(sender, amount, resource, guild, "scheduled"),
+        .ResourceGifted { sender, amount, resource, guild } => transfer(sender, amount, resource, guild, "gifted"),
+        .TerritoryUpgradesChanged { actor, count, territory } => territory_notice(actor, territory, "changed $count upgrades", count >= 2 && count <= 9999),
+        .TerritoryBonusesChanged { actor, count, territory } => territory_notice(actor, territory, "changed $count bonuses", count >= 2 && count <= 9999),
+        .TerritoryBonusSet { actor, bonus, level, territory } => territory_notice(actor, territory, "set $bonus to $level", level <= 999 && label(bonus)),
+        .TerritoryLoadoutApplied { actor, loadout, territory } => territory_notice(actor, territory, "applied $loadout", label(loadout)),
+    }
+}
+
+priv fn transfer(sender: str, amount: u32, resource: str, guild: str, verb: str) -> Notice {
+    let resources: Vec<str> = ["emeralds","ore","wood","fish","crops"]
+    Notice { actor: sender.clone(), text: "$sender $verb $amount $resource for $guild.",
+        valid: resources.contains(resource) && amount >= 1 && amount <= 2147483647 && name(guild, true),
+        channel: "eco", management: true, ambiguous: true }
+}
+
+priv fn territory_notice(actor: str, territory: str, action: str, valid: bool) -> Notice {
+    Notice { actor: actor.clone(), text: "$actor $action in $territory.",
+        valid: valid && label(territory), channel: "eco", management: true }
+}
+
+priv fn valid_event(event: Event) -> bool {
+    let n = describe(event)
+    n.valid && name(n.actor, false)
+}

@@ -1,0 +1,117 @@
+namespace hall
+
+priv fn audit_permissions(old: str, current: str) -> str {
+    let labels: Vec<str> = [
+        "Create Invite","Kick Members","Ban Members","Administrator","Manage Channels","Manage Server",
+        "Add Reactions","View Audit Log","Priority Speaker","Stream","View Channel","Send Messages",
+        "Send TTS","Manage Messages","Embed Links","Attach Files","Read Message History","Mention Everyone",
+        "External Emojis","View Server Insights","Connect","Speak","Mute Members","Deafen Members","Move Members",
+        "Voice Activity","Change Nickname","Manage Nicknames","Manage Roles","Manage Webhooks","Manage Expressions",
+        "Use App Commands","Request to Speak","Manage Events","Manage Threads","Create Public Threads",
+        "Create Private Threads","External Stickers","Send in Threads","Embedded Activities","Timeout Members",
+        "Creator Analytics","Use Soundboard","Create Expressions","Create Events","External Sounds",
+        "Voice Messages","Permission bit 47","Voice Status","Polls","External Apps","Pin Messages","Bypass Slowmode",
+    ]
+    let a = std.num.parse_u64(old) ?? 0
+    let b = std.num.parse_u64(current) ?? 0
+    let changes: Vec<str> = []
+    for i in 0u64..64 {
+        let mask = 1u64 << i
+        if a & mask == b & mask { continue }
+        let name = labels.get(i) ?? "Permission bit $i"
+        changes.push(if b & mask == 0 { "− $name" } else { "+ $name" })
+    }
+    std.text.join(changes,"\n")
+}
+
+priv fn audit_label(key: str) -> str {
+    match key {
+        "nick" => "Nickname", "mute" => "Server mute", "deaf" => "Server deafen",
+        "communication_disabled_until" => "Timeout until", "avatar" | "avatar_hash" => "Server avatar",
+        "premium_since" => "Boosting since", "pending" => "Screening pending", "suppress" => "Stage audience",
+        "self_stream" => "Streaming", "self_video" => "Camera", "self_mute" => "Microphone muted",
+        "self_deaf" => "Audio muted", "auto_moderation_rule_name" => "AutoMod rule",
+        "allow" => "Allowed", "deny" => "Denied", "id" => "Applies to",
+        _ => {
+            if key.is_empty() || !std.text.is_ascii_alpha(key.byte(0)) { return "Discord field" }
+            for i in 0..key.len() {
+                if !std.text.is_ascii_alnum(key.byte(i)) && key.byte(i) != 95 { return "Discord field" }
+            }
+            "${std.text.ascii_upper_str(key[..1].clone())}${key[1..].clone().replace("_"," ")}"
+        },
+    }
+}
+
+priv fn audit_value(v: std.json.Value) -> str {
+    if v.is_null() { return "" }
+    v.as_str() ?? v.encode()
+}
+
+priv fn audit_change(mut e: AuditFact, key: str, was: std.json.Value, now: std.json.Value) {
+    let old = audit_value(was)
+    let current = audit_value(now)
+    if old == current { return }
+    let label = audit_label(key)
+    if key == "allow" || key == "deny" || key == "permissions" {
+        fact_field(mut e,label,audit_permissions(old,current))
+    } else if key == r"$add" || key == r"$remove" {
+        let roles: Vec<str> = []
+        for i in 0..now.len() {
+            let id = audit_id(now.at(i) ?? continue,"id")
+            if !id.is_empty() { roles.push("<@&$id>") }
+        }
+        fact_field(mut e,if key == r"$add" { "Roles added" } else { "Roles removed" },std.text.join(roles," "))
+    } else {
+        let before = if was.is_null() { "None" } else { audit_quote(old) }
+        let after = if now.is_null() { "None" } else { audit_quote(current) }
+        let prefix = if label == "Discord field" { "${audit_quote(key)}\n" } else { "" }
+        fact_field(mut e,label,"${prefix}$before → $after")
+    }
+}
+
+priv fn native_fact(data: std.json.Value, at: i64, bot: str, brand: str = "") -> AuditFact {
+    let action = number(data,"action_type")
+    let code = "$action"
+    let spec = audit_spec(code)
+    let options = field(data,"options")
+    let target = audit_id(data,"target_id")
+    let e = AuditFact { source: code.clone(), at, actor: audit_id(data,"user_id"), entry: audit_id(data,"id"),
+        channel: audit_id(options,"channel_id"), message: audit_id(options,"message_id"), reason: string(data,"reason") }
+    if spec.subject == "Member" || spec.subject == "Author" { e.target = target.clone() }
+    else if spec.subject == "Channel" && !target.is_empty() { e.channel = target.clone() }
+    else if !target.is_empty() && !spec.subject.is_empty() {
+        let label = if spec.subject == "Role" { "<@&$target>\n`$target`" } else { "`$target`" }
+        fact_field(mut e,spec.subject,label,true)
+    }
+    if spec.kind == "audit_log_entry" { fact_field(mut e,"Discord action","$action",true) }
+    if action == 26 || action == 27 || action == 72 || action == 73 {
+        e.count = std.num.max(1,std.num.parse_u64(audit_value(field(options,"count"))) ?? 1)
+    }
+    if !brand.is_empty() && !bot.is_empty() && e.actor == bot && (action == 72 || action == 73) {
+        let requester = e.reason.strip_prefix(prune_prefix(brand)) ?? ""
+        if snowflake(requester) {
+            e.actor = requester.clone()
+            e.reason = "Requested through /prune"
+        }
+    }
+    let changes = field(data,"changes")
+    for i in 0..changes.len() {
+        let c = changes.at(i) ?? continue
+        let key = string(c,"key")
+        let old = field(c,"old_value")
+        let current = field(c,"new_value")
+        if key == "channel_id" && e.channel.is_empty() {
+            e.channel = if current.is_null() { audit_id(c,"old_value") } else { audit_id(c,"new_value") }
+        }
+        if key == "name" || key == "code" { e.name = if current.is_null() { audit_value(old) } else { audit_value(current) } }
+        if action == 24 && key == "communication_disabled_until" { e.source = if current.is_null() { "TIMEOUT_REMOVED" } else { "TIMEOUT" } }
+        if action == 24 && (key == "mute" || key == "deaf") && changes.len() == 1 { e.source = "VOICE_STATE_UPDATE" }
+        audit_change(mut e,key,old,current)
+    }
+    for key in ["id","type","role_name","members_removed","delete_member_days","application_id","auto_moderation_rule_name","status","integration_type"] {
+        let value = audit_value(field(options,key))
+        if !value.is_empty() { fact_field(mut e,audit_label(key),audit_quote(value),true) }
+    }
+    e.claim = code
+    e
+}

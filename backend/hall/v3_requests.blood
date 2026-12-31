@@ -1,0 +1,188 @@
+namespace hall;
+
+priv fn reject_request(mut db: pg.Conn, mut h: Hall, i: u64, key: str, id: str, reason: str)
+    needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+    let reply = Ack { id: id.clone(), ok: false, reason: .Some(reason.clone()) }
+    send(mut h.peers[i],remember_ack(mut db,h.book.space,key,reply,h.peers[i].account.person)?)
+}
+
+priv fn relay_event(raw: std.json.Value) -> Option<Event> {
+    let fields = std.json.decode<Map<str,std.json.Value>>(raw.encode()) ?? return .None
+    let known: Vec<str> = ["type","actor","player","from","to","guild","count","item","reward","sender",
+        "amount","resource","territory","bonus","level","loadout"]
+    fields.retain { key, _ => known.contains(key) }
+    (try std.json.decode<Event>(std.json.encode(fields))).ok()
+}
+
+priv fn room_frame(mut db: pg.Conn, mut svc: Service, i: u64, raw: str)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { pg.Error } {
+    if !json_input(raw) { return }
+    let value = std.json.Value.parse(raw) ?? return
+    let kind = string(value,"type")
+    if kind == "hello" {
+        if svc.hall.peers[i].hello { return }
+        let hello = std.json.decode<Request3>(raw) ?? return
+        let .Hello { mod, minecraft, after } = hello else { return }
+        if !mod_version(mod) || !mod_version(minecraft) { svc.hall.peers[i].close = 4406; return }
+        svc.hall.peers[i].version = mod.clone()
+        svc.hall.peers[i].hello = true
+        refresh_peer(mut db,mut svc,i,.Some(after))?
+        return
+    }
+    if kind != "say" && kind != "line" && kind != "event" && kind != "do" { return }
+    let id = string(value,"id")
+    let p = svc.hall.peers[i]
+    if !p.hello || !safe_text(id,128) || id.len()>128 { svc.hall.peers[i].close = 4406; return }
+    if kind == "line" || kind == "event" {
+        if number(value,"grant") != p.epoch || ((try value.get("guild")).is_ok() && string(value,"guild") != p.guild)
+            || !allows(svc.hall.roster,p,.Report { guild: p.guild.clone(), support: 0 },tick()) {
+            let reason = if in_room(p.access) && tick()<svc.hall.roster.until { "no_relay" } else { "no_access" }
+            send(mut svc.hall.peers[i],std.json.encode(Ack { id, ok: false, reason: .Some(reason) }))
+            return
+        }
+    }
+    let key = room_request(p.account.person,p.account.uuid,id)
+    let ns = svc.hall.book.space
+    let answer = scalar(mut db,"SELECT answer FROM $ns.room_requests WHERE request=$1::uuid",[key.clone()])?
+    if !answer.is_empty() {
+        send(mut svc.hall.peers[i],answer)
+        return
+    }
+    if !in_room(p.access) || tick()>=svc.hall.roster.until {
+        return reject_request(mut db,mut svc.hall,i,key,id,"no_access")?
+    }
+    if kind == "do" {
+        let action = string(value,"action")
+        if action=="join" || action=="leave" {
+            let current = room_access(mut db,svc,p.account.uuid)?
+            if !event_access(current) || current.person!=p.account.person {
+                return reject_request(mut db,mut svc.hall,i,key,id,"no_access")?
+            }
+        } else if action=="gift" && !room_member(p.access) { return reject_request(mut db,mut svc.hall,i,key,id,"no_access")? }
+        let person = p.access.person.clone()
+        let json = progression_do(mut db,svc.hall.book,person,value)?
+        let ack = std.json.decode<Ack>(json) ?? fail .Codec("action")
+        send(mut svc.hall.peers[i],remember_ack(mut db,ns,key,ack,person)?)
+        if ack.ok {
+            let current = me(mut db,svc.hall.book,person,svc.hall.peers[i].access)?
+            send_person(mut svc.hall,person,current)
+            if string(value,"action") == "wear" { svc.hall.people_due = 0 }
+        }
+        return
+    }
+    let frame = std.json.decode<Request3>(raw) ?? return reject_request(mut db,mut svc.hall,i,key,id,"invalid")?
+    if frame is .Say { text, reply_to, .. } {
+        if !safe_text(text,400) || text.trim().is_empty() {
+            let reason = if text.char_count() > 400 { "too_long" } else { "invalid" }
+            return reject_request(mut db,mut svc.hall,i,key,id,reason)?
+        }
+        let owner = p.account.person.clone()
+        if limited(mut svc.hall.limits,"say/$owner",tick(),10,5000) {
+            return reject_request(mut db,mut svc.hall,i,key,id,"slow_down")?
+        }
+        return say(mut db,mut svc.hall,i,key,id,text,reply_to)?
+    }
+    let report = match frame {
+        .Line { author, text, items, .. } => {
+            if named(svc.hall.roster,p.guild,author).is_none() {
+                return reject_request(mut db,mut svc.hall,i,key,id,"unknown_author")?
+            }
+            let shares: Vec<Item> = []
+            for item in items { shares.push(Item { kind: item.kind.clone(), encoded: item.encoded.clone(), name: item.name.clone(), color: item.color }) }
+            Client.GuildObservation { v: 2, id: key.clone(), author_username: author.clone(), content: text.clone(), item_shares: shares }
+        },
+        .Event { event, actor, .. } => {
+            let .Some(e) = relay_event(event) else { return reject_request(mut db,mut svc.hall,i,key,id,"invalid")? }
+            let notice = describe(e)
+            let claimed = actor.clone() ?? notice.actor.clone()
+            if named(svc.hall.roster,p.guild,claimed).is_none()
+                || (!notice.ambiguous && named(svc.hall.roster,p.guild,notice.actor).is_none()) {
+                return reject_request(mut db,mut svc.hall,i,key,id,"unknown_actor")?
+            }
+            Client.GuildEvent { v: 2, id: key.clone(), event: e.clone(), actor_username: actor.clone() }
+        },
+        _ => return,
+    }
+    if !valid_client(report) { return reject_request(mut db,mut svc.hall,i,key,id,"invalid")? }
+    for r in svc.hall.recent {
+        for w in r.witnesses { if w.id == key && w.uuid == p.account.uuid { return } }
+    }
+    observe(mut db,mut svc.hall,i,report,id)?
+}
+
+@derive(Copy)
+priv struct PostTooLong {}
+
+priv fn say(mut db: pg.Conn, mut h: Hall, i: u64, key: str, request: str, text: str, reply: Option<str>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { pg.Error } {
+    let p = h.peers[i]
+    let uuid = p.account.uuid.clone()
+    let person = p.account.person.clone()
+    let .Some(active) = p.access.accounts.find_index({ a => a.uuid == uuid }) else {
+        return reject_request(mut db,mut h,i,key,request,"no_access")?
+    }
+    let name = p.access.accounts[active].name.clone()
+    let guest = p.access.state == "guest"
+    let ns = h.book.space.clone()
+    let wall = std.sys.Clock.wall()
+    let day = wall.ns / 86400000000000
+    let credit = chat_credit(h,person,day)
+    let sent = std.time.format_rfc3339(wall)
+    let sender = if discord_author(h,person,"","") is .Some(who) { who.display_name.clone() } else { p.access.accounts[0].name.clone() }
+    let message = RoomMessage { chat: RoomChat { id: key.clone(), source: "channel", author: .Some(sender), text: expand_emoji(h.directory,text),
+        from: .Some(person.clone()), account: .Some(uuid.clone()), sent_at: sent.clone() } }
+    if message.chat.text.char_count() > ROOM_TEXT_LIMIT { return reject_request(mut db,mut h,i,key,request,"too_long")? }
+    let quoted: Option<Reply> = .None
+    if reply is .Some(id) {
+        if !valid_id(id) { return reject_request(mut db,mut h,i,key,request,"unknown_message")? }
+        let result = rows(mut db,"SELECT seq,id,data FROM $ns.room_messages WHERE id=$1::uuid AND NOT gone AND sent>now()-interval '24 hours'",[id.clone()])?
+        if result.is_empty() { return reject_request(mut db,mut h,i,key,request,"unknown_message")? }
+        let target = read_message(result[0])?
+        if !can_receive(p,target.chat.seq,target.chat.guild) || !since_entry(p,target.chat.sent_at) { return reject_request(mut db,mut h,i,key,request,"unknown_message")? }
+        quote_message(mut message,target.chat)
+        quoted = .Some(legacy_quote(h,target.chat))
+    }
+    let display = if guest { "[Guest] $name" } else { name.clone() }
+    let post = Post { event_id: key.clone(), channel: "bridge", username: display, text: message.chat.text.clone(), items: [], avatar: uuid.clone() }
+    let actor = p.account.clone()
+    let (saved,ack) = db.tx<(RoomMessage,str)>({ mut tx: pg.Conn =>
+        let prepared = post.clone()
+        let guild = ""
+        if !guest && text.contains("@") && ping_account(mut tx,h,actor)? is .Some(player) {
+            guild = player.guild.uuid.clone()
+            prepared.avatar = player.uuid.clone()
+            let line = Round { guild: guild.clone(), author: player.uuid.clone(), body: text.clone(), event: .None, support: 0, opened: 0, until: 0 }
+            let _ = grant_pings(mut tx,h,line,key)?
+        }
+        let clipped = prepare_mentions(mut tx,h,guild,mut prepared,true)?
+        if clipped { fail PostTooLong {} }
+        prepared.avatar = uuid.clone()
+        let saved = message.clone()
+        saved.users = prepared.allowed_users.clone()
+        saved.roles = prepared.allowed_roles.clone()
+        let n = save_message(mut tx,ns,saved,std.json.encode(prepared),"",if credit { person.clone() } else { "" },credit && !guest)?
+        let answer = remember_ack(mut tx,ns,key,Ack { id: request.clone(), ok: true, seq: .Some(n) },person)?
+        saved.chat.seq = n
+        (saved,answer)
+    }) catch {
+        PostTooLong {} => return reject_request(mut db,mut h,i,key,request,"too_long")?,
+        _ => ?,
+    }
+    if credit {
+        h.presence.insert(person.clone(),day)
+        h.chat_due = true
+    }
+    h.delivery = 0
+    broadcast(mut db,mut h,saved)?
+    let author = Author { display_name: name, discord_id: .Some(person), minecraft_uuid: .Some(uuid) }
+    publish(mut h,Chat { id: key.clone(), author, text: saved.chat.text.clone(), sent, reply: quoted },tick())
+    send(mut h.peers[i],ack)
+}
+
+priv fn legacy_quote(h: Hall, target: RoomChat) -> Reply {
+    let person = target.from.clone() ?? ""
+    let account = target.account.clone() ?? ""
+    let who = discord_author(h,person,account,if target.source=="guild" { target.author.clone() ?? "" } else { "" })
+    Reply { source: .Some(if target.source=="guild" { "wynn" } else { "discord" }), author: who,
+        content: .Some(bounded(plain(target.text,[]),200,1)) }
+}

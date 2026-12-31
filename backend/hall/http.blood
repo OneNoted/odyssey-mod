@@ -1,0 +1,295 @@
+namespace hall;
+
+priv struct Config {
+    progression: Rates = Rates {},
+    bind: std.sys.SocketAddr,
+    origin: str,
+    wire: Transport,
+    homes: Vec<Home>,
+    tracks: Map<str,Track> = Map.new(),
+    application_emoji: Map<str,str> = Map.new(),
+    room: Room,
+    proxies: Vec<trie.IpNet> = [],
+    application: str = "",
+    eco: str = "",
+    check_channel: str = "",
+    brand: str = "",
+    metric_prefix: str = "",
+    download: str = "",
+    slug: str = "",
+    accent: Option<u32> = .None,
+    links: Option<Linking> = .None,
+    bench_levels: bool = false,
+    lab: Option<u16> = .None,
+    shared_lab: bool = false,
+    rust_schema: bool = false,
+    features: Vec<Feature> = [],
+    prune_roles: Vec<str> = [],
+    panel: Option<RolePanel> = .None,
+    automation: Option<Automation> = .None,
+    tree: Option<str> = .None,
+    audit_channel: str = "",
+    territory_channel: str = "",
+    terrain: str = "",
+    alert_role: str = "",
+    vote_symbols: str = "",
+}
+
+priv fn audience(value: str) -> str fails { Malformed } {
+    let url = http.parse_url(value) ?? fail Malformed { at: 0 }
+    if url.target != "/" || value.contains("@") || value.contains("#") { fail Malformed { at: 0 } }
+    let host = std.text.ascii_lower_str(url.host)
+    if host.contains(":") {
+        let start = if host.starts_with("[") { 1u64 } else { 0u64 }
+        let ip = std.sys.Ipv6Addr.parse(host[start..host.len()-start])?
+        host = "[${ip.text()}]"
+    }
+    let secure = url.scheme is .Https
+    if !secure && host != "127.0.0.1" && host != "localhost" && host != "[::1]" { fail Malformed { at: 0 } }
+    let scheme = if secure { "https" } else { "http" }
+    let port = if url.port == (if secure { 443 } else { 80 }) { "" } else { ":${url.port}" }
+    "$scheme://$host$port"
+}
+
+priv fn proxy_ranges(value: str) -> Vec<trie.IpNet> fails { Malformed } {
+    let ranges: Vec<trie.IpNet> = []
+    for address in tokens(value) {
+        let cidr = if address.contains("/") { address.clone() }
+            else if address.contains(":") { "$address/128" } else { "$address/32" }
+        let net = trie.IpNet.parse(cidr) ?? fail Malformed { at: 0 }
+        if net.prefix_len() == 0 { fail Malformed { at: 0 } }
+        ranges.push(net)
+    }
+    ranges
+}
+
+priv const CHALLENGE_PATH: str = "/api/v1/auth/minecraft/challenge"
+priv const COMPLETE_PATH: str = "/api/v1/auth/minecraft/complete"
+priv const COMPLETE_V3: str = "/api/v3/auth/minecraft/complete"
+
+priv fn next_request(mut s: Socket, limit: u64) -> http.Parsed {
+    let scan: u64 = 0
+    let next = http.next_request(s.rx.view_of(),mut scan,limit)
+    if !(next is .Refused { status: 501, .. }) { return next }
+    scan = 0
+    let .Whole { head, end } = http.next_head(s.rx.view_of(),mut scan,http.ConnLimits { max_body: limit }) else { return next }
+    if !head.chunked || !(head.method is .Post) { return next }
+    let path = http.path(s.rx.view_of(),head)
+    let cap = if path == CHALLENGE_PATH { 2u64 } else { limit }
+    let used = s.decoder.feed_bounded(s.rx.view_of()[end..],mut s.decoded,cap) ?? return next
+    if end + used != s.rx.len() { return next }
+    s.rx.truncate(end)
+    if !s.decoder.is_done() { return .More }
+    if path == CHALLENGE_PATH && !s.decoded.is_empty() && !std.bytes.starts_with(s.decoded.view_of(),"{}") { return next }
+    let plain = head
+    plain.chunked = false
+    plain.content_length = s.decoded.len()
+    s.rx.push_bytes(s.decoded.view_of())
+    s.decoded = std.bytes.Bytes.new()
+    .Whole { req: http.WireRequest { head: plain, body: std.bytes.Span { off: end.to_u32(), len: plain.content_length.to_u32() } } }
+}
+
+priv fn forwarded_for(req: http.WireRequest, raw: [u8]) -> str {
+    let name = "x-forwarded-for"
+    let value = http.header(raw,req.head,name) ?? return ""
+    let end = value.off+value.len
+    let rest = std.bytes.Span { off: end, len: req.head.headers.off+req.head.headers.len-end }
+    if (try http.header_in(raw,rest,name)).is_ok() { return "" }
+    http.text(raw,value.off.to_u64(),end.to_u64()) ?? ""
+}
+
+priv fn client_ip(peer: str, proxies: Vec<trie.IpNet>, forwarded: str) -> str {
+    let remote = std.sys.IpAddr.parse(peer) ?? return peer.clone()
+    if proxies.find_index({ n => n.contains(remote) }).is_none() { return peer.clone() }
+    let chain = tokens(forwarded)
+    let client = ""
+    for i in 0..chain.len() {
+        let ip = std.sys.IpAddr.parse(chain[chain.len()-1-i]) ?? return peer.clone()
+        if client.is_empty() && proxies.find_index({ n => n.contains(ip) }).is_none() { client = ip.text() }
+    }
+    if client.is_empty() { peer.clone() } else { client }
+}
+
+priv struct Service {
+    config: Config,
+    hall: Hall,
+    leading: bool = false,
+    settings_key: Option<std.Redacted<[u8;32]>> = .None,
+    drafts: Map<str,Draft> = Map.new(),
+    refresh: bool = false,
+    live: Live = Live {},
+    confirmations: Map<str,Confirmation> = Map.new(),
+    budgets: Map<str,u64> = Map.new(),
+    next_id: u64 = 0,
+    api_job: Option<AutomationRequest> = .None,
+    uploads: Set<u64> = Set.new(),
+    sign_ins: Map<str,u64> = Map.new(),
+    territories: MapSnapshot = MapSnapshot {},
+}
+
+priv fn limited(mut limits: Map<str,Vec<u64>>, key: str, now: u64, count: u64, span: u64) -> bool {
+    let times = limits.remove(key) ?? []
+    times.retain { t => t + span > now }
+    let full = times.len() >= count
+    if !full { times.push(now) }
+    limits.insert(key.clone(), move times)
+    full
+}
+
+priv fn tokens(s: str) -> Vec<str> {
+    s.split(",").map { part => part.trim() }
+}
+
+priv fn mod_version(s: str) -> bool {
+    if s.is_empty() || s.len() > 64 { return false }
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if !std.text.is_ascii_alnum(c) && c != 46 && c != 45 && c != 43 && c != 95 { return false }
+    }
+    true
+}
+
+priv fn welcome(mut peer: Peer, player: Player, hall: Hall) {
+    let hello = Server.Welcome { v: 2, guild: player.guild.clone(), presentation_revision: hall.revision,
+        identity: Identity { uuid: player.uuid.clone(), username: player.username.clone() },
+        capabilities: ["guild_observation","presentation","item_sharing","guild_events","guild_management_events",
+            "guild_event_actors","chat_replies","discord_links"] }
+    send(mut peer,std.json.encode(hello))
+    for entry in hall.entries.values_view() {
+        let chunk = Server.PresentationSnapshot { v: 2, revision: hall.revision, entries: [entry.clone()], complete: false }
+        send(mut peer,std.json.encode(chunk))
+    }
+    let end = Server.PresentationSnapshot { v: 2, revision: hall.revision, entries: [], complete: true }
+    send(mut peer,std.json.encode(end))
+}
+
+priv fn upgrade(mut db: pg.Conn, mut svc: Service, req: http.WireRequest, raw: [u8], number: u64) -> Response
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { pg.Error } {
+    let wire = svc.config.wire
+    let protocols = tokens(http.request_header(req,raw,"sec-websocket-protocol") ?? "")
+    let v3 = http.path(raw,req.head) == "/api/v3/ws"
+    let selected = if v3 { "${svc.config.slug}.v3" } else { wire.subprotocol.clone() }
+    if (v3 && !mod_version(svc.config.slug)) || !protocols.contains(selected) {
+        return problem(426,"protocol_invalid","WebSocket protocol required")
+    }
+    let key = http.request_header(req,raw,"sec-websocket-key") ?? ""
+    let version = http.request_header(req,raw,wire.version_header) ?? ""
+    let protocol = req.head.upgrade_protocol(raw) ?? ""
+    if !req.head.is_upgrade() || std.text.ascii_lower_str(protocol) != "websocket" || req.head.minor != 1
+        || http.request_header(req,raw,"sec-websocket-version") != .Some("13")
+        || (!v3 && !mod_version(version)) || (std.enc.base64_decode_vec(key,.Standard) ?? []).len() != 16 { return invalid() }
+    let bearer = http.request_header(req,raw,"authorization") ?? ""
+    if !bearer.starts_with("Bearer ") || bearer.len() <= 7 || bearer.len() > 135 { return denied() }
+    let digest = hash(bearer[7..])
+    if v3 {
+        let .Some(account) = v3_session(mut db,digest)? else { return denied() }
+        svc.hall.peers.push(Peer { number, digest, account: account.clone(), guild: "", version: "", v3: true })
+    } else {
+        let .Some(account) = session(mut db,digest)? else { return denied() }
+        let .Some(player) = svc.hall.roster.players.get_view(account.uuid) else { return outside(wire) }
+        let peer = Peer { number, digest, account: account.clone(), guild: player.guild.uuid.clone(), version,
+            caps: tokens(http.request_header(req,raw,wire.capabilities_header) ?? "") }
+        welcome(mut peer,player,svc.hall)
+        replay(mut db,mut svc.hall,svc.config.room,mut peer)?
+        svc.hall.peers.push(move peer)
+    }
+    let accept = http.websocket_accept_key(key)
+    Response { status: 101, body: "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Accept: $accept\r\nSec-WebSocket-Protocol: $selected\r\n\r\n" }
+}
+
+@derive(Copy)
+priv enum Internal { Metrics, Live, Standby, Ready, Chat, Lab }
+
+priv const INTERNAL_ROUTES: [(str,Internal); 6] = [
+    ("/metrics",.Metrics), ("/health/live",.Live), ("/health/standby",.Standby),
+    ("/health/ready",.Ready), ("/health/chat",.Chat), ("/lab/",.Lab),
+]
+
+priv fn internal_route(path: str) -> Option<Internal> {
+    for (name,endpoint) in INTERNAL_ROUTES {
+        if path == name || (endpoint is .Lab && path.starts_with(name)) { return .Some(endpoint) }
+    }
+    .None
+}
+
+priv fn route(mut db: pg.Conn, mut svc: Service, req: http.WireRequest, raw: [u8], ip: str, number: u64) -> Response
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } fails { pg.Error } {
+    let path = http.path(raw,req.head)
+    let end = req.body.off.to_u64()
+    if std.bytes.find(raw,0,end,"\0")<end || path.contains("%00") || http.query_text(raw,req.head).contains("%00") {
+        return invalid()
+    }
+    let internal = internal_route(path)
+    let ok = Response { status: 200, body: "{}" }
+    if automation_path(path) && !owns(svc.config,.Automation) { return problem(404,"not_found","Unknown route") }
+    if path == "/api/v3/territories" {
+        if !(req.head.method is .Get) || !owns(svc.config,.Territory) { return problem(404,"not_found","Unknown route") }
+        let address = client_ip(ip,svc.config.proxies,forwarded_for(req,raw))
+        return public_map(svc.territories,mut svc.hall.limits,address,req,raw)
+    }
+    if path == "/api/v1/version" && req.head.method is .Get && (svc.config.tree.is_some() || owns(svc.config,.Automation)) {
+        return Response { status: 200, body: "{\"tree\":${std.json.encode(svc.config.tree)}}" }
+    }
+    if internal is .Some(.Metrics) {
+        if !internal_scrape(req,raw,ip) { return problem(404,"not_found","Unknown route") }
+        return scrape(mut svc,number)
+    }
+    if internal is .Some(.Live) { return ok }
+    if internal is .Some(.Standby) {
+        if svc.leading { return problem(503,"leader","Leader") }
+        let _ = scalar(mut db,"SELECT 1")?
+        return ok
+    }
+    if path.starts_with("/link/") || path == CALLBACK || path == PICKER {
+        let .Some(cfg) = svc.config.links else { return problem(404,"not_found","Unknown route") }
+        if !svc.leading { return link_error(cfg.pages,503) }
+        let address = client_ip(ip,svc.config.proxies,forwarded_for(req,raw))
+        if limited(mut svc.hall.limits,"$address/link",tick(),30,60000) { return link_error(cfg.pages,429) }
+        return link_request(mut db,cfg,req,raw,number,svc.hall.directory)?
+    }
+    if svc.config.lab.is_some() && internal is .Some(.Lab) { return control(mut db,mut svc,path)? }
+    if !svc.leading { return problem(503,"standby","Waiting for leadership") }
+    if owns(svc.config,.Automation) {
+        if automation_path(path) { return automation_route(mut svc,req,raw,number) }
+    }
+    let now = tick()
+    if now >= svc.hall.roster.until { return unavailable() }
+    if internal is .Some(.Ready) || internal is .Some(.Chat) {
+        if internal is .Some(.Chat) && !svc.hall.directory.connected { return problem(503,"discord_unavailable","Discord unavailable") }
+        if internal is .Some(.Chat) && (!confirmed(svc.live.probe) || !svc.live.routes.contains("bridge")
+            || !svc.live.routes.contains("eco")) { return problem(503,"chat_unverified","Chat unverified") }
+        let _ = scalar(mut db,"SELECT 1")?
+        return ok
+    }
+    if req.head.chunked { return invalid() }
+    if path == "/api/v1/guilds/pings" && req.head.method is .Get {
+        return autocomplete_pings(mut db,svc.hall,http.request_header(req,raw,"authorization") ?? "")?
+    }
+    if path == "/api/v1/guilds/online" && req.head.method is .Get {
+        return status(mut db,svc,http.request_header(req,raw,"authorization") ?? "")?
+    }
+    if (path == "/api/v1/ws" || path == "/api/v3/ws") && req.head.method is .Get {
+        return upgrade(mut db,mut svc,req,raw,number)?
+    }
+    let v3 = path == COMPLETE_V3
+    if !v3 && path.starts_with("/api/v3/") { return room_http(mut db,mut svc,req,raw)? }
+    if !(req.head.method is .Post) || (!v3 && path != CHALLENGE_PATH && path != COMPLETE_PATH) {
+        return problem(404,"not_found","Unknown route")
+    }
+    let address = client_ip(ip,svc.config.proxies,forwarded_for(req,raw))
+    let bucket = if v3 { COMPLETE_PATH } else { path.clone() }
+    if limited(mut svc.hall.limits,"$address/$bucket",now,10,60000) { return problem(429,"rate_limited","Rate limit exceeded") }
+    if path == CHALLENGE_PATH {
+        return Response { status: 200, body: std.json.encode(challenge(mut db,address)?) }
+    }
+    let body = std.bytes.to_str(raw[req.body.off.to_u64()..req.wire_len()]) ?? return invalid()
+    if !json_input(body) { return invalid() }
+    begin_login(mut db,address,svc.config.origin,svc.config.wire,body,number,v3)?
+}
+
+priv fn response(res: Response) -> str {
+    if res.status == 101 { return res.body.clone() }
+    let cache = if res.public_seconds > 0 { "public, max-age=${res.public_seconds}" } else { "no-store" }
+    let length = if res.status == 304 { "" } else { "Content-Length: ${res.body.len()}\r\n" }
+    "HTTP/1.1 ${res.status} Response\r\n${res.headers}Cache-Control: $cache\r\nConnection: close\r\n$length\r\n${res.body}"
+}

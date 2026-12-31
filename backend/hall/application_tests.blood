@@ -1,0 +1,259 @@
+namespace hall
+
+priv fn test_tracks() -> Map<str,Track> {
+    let tracks: Map<str,Track> = Map.new()
+    tracks.insert("northbound",Track { name: "Snowdrift", prefix: "Snow", color: "#126580", icon: "❄️", description: "Join our guild.", welcome: "Welcome aboard!" })
+    tracks.insert("community",Track { name: "Visitors", color: "#11BB88", icon: "🍃", description: "Join our chats.", welcome: "Hello, visitor!" })
+    tracks
+}
+
+test "guild branding supplies display names, colours and game prefixes" {
+    provide { std.sys.Host, tls.Disabled } {
+        let path = if std.sys.Fs.exists("../../branding.toml")? { "../../branding.toml" } else { "../branding.toml" }
+        let brand = settings<Branding>(path)?
+        assert !home_list(brand)?.is_empty()
+        for t in brand.tracks.values_view() {
+            assert !t.name.is_empty() && !t.welcome.is_empty() && accent_color(t.color)?.is_some()
+            if !t.prefix.is_empty() { assert brand.home_guild.find_index({ g => g.prefix == t.prefix }).is_some() }
+        }
+    }
+}
+
+priv fn application_fixture(mut db: pg.Conn) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error, std.sys.IoError, Malformed } {
+    let dir = if std.sys.Fs.exists("hall/fixtures")? { "hall/fixtures/applications" } else { "fixtures/applications" }
+    let _ = db.simple_query(std.sys.Fs.read_text("$dir/rows.sql")?)?
+    for track in ["northbound","community"] {
+        let _ = rows(mut db,"INSERT INTO application_forms(track,version,definition) VALUES ($1,1,$2::jsonb)",
+            [track.clone(),std.sys.Fs.read_text("$dir/$track.json")?])?
+    }
+    let _ = db.simple_query(std.sys.Fs.read_text("$dir/upgrade.sql")?)?
+}
+
+@tag("postgres")
+test "original application rows pin questions and preserve typed answers" {
+    provide { crypto.Unaudited, std.sys.Host, tls.Disabled } {
+        let (db, _) = test_database(application_fixture)?
+        defer { db.close() }
+        let settings = std.json.Value.parse(scalar(mut db,"SELECT document FROM application_settings")?)?
+        let id = start_application(mut db,"northbound","11",settings)?
+        let app = application(mut db,id,test_tracks())? ?? fail NotFound {}
+        assert app.form_version == 2 && single_popup(app.form)
+        assert spec(app.form.pages[0].questions[2]).options.len() == 25
+        let text = std.json.decode<FormAnswer>(r#"{"text":"FrostBirch"}"#)?
+        assert std.json.encode(text) == r#"{"text":"FrostBirch"}"#
+    }
+}
+
+priv fn apply_click(action: str, seq: u64, values: Vec<str> = [], components: str = "", actor: str = "11", channel: str = "12")
+    -> discord.Interaction needs { std.sys.Clock } fails { discord.Error } {
+    let kind = if components.is_empty() { 3u64 } else { 5u64 }
+    let raw = """
+        {"id":"$seq","application_id":"90","guild_id":"60","channel_id":"$channel","token":"fake","type":$kind,
+        "message":{"id":"55"},"member":{"user":{"id":"$actor"},"roles":[]},"data":{"custom_id":"odyssey_apply:$action",
+        "values":${std.json.encode(values)},"components":${if components.is_empty() { "[]" } else { components.clone() }}}}
+        """
+    discord.parse_interaction(raw,std.sys.Clock.now())?
+}
+
+priv fn reply_text(reply: discord.Reply) -> str {
+    match reply {
+        .Message { body, ephemeral: true } | .Update { body } => body.clone(),
+        .Modal { components, .. } => components.clone(),
+        _ => "",
+    }
+}
+
+priv fn popup_text(values: Vec<(str,str)>) -> str {
+    let fields: Vec<str> = []
+    for (key,value) in values {
+        fields.push("{\"type\":18,\"component\":{\"type\":4,\"custom_id\":\"$key\",\"value\":${std.json.encode(value)}}}")
+    }
+    "[${std.text.join(fields,",")}]"
+}
+
+priv fn written(name: str, main: str = "") -> str {
+    let entries: Vec<(str,str)> = [("ign",name.clone()),("motivation","Teaching raids"),("guild_history",""),("message","")]
+    if !main.is_empty() { entries.push(("main_ign",main.clone())) }
+    popup_text(entries)
+}
+
+priv fn fill_application(mut db: pg.Conn) -> str
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, tls.Tls } fails { pg.Error, discord.Error } {
+    let card = application_reply(mut db,apply_click("start:northbound",1)?,"60",test_tracks())?
+    assert reply_text(card).contains("9 required choices left")
+    let id = scalar(mut db,"SELECT id FROM applications WHERE discord_user_id='11'")?
+    let picks: Vec<(u64,str)> = [(1,"eu"),(2,"utc+1"),(3,"21_plus"),(4,"1_2h"),(5,"main"),
+        (7,"unsure"),(8,"new_interested"),(11,"raids wars"),(12,"friend")]
+    for (index,values) in picks {
+        let reply = application_reply(mut db,apply_click("pick:$id:$index",index+1,values.split(" "))?,"60",test_tracks())?
+        assert reply is .Update { .. }
+    }
+    id
+}
+
+@tag("postgres")
+test "old buttons resume one draft and the same popup commits answers and analytics once" {
+    provide { crypto.Unaudited, std.sys.Host, tls.Disabled } {
+        let (db, _) = test_database(application_fixture)?
+        defer { db.close() }
+        let id = fill_application(mut db)?
+        let resumed = application_reply(mut db,apply_click("start:northbound",21)?,"60",test_tracks())?
+        assert reply_text(resumed).contains("Ready to write") && reply_text(resumed).contains(id)
+        let modal = application_reply(mut db,apply_click("write:$id",22)?,"60",test_tracks())?
+        assert modal is .Modal { custom_id, .. } && custom_id == "odyssey_apply:send:$id:9"
+        assert !reply_text(modal).contains("main_ign")
+        let submit = apply_click("send:$id:9",23,[],written("FrostBirch"))?
+        assert application_reply(mut db,submit,"60",test_tracks())? is .Update { .. }
+        let _ = application_reply(mut db,submit,"60",test_tracks())?
+        let a = application(mut db,id,test_tracks())? ?? fail NotFound {}
+        assert a.answers.len() == 11 && a.input_answers.is_none() && a.state == "submitted"
+        assert scalar(mut db,"SELECT count(*) FROM applications")? == "1"
+        assert scalar(mut db,"SELECT minecraft_username FROM applications")? == "FrostBirch"
+        assert scalar(mut db,"SELECT count(*) FROM application_events WHERE kind='question_answered'")? == "11"
+        assert scalar(mut db,"SELECT count(*) FROM application_events WHERE kind='submitted' AND data#>>'{answers,activities,choices,1}'='wars'")? == "1"
+    }
+}
+
+@tag("postgres")
+test "older picks cannot undo a choice and edits remove hidden answers only on commit" {
+    provide { crypto.Unaudited, std.sys.Host, tls.Disabled } {
+        let (db, _) = test_database(application_fixture)?
+        defer { db.close() }
+        let id = fill_application(mut db)?
+        let _ = application_reply(mut db,apply_click("pick:$id:5",100,["alt"])?,"60",test_tracks())?
+        let _ = application_reply(mut db,apply_click("pick:$id:5",99,["main"])?,"60",test_tracks())?
+        let _ = application_reply(mut db,apply_click("pick:$id:11",101,["raids","raids"])?,"60",test_tracks())?
+        let error = application_reply(mut db,apply_click("send:$id:9",102,[],written("MoonFir"))?,"60",test_tracks())?
+        assert reply_text(error).contains("Please check")
+        let retry = application_reply(mut db,apply_click("write:$id",103)?,"60",test_tracks())?
+        assert reply_text(retry).contains("MoonFir") && reply_text(retry).contains("main_ign")
+        let _ = application_reply(mut db,apply_click("send:$id:11",104,[],written("MoonFir","BlueMist"))?,"60",test_tracks())?
+        let _ = application_reply(mut db,apply_click("repick:$id:5",105,["main"])?,"60",test_tracks())?
+        let _ = application_reply(mut db,apply_click("revise:$id:12",106,[],written("CloudFir","BlueMist"))?,"60",test_tracks())?
+        let staged = application(mut db,id,test_tracks())? ?? fail NotFound {}
+        assert staged.answers.contains("main_ign") && !((staged.input_answers ?? fail NotFound {}).contains("main_ign"))
+        assert scalar(mut db,"SELECT minecraft_username FROM applications")? == "MoonFir"
+        let _ = application_reply(mut db,apply_click("revise:$id:14",107,[],written("CloudFir"))?,"60",test_tracks())?
+        assert scalar(mut db,"SELECT minecraft_username FROM applications")? == "CloudFir"
+        assert scalar(mut db,"SELECT data#>>'{changes,main_ign,old,text}' FROM application_events WHERE kind='page_saved'")? == "BlueMist"
+    }
+}
+
+priv fn community_text(name: str) -> str {
+    popup_text([("ign",name.clone()),("current_guild",""),("why","Running the weekly fishing trip"),("know_members",""),("anything_else","")])
+}
+
+@tag("postgres")
+test "community checks the current channel, author, open flag and revision without touching staff decisions" {
+    provide { crypto.Unaudited, std.sys.Host, tls.Disabled } {
+        let cfg = sandbox_service()?.config
+        let (db, _) = test_database(application_fixture)?
+        defer { db.close() }
+        let start = apply_click("start:community",1)?
+        assert !application_control(cfg,start)
+        cfg.features = [.Applications]
+        assert application_control(cfg,start)
+        cfg.room.guild = "51"
+        assert !application_control(cfg,start)
+        let wrong = apply_click("start:community",2,[],"","11","13")?
+        let _ = application_reply(mut db,wrong,"60",test_tracks())?
+        assert scalar(mut db,"SELECT count(*) FROM applications")? == "0"
+        let modal = application_reply(mut db,start,"60",test_tracks())?
+        let id = scalar(mut db,"SELECT id FROM applications")?
+        assert modal is .Modal { custom_id, .. } && custom_id == "odyssey_apply:direct:$id:0"
+        let _ = application_reply(mut db,apply_click("direct:$id:0",3,[],community_text("RiverMist"),"22")?,"60",test_tracks())?
+        assert scalar(mut db,"SELECT input_revision FROM applications")? == "0"
+        let _ = db.simple_query("UPDATE application_settings SET document=jsonb_set(document,'{tracks,community,open}','false')")?
+        let closed = application_reply(mut db,apply_click("direct:$id:0",4,[],community_text("RiverMist"))?,"60",test_tracks())?
+        assert reply_text(closed).contains("closed")
+        assert scalar(mut db,"SELECT input_answers#>>'{ign,text}' FROM applications WHERE state='draft'")? == "RiverMist"
+        let _ = db.simple_query("UPDATE application_settings SET document=jsonb_set(document,'{tracks,community,open}','true')")?
+        let _ = application_reply(mut db,apply_click("direct:$id:1",5,[],community_text("RiverMist"))?,"60",test_tracks())?
+        let _ = application_reply(mut db,apply_click("amend:$id:2",6,[],community_text("NewMist"))?,"60",test_tracks())?
+        let _ = application_reply(mut db,apply_click("amend:$id:2",7,[],community_text("OldMist"))?,"60",test_tracks())?
+        assert scalar(mut db,"SELECT minecraft_username FROM applications WHERE state='submitted'")? == "NewMist"
+        let _ = db.simple_query("UPDATE applications SET state='accepted'")?
+        let _ = application_reply(mut db,apply_click("confirm:$id",8)?,"60",test_tracks())?
+        assert scalar(mut db,"SELECT state FROM applications")? == "accepted"
+    }
+}
+
+@tag("postgres")
+test "a rejected event rolls back submission, then a retry commits once and withdrawal clears the queue lane" {
+    provide { crypto.Unaudited, std.sys.Host, tls.Disabled } {
+        let (db, _) = test_database(application_fixture)?
+        defer { db.close() }
+        let id = fill_application(mut db)?
+        let submit = apply_click("send:$id:9",45,[],written("FrostBirch"))?
+        let _ = db.simple_query("ALTER TABLE application_events ADD CONSTRAINT stop_submission CHECK (kind<>'submitted')")?
+        assert (try application_reply(mut db,submit,"60",test_tracks())).is_err()
+        assert scalar(mut db,"SELECT count(*) FROM application_answers")? == "0"
+        assert scalar(mut db,"SELECT input_revision FROM applications WHERE state='draft'")? == "9"
+        let _ = db.simple_query("ALTER TABLE application_events DROP CONSTRAINT stop_submission")?
+        let _ = application_reply(mut db,submit,"60",test_tracks())?
+        let _ = db.simple_query("UPDATE applications SET state='queued',lane='priority'")?
+        let withdraw = application_reply(mut db,apply_click("withdraw:$id",46)?,"60",test_tracks())?
+        assert reply_text(withdraw).contains("Keep it")
+        let _ = application_reply(mut db,apply_click("cancel:$id",47)?,"60",test_tracks())?
+        assert scalar(mut db,"SELECT state FROM applications")? == "queued"
+        for seq in 48u64..50 { let _ = application_reply(mut db,apply_click("confirm:$id",seq)?,"60",test_tracks())? }
+        assert scalar(mut db,"SELECT count(*) FROM application_events WHERE kind='withdrawn'")? == "1"
+        assert scalar(mut db,"SELECT state FROM applications WHERE lane IS NULL")? == "withdrawn"
+    }
+}
+
+@tag("postgres")
+test "an oversized pinned draft keeps only compatible answers on the current form" {
+    provide { crypto.Unaudited, std.sys.Host, tls.Disabled } {
+        let (db, _) = test_database(application_fixture)?
+        defer { db.close() }
+        let id = scalar(mut db,"INSERT INTO applications(discord_user_id,track,form_version) VALUES ('11','northbound',1) RETURNING id")?
+        let _ = db.simple_query("""
+            INSERT INTO application_answers(application_id,question_key,value)
+            SELECT id,key,value FROM applications,jsonb_each('{"ign":{"text":"BlueMist"},"region":{"choice":"eu"},
+                "age":{"choice":"obsolete"},"know_members":{"text":"Old question"}}');
+            """)?
+        let resume = application_reply(mut db,apply_click("start:northbound",1)?,"60",test_tracks())?
+        assert reply_text(resume).contains("Snowdrift application") && reply_text(resume).contains(id)
+        let a = application(mut db,id,test_tracks())? ?? fail NotFound {}
+        let kept = a.input_answers ?? fail NotFound {}
+        assert a.form_version == 2 && kept.len() == 2 && a.input_revision == 1
+        assert kept.get_view("ign") is .Some(v) && v.text == .Some("BlueMist")
+        assert kept.get_view("region") is .Some(v) && v.choice == .Some("eu")
+        assert application_color(a) == 0x126580
+        let _ = application_reply(mut db,apply_click("start:northbound",2)?,"60",test_tracks())?
+        assert scalar(mut db,"SELECT input_revision FROM applications")? == "1"
+    }
+}
+
+@tag("postgres")
+test "full answers keep emoji and neutralize mentions links and markdown across pages" {
+    provide { crypto.Unaudited, std.sys.Host, tls.Disabled, discord.Offline } {
+        let (db, _) = test_database(application_fixture)?
+        defer { db.close() }
+        let id = fill_application(mut db)?
+        let _ = application_reply(mut db,apply_click("send:$id:9",45,[],written("FrostBirch"))?,"60",test_tracks())?
+        let a = application(mut db,id,test_tracks())? ?? fail NotFound {}
+        let hostile = "@everyone <@&77> **bold** ||spoiler|| [url](https://example.test)\n# heading\n`code`"
+        let long = "$hostile\n${"🪻".repeat(2200)} ${"😀".repeat(1000)} end"
+        a.answers.insert("motivation",FormAnswer { text: .Some(long) })
+        let pages = answer_pages(a,800)
+        let joined = std.text.join(pages,"")
+        assert pages.len() >= 3 && joined.contains("end")
+        assert joined.split("🪻").len() == 2201 && joined.split("😀").len() == 1001
+        for line in pages {
+            assert std.utf16.utf8_to_utf16(line).len() <= 4000
+            for raw in ["@everyone","<@&77>","**bold**","||spoiler||","https://","\n# heading","`code`"] {
+                assert !line.contains(raw)
+            }
+        }
+        let i = apply_click("answers:$id:0",50)?
+        let rest = test_bot()?
+        defer rest.close()
+        discord.Fake.reply(204,"")
+        i.answer(rest,read_answers(a,0,false))?
+        let .Json { data } = discord.Fake.requests()[0].body else { fail NotFound {} }
+        let body = field(std.json.Value.parse(data)?,"data")
+        assert number(body,"flags") == 32832 && field(body,"allowed_mentions").encode() == r#"{"parse":[]}"#
+    }
+}

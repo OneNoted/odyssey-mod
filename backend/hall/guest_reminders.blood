@@ -1,0 +1,32 @@
+namespace hall
+
+priv fn guest_reminders(mut db: pg.Conn, rest: discord.Rest, cfg: Config, alarm: AuditAlarm)
+    needs { std.sys.Net, std.sys.Poll, discord.Transport, std.sys.Clock, std.sys.Random, tls.Tls } fails { pg.Error } {
+    let ns = settings_space(cfg)
+    let passes = rows(mut db,"""
+        SELECT rev,person,officer,extract(epoch FROM expires)::bigint,guest_sent,officer_sent
+        FROM $ns.guest_passes WHERE remind<=now() AND expires>now() ORDER BY remind LIMIT 4
+        """)?
+    for row in passes {
+        let rev = row[0]
+        let end = "<t:${row[3]}:f>"
+        let sent = row[4] == "t" || direct_message(rest,row[1],"guest$rev",content("Your guest pass in ${cfg.brand} ends $end."))
+        let officer = row[5] == "t"
+        if !officer && private_controls(cfg,row[2]) is .Some(cid) {
+            let book = load_book(mut db,cfg)?
+            let days = if one(book.doc.root,"stay") == "1" { "1" } else { "7" }
+            let actions: Vec<discord.Component> = [guest_button(cid,"$days/$rev","Extend ${days}d"),guest_button(cid,"keep/$rev","Let it end")]
+            let body = guest_controls("The pass for <@${row[1]}> in ${cfg.brand} ends $end.",[discord.Component.row(actions)])
+            officer = direct_message(rest,row[2],"host$rev",body)
+        }
+        let _ = rows(mut db,"""
+            UPDATE $ns.guest_passes SET guest_sent=$2,officer_sent=$3,
+                remind=CASE WHEN NOT ($2 AND $3) THEN now()+interval '1 hour' END WHERE rev=$1
+            """,[rev.clone(),"$sent","$officer"])?
+    }
+    let delay = scalar(mut db,"""
+        SELECT greatest(0,ceil(extract(epoch FROM min(remind)-now())*1000))::bigint
+        FROM $ns.guest_passes WHERE expires>now() HAVING min(remind) IS NOT NULL
+        """)?
+    if !delay.is_empty() { arm_audit(alarm,tick()+(std.num.parse_u64(delay) ?? 5000)) }
+}

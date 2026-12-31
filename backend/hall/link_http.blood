@@ -1,0 +1,95 @@
+namespace hall
+
+priv struct Linking { oauth: OAuth, pages: Pages }
+
+@derive(http.Query)
+priv struct Callback { state: str, code: str, error: Option<str> }
+
+@derive(http.Query)
+priv struct Pick { csrf: str, profile_uuid: str }
+
+priv enum LinkTask {
+    Exchange { attempt: str, code: std.Redacted<str>, key: std.Redacted<str> },
+    Lookup(Options),
+    Check(Selection),
+}
+
+priv enum LinkResult {
+    Profiles { attempt: str, profiles: Vec<Owned> },
+    Named { options: Options, username: str },
+    Eligible { pick: Selection, allowed: bool, username: str },
+    Unavailable,
+    RetrySelection,
+}
+
+priv fn link_request(mut db: pg.Conn, cfg: Linking, req: http.WireRequest, raw: [u8], number: u64, directory: Directory) -> Response
+    needs { std.sys.Net, std.sys.Poll, std.sys.Random, tls.Tls } fails { pg.Error } {
+    let p = cfg.pages
+    let path = http.path(raw,req.head)
+    if req.head.method is .Head { return browser(p,405) }
+    if !(req.head.method is .Get) && !(path == PICKER && req.head.method is .Post) {
+        return link_error(p,405)
+    }
+    if req.head.chunked { return link_error(p,400) }
+    if path.starts_with("/link/") {
+        let cookie = random_token()?
+        let state = random_token()?
+        if path.len() > 134 || !open_link(mut db,path[6..],cookie,state)? { return link_error(p,401) }
+        let url = authorize_url(cfg.oauth,cookie,state)
+        return browser(p,307,"","","Location: $url\r\n${set_cookie(p,cookie,600)}")
+    }
+    let cookie = http.cookie_str_opt(req,raw,cookie_name(p)) ?? return link_error(p,400)
+    if (try nonce(cookie)).is_err() { return link_error(p,400) }
+    if path == CALLBACK {
+        let form = http.parse_query<Callback>(http.query_text(raw,req.head)) ?? return link_error(p,400)
+        if form.error.is_some() || !safe_text(form.code,2048) || form.code.len() > 2048 || (try nonce(form.state)).is_err() {
+            return link_error(p,400)
+        }
+        let attempt = consume_code(mut db,cookie,form.state,form.code)?
+        if attempt.is_empty() { return link_error(p,400) }
+        let key = verifier(cfg.oauth,cookie,form.state)
+        return Response { status: 0, body: "", proof: .Some(.Link { number, task: .Exchange { attempt,
+            code: std.Redacted.new(form.code.clone()), key: std.Redacted.new(key) } }) }
+    }
+    if req.head.method is .Get {
+        let .Some(options) = choices(mut db,cookie,random_token()?)? else { return link_error(p,400) }
+        if directory.members.get_view(options.person) is .Some(m) {
+            let username = handle(m.username)
+            if !username.is_empty() { return picker(p,options,username) }
+        }
+        return Response { status: 0, body: "", proof: .Some(.Link { number, task: .Lookup(options.clone()) }) }
+    }
+    let mime = http.request_header(req,raw,"content-type") ?? ""
+    if mime.is_empty() || !std.text.eq_ignore_ascii_case(mime.split(";")[0].trim(),"application/x-www-form-urlencoded") || req.body.len > 1024 {
+        return link_error(p,400)
+    }
+    let body = std.bytes.to_str(raw[req.body.off.to_u64()..req.wire_len()]) ?? return link_error(p,400)
+    if body.contains("\0") || body.contains("%00") { return link_error(p,400) }
+    let form = http.parse_query<Pick>(body) ?? return link_error(p,400)
+    if form.csrf.len() > 128 || form.profile_uuid.len() > 64 { return link_error(p,400) }
+    let uuid = (pg.decode_uuid(form.profile_uuid) ?? return link_error(p,400)).text()
+    let .Some(pick) = claim_profile(mut db,cookie,form.csrf,uuid)? else { return link_error(p,400) }
+    Response { status: 0, body: "", proof: .Some(.Link { number, task: .Check(pick.clone()) }) }
+}
+
+priv fn finish_link(mut db: pg.Conn, p: Pages, result: LinkResult, ns: str = "pg_temp", guests: bool = false) -> Response
+    needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+    match result {
+        .Unavailable => link_error(p,502),
+        .RetrySelection => retry_picker(p),
+        .Profiles { attempt, profiles } => {
+            if profiles.is_empty() { return browser(p,403,"No accounts found","<p>Sign in with a different Wynncraft account.</p>") }
+            if !save_profiles(mut db,attempt,profiles)? { return link_error(p,400) }
+            browser(p,303,"","","Location: $PICKER\r\n")
+        },
+        .Named { options, username } => picker(p,options,username),
+        .Eligible { pick, allowed, username } => {
+            if !allowed && (!guests || username.is_empty()) { return link_error(p,403) }
+            if username.is_empty() { return retry_picker(p) }
+            let status = link_account(mut db,pick,ns,!allowed)?
+            if status != 200 { return link_error(p,status) }
+            let name = html.escape_text(pick.profile.username)
+            browser(p,200,p.text.linked,"${recipient(p,username)}<p>Main account · <strong>$name</strong></p><p>You can close this window.</p>",set_cookie(p,"",0))
+        },
+    }
+}

@@ -1,0 +1,181 @@
+namespace hall;
+
+priv struct Marked { text: str, users: Vec<str>, roles: Vec<str>, clipped: bool }
+priv struct Ping { end: u64, id: str }
+
+priv fn escaped(s: str, at: u64) -> bool {
+    let i = at
+    while i > 0 && s.byte(i-1) == 92 { i -= 1 }
+    (at-i)%2 == 1
+}
+
+priv fn run_end(s: str, at: u64, c: u8) -> u64 {
+    let i = at
+    while i < s.len() && s.byte(i) == c { i += 1 }
+    i
+}
+
+priv fn code_end(s: str, start: u64) -> u64 {
+    let from = run_end(s,start,96)
+    let i = from
+    while i < s.len() {
+        let open = s.find_from("`",i) ?? break
+        let end = run_end(s,open,96)
+        if end-open == from-start { return end }
+        i = end
+    }
+    from
+}
+
+priv fn scheme_byte(c: u8) -> bool { std.text.is_ascii_alnum(c) || c == 43 || c == 45 || c == 46 }
+
+priv fn link_end(s: str, at: u64, label: bool) -> u64 {
+    let destination = at > 0 && s.byte(at-1) == 93 && s.byte(at) == 40
+    if !destination {
+        if at > 0 && scheme_byte(s.byte(at-1)) { return at }
+        let i = at
+        while i < s.len() && scheme_byte(s.byte(i)) { i += 1 }
+        let scheme = i > at && i+1 < s.len() && s.byte(i) == 58 && !std.text.is_ascii_space(s.byte(i+1))
+        let bare = i > at && i < s.len() && s.byte(i) == 47 && s[at..i].contains(".")
+        if !scheme && !bare && !s[at..].starts_with("//") { return at }
+    }
+    let depth: u64 = 0
+    for i in at..s.len() {
+        let c = s.byte(i)
+        if escaped(s,i) { continue }
+        if destination {
+            if c == 40 { depth += 1 }
+            if c == 41 {
+                depth = depth.saturating_sub(1)
+                if depth == 0 { return i+1 }
+            }
+        } else {
+            if std.text.is_ascii_space(c) || (label && c == 93 && depth == 0) { return i }
+            if c == 91 { depth += 1 }
+            if c == 93 { depth = depth.saturating_sub(1) }
+        }
+    }
+    s.len()
+}
+
+priv fn mailbox(s: str, at: u64) -> u64 {
+    let end = at+1
+    while end < s.len() && (s.byte(end) != 34 || escaped(s,end)) { end += 1 }
+    if end+2 >= s.len() || s.byte(end+1) != 64 { return at }
+    let domain = end+2
+    if s.byte(domain) == 91 {
+        for i in domain+1..s.len() {
+            if std.text.is_ascii_space(s.byte(i)) { return at }
+            if s.byte(i) == 93 { return i+1 }
+        }
+        return at
+    }
+    if !std.text.is_alphanumeric(std.text.decode_char(s,domain).c) { return at }
+    let i = domain
+    while i < s.len() && scheme_byte(s.byte(i)) { i += 1 }
+    i
+}
+
+priv fn mention_end(s: str, at: u64) -> u64 {
+    if at > 0 {
+        let c = std.text.decode_char(s,s.char_start_before(at)).c
+        if !std.text.is_whitespace(c) && !"([{,;:*~|'\"`!?\\".contains(std.text.from_scalar(c)) { return at }
+    }
+    let end = at+1
+    while end < s.len() && (std.text.is_ascii_alnum(s.byte(end)) || s.byte(end) == 95) { end += 1 }
+    if end == at+1 || end-at > 17 { return at }
+    if end < s.len() && (std.text.is_alphanumeric(std.text.decode_char(s,end).c)
+        || std.text.next_grapheme(s,end-1) > end) { return at }
+    end
+}
+
+priv fn clip(s: str, limit: u64) -> (str,u64) {
+    let units: u64 = 0
+    let at: u64 = 0
+    for c in s.chars() {
+        units += if c > 65535 { 2u64 } else { 1u64 }
+        if units > limit { return ("${s[0..at]}…",at) }
+        if units < limit { at += std.text.from_scalar(c).len() }
+    }
+    (s.clone(),s.len())
+}
+
+priv fn annotate(body: str, items: Vec<Item>, targets: Map<str,str>, roles: Map<str,str> = Map.new()) -> Marked {
+    let s = plain(body,items)
+    let pings: Vec<Ping> = []
+    let ids: Vec<str> = []
+    let out = ""
+    let depth: u64 = 0
+    let i: u64 = 0
+    let literal: u64 = 0
+    let item_end: u64 = 0
+    let role_text = !roles.is_empty() && !s.trim_start().starts_with(">") && !s.contains("<@&")
+    let quote: u32 = 0
+    let enabled = (!targets.is_empty() || role_text) && !body.contains("\n") && !body.contains("\r")
+    while i < s.len() {
+        let c = std.text.decode_char(s,i)
+        if enabled && !escaped(s,i) {
+            let end = i
+            if role_text && i >= item_end {
+                for item in items {
+                    if item.kind == "wynncraft" && s[i..].starts_with(item.encoded) { item_end = std.num.max(item_end,i+item.encoded.len()) }
+                }
+            }
+            if c.c == 96 {
+                end = code_end(s,i)
+                if end == run_end(s,i,96) { role_text = false }
+            }
+            else if i < literal { end = i+c.len }
+            else if c.c == 34 { end = mailbox(s,i) }
+            else if s[i..].starts_with("[Shared item] \"") {
+                if (try s.find_from("\"",i+15)).ok() is .Some(pos) {
+                    literal = pos+1
+                    end = i+15
+                }
+            } else { end = link_end(s,i,depth > 0) }
+            if end > i {
+                out.push(s[i..end])
+                i = end
+                continue
+            }
+            if role_text && depth == 0 && (c.c == 34 || c.c == 39 || c.c == 0x201c || c.c == 0x201d || c.c == 0x2018 || c.c == 0x2019) {
+                if c.c == quote { quote = 0 }
+                else if quote == 0 && (c.c != 39 || i == 0 || std.text.is_ascii_space(s.byte(i-1))) {
+                    quote = if c.c == 0x201c { 0x201d } else if c.c == 0x2018 { 0x2019 } else { c.c }
+                }
+            }
+            if c.c == 91 { depth += 1 }
+            if c.c == 93 { depth = depth.saturating_sub(1) }
+            if c.c == 64 && depth == 0 {
+                let stop = mention_end(s,i)
+                if stop > i {
+                    let ign = std.text.ascii_lower_str(s[i+1..stop].clone())
+                    let candidate = if role_text && i >= item_end && quote == 0 && roles.lookup(ign) is .Some(role) {
+                        Option.Some("&$role")
+                    } else { targets.lookup(ign) }
+                    if ign != "everyone" && ign != "here" && candidate is .Some(id)
+                        && (ids.len() < 100 || ids.contains(id)) {
+                        out.push("<@$id>")
+                        if !ids.contains(id) {
+                            ids.push(id.clone())
+                            pings.push(Ping { end: out.len(), id: id.clone() })
+                        }
+                        i = stop
+                        continue
+                    }
+                }
+            }
+        }
+        out.push_scalar(c.c)
+        i += c.len
+    }
+    let (text,boundary) = clip(out,2000)
+    let users: Vec<str> = []
+    let allowed: Vec<str> = []
+    for ping in pings {
+        if ping.end > boundary { continue }
+        if ping.id.starts_with("&") { allowed.push(ping.id[1..].clone()) }
+        else { users.push(ping.id.clone()) }
+    }
+    Marked { text, users, roles: allowed, clipped: boundary < out.len() }
+}

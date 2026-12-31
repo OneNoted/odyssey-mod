@@ -1,0 +1,110 @@
+namespace hall
+
+priv fn ping_allowed(h: Hall, player: Player, person: str, ping: Values) -> bool {
+    if !h.directory.connected || one(ping,"on") != "on" || !h.roster.guilds.contains(player.guild.uuid) { return false }
+    if !ping_problem(h.directory,h.book.guild,one(h.book.doc.root,"bridge"),one(ping,"role")).is_empty() { return false }
+    let who = one(ping,"who")
+    if who == "everyone" { return true }
+    if snowflake(who) {
+        let .Some(m) = h.directory.members.get_view(person) else { return false }
+        return values(h.book.doc.root,"ranks").contains(who) && h.directory.info.contains(who) && m.roles.contains(who)
+    }
+    let list = ranks()
+    let required = list.find_index({ rank => rank == who }) ?? return false
+    let actual = list.find_index({ rank => rank == std.text.ascii_lower_str(player.rank) }) ?? return false
+    actual >= required
+}
+
+priv fn aliases_for(h: Hall, granted: Option<Vec<str>> = .None) -> Map<str,str> {
+    let aliases: Map<str,str> = Map.new()
+    for ping in h.book.doc.pings {
+        let role = one(ping,"role")
+        if one(ping,"on") != "on" || !snowflake(role) || role == h.book.guild { continue }
+        if granted is .Some(ids) && !ids.contains(role) { continue }
+        for alias in values(ping,"aliases") {
+            aliases.insert(alias.clone(),role.clone())
+        }
+    }
+    aliases
+}
+
+priv fn grant_pings(mut db: pg.Conn, h: Hall, r: Round, event: str) -> str
+    needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+    if h.book.doc.pings.is_empty() || !r.body.contains("@") { return "" }
+    let .Some(player) = h.roster.players.get_view(r.author) else { return "" }
+    if player.guild.uuid != r.guild { return "" }
+    let requested = annotate(r.body,r.previews.items,Map.new(),aliases_for(h))
+    if requested.roles.is_empty() { return "" }
+    let person = scalar(mut db,"SELECT discord_user_id FROM linked_accounts WHERE minecraft_uuid=$1::uuid",[r.author.clone()])?
+    let ns = h.book.space
+    let reason = ""
+    for ping in h.book.doc.pings {
+        let role = one(ping,"role")
+        if !requested.roles.contains(role) { continue }
+        if !ping_allowed(h,player,person,ping) {
+            reason = "Message sent. ${one(ping,"name")} is unavailable for your rank or channel."
+            continue
+        }
+        let granted = scalar(mut db,"""
+            INSERT INTO $ns.ping_uses(event_id,role_id,guild,person,account)
+            SELECT $1::uuid,$2,$3,$4,$5::uuid WHERE NOT EXISTS (
+              SELECT FROM $ns.ping_uses WHERE guild=$3 AND (
+                ((account=$5::uuid OR (person=$4 AND $4<>'')) AND used_at>now()-make_interval(secs=>$6::int))
+                OR (role_id=$2 AND used_at>now()-make_interval(secs=>$7::int))
+              )
+            ) ON CONFLICT DO NOTHING RETURNING role_id
+            """,[event.clone(),role,h.book.guild.clone(),person.clone(),r.author.clone(),one(ping,"person"),one(ping,"pause")])?
+        if granted.is_empty() { reason = "Message sent without a ${one(ping,"name")} ping. The pause is still active." }
+    }
+    reason
+}
+
+priv fn current_roles(mut db: pg.Conn, h: Hall, post: Post, guild: str, sender: str = "") -> Vec<str>
+    needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+    if h.book.doc.pings.is_empty() || !post.text.contains("@") { return [] }
+    let ns = h.book.space
+    let granted = rows(mut db,"""
+        SELECT role_id, coalesce(discord_user_id,''), account FROM $ns.ping_uses
+        LEFT JOIN linked_accounts ON minecraft_uuid=account
+        WHERE guild=$1 AND event_id=$2::uuid
+        """,[h.book.guild.clone(),post.event_id.clone()])?
+    let ids: Vec<str> = []
+    for row in granted {
+        let .Some(author) = h.roster.players.get_view(row[2]) else { continue }
+        if sender.is_empty() {
+            if row[2]!=post.avatar || author.guild.uuid!=guild { continue }
+        } else if sender!=row[1] { continue }
+        for p in h.book.doc.pings {
+            if one(p,"role") == row[0] && ping_allowed(h,author,row[1],p) { ids.push(row[0].clone()) }
+        }
+    }
+    ids
+}
+
+@derive(std.Json)
+priv struct Suggestion { name: str, aliases: Vec<str> }
+
+priv fn ping_account(mut db: pg.Conn, h: Hall, actor: Account) -> Option<Player>
+    needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+    if !snowflake(actor.person) { return .None }
+    if h.roster.players.get_view(actor.uuid) is .Some(player) { return .Some(player.to_owned()) }
+    for link in rows(mut db,"SELECT minecraft_uuid FROM linked_accounts WHERE discord_user_id=$1 ORDER BY is_main DESC,minecraft_uuid",[actor.person.clone()])? {
+        if h.roster.players.get_view(link[0]) is .Some(player) { return .Some(player.to_owned()) }
+    }
+    .None
+}
+
+priv fn autocomplete_pings(mut db: pg.Conn, h: Hall, token: str) -> Response
+    needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+    if !token.starts_with("Bearer ") { return denied() }
+    let .Some(actor) = v3_session(mut db,hash(token[7..]))? else { return denied() }
+    let .Some(p) = ping_account(mut db,h,actor)? else { return denied() }
+    if !h.directory.connected { return unavailable() }
+    let list: Vec<Suggestion> = []
+    for ping in h.book.doc.pings {
+        if !ping_allowed(h,p,actor.person,ping) { continue }
+        let aliases = values(ping,"aliases")
+        if !aliases.is_empty() { list.push(Suggestion { name: one(ping,"name"), aliases }) }
+    }
+    Response { status: 200, body: std.json.encode(list) }
+}

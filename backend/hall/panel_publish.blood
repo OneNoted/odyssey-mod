@@ -1,0 +1,73 @@
+namespace hall
+
+priv layer PanelQueue(panel: RolePanel, nonce: str): BotQueue needs { std.sys.Net, std.sys.Poll, tls.Tls } {
+    fn claim(mut db: pg.Conn, lease_seconds: u64) -> Option<BotJob> fails { pg.Error } {
+        let p = panel.spec
+        let key = scalar(mut db,"""
+            INSERT INTO role_panels(panel,guild_id,channel_id,request_sha256,nonce) VALUES($1,$2,$3,$4,$5)
+            ON CONFLICT DO NOTHING RETURNING panel
+            """,[p.key.clone(),p.guild.clone(),p.channel.clone(),panel.digest.clone(),nonce.clone()])?
+        if key.is_empty() { return .None }
+        .Some(BotJob { key, channel: p.channel.clone(), nonce: nonce.clone(), attempt: 1, since_ms: 0, once: true })
+    }
+
+    fn render(mut db: pg.Conn, job: BotJob) -> BotMessage fails { pg.Error } {
+        BotMessage { body: "{\"flags\":32768,\"allowed_mentions\":$NO_PINGS,\"components\":${panel.components}}" }
+    }
+
+    fn record(mut db: pg.Conn, job: BotJob, result: BotResult) fails { pg.Error } {
+        let guard = "panel=$1 AND nonce=$2 AND message_id IS NULL AND verified_at IS NULL"
+        if result is .Delivered(id) {
+            let _ = rows(mut db,"UPDATE role_panels SET message_id=$3 WHERE $guard",[job.key.clone(),job.nonce.clone(),id.clone()])?
+        } else if result is .Rejected {
+            let _ = rows(mut db,"DELETE FROM role_panels WHERE $guard",[job.key.clone(),job.nonce.clone()])?
+        }
+    }
+}
+
+priv fn same_panel(sent: std.json.Value, actual: std.json.Value) -> bool {
+    if sent is .Object { keys, .. } {
+        let .Object { keys: got, .. } = actual else { return false }
+        for n in 0..keys.len() { if !same_panel(field(sent,keys[n]),actual.get(keys[n]) ?? return false) { return false } }
+        for n in 0..got.len() {
+            let k = got[n]
+            let extra = field(actual,k)
+            if sent.get_view(k).is_none() && !extra.is_null() && extra.as_bool() != .Some(false) { return false }
+        }
+        return true
+    }
+    if sent.is_array() {
+        if !actual.is_array() || sent.len() != actual.len() { return false }
+        for n in 0..sent.len() { if !same_panel(sent.at(n) ?? return false,actual.at(n) ?? return false) { return false } }
+        return true
+    }
+    sent.encode() == actual.encode()
+}
+
+priv fn verify_panel(panel: RolePanel, id: str, msg: std.json.Value) -> bool {
+    for k in ["embeds","attachments"] {
+        if !field(msg,k).is_array() || field(msg,k).len() != 0 { return false }
+    }
+    string(msg,"id") == id && string(msg,"channel_id") == panel.spec.channel && string(field(msg,"author"),"id") == panel.spec.bot
+        && field(msg,"webhook_id").is_null() && field(msg,"mention_everyone").as_bool() == .Some(false)
+        && !(field(msg,"tts").as_bool() ?? false) && number(msg,"flags") & 32768 != 0 && string(msg,"content").is_empty()
+        && same_panel(std.json.Value.parse(panel.components) ?? return false,field(msg,"components"))
+}
+
+priv fn publish_panel(mut db: pg.Conn, rest: discord.Rest, cfg: Config) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, discord.Transport, tls.Tls } fails { pg.Error } {
+    let .Some(panel) = cfg.panel else { return false }
+    let p = panel.spec
+    let _ = usable_panel(rest,cfg,p) ?? return false
+    let nonce = hash(random_token()?)
+    provide { PanelQueue(panel,nonce[0..25].clone()) } { let _ = deliver_bot(mut db,rest,p.bot)? }
+    let args: Vec<str> = [p.key.clone(),p.guild.clone(),p.channel.clone(),panel.digest.clone()]
+    let guard = "panel=$1 AND guild_id=$2 AND channel_id=$3 AND request_sha256=$4"
+    let id = scalar(mut db,"SELECT message_id FROM role_panels WHERE $guard",args)?
+    if !snowflake(id) { return false }
+    let msg = discord_object(rest,"/channels/${p.channel}/messages/$id") ?? return false
+    if !verify_panel(panel,id,msg) { return false }
+    args.push(id)
+    args.push(panel.behaviour.clone())
+    scalar(mut db,"UPDATE role_panels SET behaviour_sha256=$6,verified_at=now() WHERE $guard AND message_id=$5 RETURNING panel",args)? == p.key
+}

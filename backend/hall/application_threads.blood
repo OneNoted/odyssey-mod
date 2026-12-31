@@ -1,0 +1,120 @@
+namespace hall
+
+priv struct ApplicationWorld {
+    guild: str, bot: str, roster: Roster = Roster {}, emoji: Map<str,str> = Map.new(),
+}
+
+priv fn application_key(id: str, kind: str, cycle: u64) -> str {
+    let digest = std.crypto.sha256("$id:$kind:$cycle")
+    std.enc.base64_str(digest[..18],.UrlNoPad)
+}
+
+priv fn thread_lookup(rest: discord.Rest, path: str) -> std.json.Value
+    needs { discord.Transport, std.sys.Clock, std.sys.Random } fails { discord.Error } {
+    let answer = rest.call(discord.Request { method: .Get, path: path.clone() })?
+    std.json.Value.parse(answer.body) ?? fail discord.Error.Malformed
+}
+
+priv fn recover_private(rest: discord.Rest, world: ApplicationWorld, parent: str, name: str) -> Option<str>
+    needs { discord.Transport, std.sys.Clock, std.sys.Random } fails { discord.Error } {
+    let path = "/guilds/${world.guild}/threads/active"
+    let archived = "/channels/$parent/threads/archived/private?limit=100"
+    let cursor = ""
+    for page in 0..50 {
+        let data = thread_lookup(rest,path)?
+        let list = std.json.decode<Vec<std.json.Value>>(field(data,"threads").encode()) ?? fail discord.Error.Malformed
+        for t in list {
+            if string(t,"name") == name && string(t,"parent_id") == parent && string(t,"owner_id") == world.bot
+                && number(t,"type") == 12 && snowflake(string(t,"id")) { return .Some(string(t,"id")) }
+        }
+        if page == 0 { path = archived.clone()
+            continue }
+        if !(field(data,"has_more").as_bool() ?? fail discord.Error.Malformed) { return .None }
+        if list.is_empty() { fail .Malformed }
+        let at = string(field(list[list.len()-1],"thread_metadata"),"archive_timestamp")
+        let _ = std.time.parse_rfc3339(at) ?? fail discord.Error.Malformed
+        if at == cursor { fail .Malformed }
+        cursor = at.clone()
+        path = "$archived&before=${at.replace("+","%2B")}"
+    }
+    fail .Malformed
+}
+
+priv fn thread_member(rest: discord.Rest, thread: str, user: str)
+    needs { discord.Transport, std.sys.Clock, std.sys.Random } fails { discord.Error } {
+    let path = "/channels/$thread/thread-members/$user"
+    match try thread_lookup(rest,path) {
+        .Ok(m) if string(m,"user_id") == user => return,
+        .Err(.Api { status: 404, code: .Some(10007), .. }) => (),
+        _ => fail discord.Error.Malformed,
+    }
+    let _ = rest.call(discord.Request { method: .Put, path, repeat: .Never })?
+}
+
+priv fn thread_name(a: GuildApplication, private: bool) -> str {
+    let player = a.minecraft_username ?? ""
+    let name = if valid_ign(player) { player.clone() } else { a.discord_user_id.clone() }
+    let track = a.route.name.clone()
+    if private { "$track / $name" } else { "$name / $track" }
+}
+
+priv fn private_thread(mut db: pg.Conn, rest: discord.Rest, world: ApplicationWorld, a: GuildApplication, apply: str) -> str
+    needs { std.sys.Net, std.sys.Poll, discord.Transport, std.sys.Clock, std.sys.Random, tls.Tls } fails { pg.Error, discord.Error } {
+    let id = a.applicant_thread_id.clone() ?? ""
+    if id.is_empty() {
+        let parent = a.private_parent.clone() ?? apply.clone()
+        if !snowflake(parent) { fail discord.Error.Malformed }
+        let key = a.private_nonce.clone() ?? application_key(a.id,"private",a.review_cycle)
+        let name = "Application · $key"
+        if a.private_nonce.is_some() {
+            id = recover_private(rest,world,parent,name)? ?? ""
+        } else {
+            if scalar(mut db,"""
+                UPDATE applications SET private_nonce=$2,private_parent=$3 WHERE id=$1::uuid
+                AND private_nonce IS NULL AND applicant_thread_id IS NULL RETURNING id
+                """,[a.id.clone(),key.clone(),parent.clone()])?.is_empty() { fail discord.Error.Malformed }
+        }
+        if id.is_empty() {
+            let body = "{\"type\":12,\"name\":${std.json.encode(name)},\"invitable\":false}"
+            let res = rest.call(discord.Request { method: .Post, path: "/channels/$parent/threads", body, repeat: .Never })?
+            let t = std.json.Value.parse(res.body) ?? fail discord.Error.Malformed
+            id = string(t,"id")
+            if !snowflake(id) || number(t,"type") != 12 || string(t,"parent_id") != parent || string(t,"owner_id") != world.bot {
+                fail discord.Error.Malformed
+            }
+        }
+        let _ = rows(mut db,"UPDATE applications SET applicant_thread_id=$2 WHERE id=$1::uuid",[a.id.clone(),id.clone()])?
+    }
+    if a.private_nonce.is_some() || a.applicant_thread_id.is_none() {
+        let name = std.json.encode(thread_name(a,true))
+        let _ = rest.call(discord.Request { method: .Patch, path: "/channels/$id",
+            body: "{\"name\":$name,\"invitable\":false,\"archived\":false}" })?
+        if !a.member_left { thread_member(rest,id,a.discord_user_id)? }
+        let _ = rows(mut db,"UPDATE applications SET private_nonce=NULL WHERE id=$1::uuid",[a.id.clone()])?
+    }
+    id
+}
+
+priv fn staff_thread(mut db: pg.Conn, rest: discord.Rest, a: GuildApplication, channel: str, message: str) -> str
+    needs { std.sys.Net, std.sys.Poll, discord.Transport, std.sys.Clock, std.sys.Random, tls.Tls } fails { pg.Error, discord.Error } {
+    if a.staff_thread_id is .Some(thread) { return thread.clone() }
+    let path = "/channels/$channel/messages/$message/threads"
+    let body = "{\"name\":${std.json.encode(thread_name(a,false))}}"
+    match try thread_lookup(rest,"/channels/$message") {
+        .Ok(t) => {
+            if string(t,"parent_id") != channel || string(t,"id") != message || number(t,"type") != 11 { fail discord.Error.Malformed }
+        },
+        .Err(.Api { status: 404, code: .Some(10003), .. }) => {
+            match try rest.call(discord.Request { method: .Post, path, body, repeat: .Never }) {
+                .Ok(result) => {
+                    if string(std.json.Value.parse(result.body) ?? fail discord.Error.Malformed,"id") != message { fail discord.Error.Malformed }
+                },
+                .Err(.Api { status: 400, code: .Some(160004), .. }) => (),
+                .Err(e) => fail e,
+            }
+        },
+        _ => fail discord.Error.Malformed,
+    }
+    let _ = rows(mut db,"UPDATE applications SET staff_thread_id=$2 WHERE id=$1::uuid",[a.id.clone(),message.clone()])?
+    message.clone()
+}

@@ -1,0 +1,28 @@
+package odyssey.net;
+
+import java.util.UUID;
+import java.util.function.Consumer;
+
+public interface Asks {
+    String OFFLINE = "offline";
+
+    void ask(Wire.Action action, Consumer<String> answer);
+
+    static Wire.Action buy(String item, long revision, int price) { return new Wire.Action(id(), "buy", null, item, null, null, null, revision, price); }
+    static Wire.Action wear(String slot, String item) { return new Wire.Action(id(), "wear", slot, item, null, null, null, null, null); }
+
+    static Wire.Action swap(String quest) { return new Wire.Action(id(), "swap", null, null, null, quest, null, null, null); }
+    static Wire.Action join(String event) { return new Wire.Action(id(), "join", null, null, null, null, event, null, null); }
+
+    static String reason(String refusal) {
+        return switch (refusal) {
+            case OFFLINE -> "Not connected";
+            case "too_expensive" -> "Too expensive";
+            case "unavailable" -> "Not available now";
+            case "" -> "That was refused";
+            default -> Character.toUpperCase(refusal.charAt(0)) + refusal.substring(1).replace('_', ' ');
+        };
+    }
+
+    private static String id() { return UUID.randomUUID().toString(); }
+}

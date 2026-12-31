@@ -1,0 +1,250 @@
+namespace hall
+
+test "role shortcuts obey mention boundaries and never expand quotes, code, links or item labels" {
+    let aliases: Map<str,str> = Map.new()
+    aliases.insert("def","43")
+    aliases.insert("here","44")
+    aliases.insert("everyone","45")
+    for literal in ["@here","@EVERYONE","@defend","@def_12","@defλ","x@def","\\@def","> @def",
+        "he said \"@def\"","‘@def’","‘test @def’","“please @def”","'hello @def'","`@def`","```@def```",
+        "[Blade @def]","[use @def](https://example.test/)","https://example.test/?@def","<@&44> @def",
+        "a\n@def","[item @def](https://example.test/)", "󰀁 \"@def\""] {
+        let got = annotate(literal,[],Map.new(),aliases)
+        assert got.roles.is_empty()
+    }
+    let item = Item { kind: "wynntils", encoded: "󰀁", name: "] @def [", color: 0 }
+    let safe = annotate("buy 󰀁",[item],Map.new(),aliases)
+    assert safe.roles.is_empty()
+    let native = Item { kind: "wynncraft", encoded: "Blade @def", name: "Blade", color: 0 }
+    assert annotate("buy Blade @def",[native],Map.new(),aliases).roles.is_empty()
+    assert annotate("`open @def",[],Map.new(),aliases).roles.is_empty()
+    let got = annotate("@DEF, @def! `@def` @Bob",[],mention_targets(),aliases)
+    assert got.roles == ["43"] && got.users == ["123456789012345678"]
+    assert got.text == "<@&43>, <@&43>! `@def` <@123456789012345678>"
+    let long = ""
+    for _ in 0..998 { long.push("😀") }
+    assert annotate("$long @def",[],Map.new(),aliases).roles.is_empty()
+}
+
+priv fn ping_service(mut db: pg.Conn) -> Service
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } fails { pg.Error, std.sys.IoError, Malformed } {
+    let svc = configured(mut db)?
+    let _ = new_ping(mut db,mut svc)?
+    let enable = signed(svc,"set","on")
+    let _ = press(mut db,mut svc,enable)?
+    assert one(svc.hall.book.doc.pings[0],"on") == "on"
+    svc
+}
+
+priv fn pending_post(mut db: pg.Conn, h: Hall) -> Attempt
+    needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+    let _ = rows(mut db,"UPDATE bridge_events SET retry_at=now() WHERE terminal_at IS NULL")?
+    claim(mut db,h)? ?? fail .Codec("post")
+}
+
+@tag("postgres")
+test "several mods report one unmodded author, one grant and one allowed Discord role" {
+    provide { crypto.Unaudited, std.sys.Host, tls.Disabled } {
+        let (db, svc) = test_database(ping_service)?
+        defer { db.close() }
+        let h = svc.hall.clone()
+        h.peers[0].active = false
+        let text = "defend @Def @defend @everyone @here"
+        observe(mut db,mut h,1,report(FIRST,text))?
+        observe(mut db,mut h,2,report(SECOND,text))?
+        observe(mut db,mut h,2,report(SECOND,text))?
+        assert scalar(mut db,"SELECT count(*) FROM bridge_events")? == "1"
+        assert scalar(mut db,"SELECT count(*) FROM pg_temp.ping_uses WHERE account=$1::uuid AND person='' AND role_id='43'",[FIRST])? == "1"
+        let post = pending_post(mut db,h)?
+        let (body,_) = payload(post.message,"item:")
+        let allowed = field(std.json.Value.parse(body)?,"allowed_mentions")
+        assert field(allowed,"parse").encode() == "[]" && field(allowed,"roles").encode() == "[\"43\"]"
+        assert post.message.text == "defend <@&43> <@&43> @everyone @here"
+        record(mut db,post,.Unknown)?
+        let retry = pending_post(mut db,h)?
+        assert retry.message.allowed_roles.is_empty() && retry.message.text == post.message.text
+        record(mut db,retry,.Delivered("900"))?
+        h.peers[0].active = true
+        observe(mut db,mut h,0,report(THIRD,"come @def"))?
+        let paused = pending_post(mut db,h)?
+        assert paused.message.text == "come @def" && paused.message.allowed_roles.is_empty()
+        let .Frame { frame, .. } = http.ws_decode_frame(h.peers[0].tx.view_of(),8192) else { fail NotFound {} }
+        assert wire_text(frame)? is .Error { code: "ping_skipped", .. }
+        let .Frame { frame: ack, .. } = http.ws_decode_frame(h.peers[1].tx.view_of(),8192) else { fail NotFound {} }
+        assert !(wire_text(ack)? is .Error { .. })
+    }
+}
+
+@tag("postgres")
+test "rank checks use the author, recheck role changes at delivery and never treat a guest as a member" {
+    provide { crypto.Unaudited, std.sys.Host, tls.Disabled } {
+        let (db, svc) = test_database(ping_service)?
+        defer { db.close() }
+        let _ = rows(mut db,"INSERT INTO identity_links VALUES ('1',$1,'Quartz'),('2',$2,'Gneiss')",[FIRST,SECOND])?
+        let rank = signed(svc,"set","who")
+        let _ = press(mut db,mut svc,rank,["42"])?
+        let h = svc.hall.clone()
+        let p = h.roster.players.get(FIRST) ?? fail NotFound {}
+        let ping = h.book.doc.pings[0]
+        assert ping_allowed(h,p,"1",ping)
+        assert !ping_allowed(h,p,"2",ping)
+        let guest = p.clone()
+        guest.guild.uuid = THIRD
+        assert !ping_allowed(h,guest,"1",ping)
+        let wynn = ping.clone()
+        wynn.fields.insert("who",["strategist"])
+        assert ping_allowed(h,p,"",wynn)
+        wynn.fields.insert("who",["owner"])
+        assert !ping_allowed(h,p,"",wynn)
+        h.directory.connected = false
+        assert !ping_allowed(h,p,"1",ping)
+        h.directory.connected = true
+        amend(mut h.directory,svc.config.room,"GUILD_ROLE_UPDATE",std.json.Value.parse(r#"{"guild_id":"60","role":{"id":"43","name":"Guardian","mentionable":true}}"#)?)
+        assert h.directory.labels.get("43")? == "Guardian" && ping_allowed(h,p,"1",ping)
+        observe(mut db,mut h,1,report(FIRST,"help @def"))?
+        observe(mut db,mut h,2,report(SECOND,"help @def"))?
+        assert scalar(mut db,"SELECT person FROM pg_temp.ping_uses")? == "1"
+        amend(mut h.directory,svc.config.room,"GUILD_ROLE_DELETE",std.json.Value.parse(r#"{"guild_id":"60","role_id":"43"}"#)?)
+        let post = pending_post(mut db,h)?
+        assert post.message.allowed_roles.is_empty() && post.message.text == "help @def"
+        assert validate_ping(h,h.book.doc,0).contains("role is unavailable")
+    }
+}
+
+@tag("postgres")
+test "person and role pauses apply independently, expire and do not charge a blocked ping" {
+    provide { crypto.Unaudited, std.sys.Host, tls.Disabled } {
+        let (db, svc) = test_database(ping_service)?
+        defer { db.close() }
+        let _ = new_ping(mut db,mut svc,"45",details("scout","30","120","Scout"))?
+        let enable = signed(svc,"set","on","1",1)
+        let _ = press(mut db,mut svc,enable)?
+        let h = svc.hall.clone()
+        let _ = rows(mut db,"INSERT INTO identity_links VALUES ('1',$1,'Quartz')",[FIRST])?
+        observe(mut db,mut h,0,report(FIRST,"one @def"))?
+        observe(mut db,mut h,0,report(SECOND,"two @scout"))?
+        let other = Client.GuildObservation { v: 2, id: THIRD, author_username: "Gneiss", content: "three @def", item_shares: [] }
+        observe(mut db,mut h,1,other)?
+        assert scalar(mut db,"SELECT count(*) FROM pg_temp.ping_uses")? == "1"
+        assert scalar(mut db,"SELECT count(*) FROM bridge_events")? == "3"
+        let _ = rows(mut db,"UPDATE pg_temp.ping_uses SET used_at=now()-interval '31 seconds'")?
+        observe(mut db,mut h,0,report(HOME,"four @scout"))?
+        assert scalar(mut db,"SELECT count(*) FROM pg_temp.ping_uses")? == "2"
+        let _ = rows(mut db,"UPDATE pg_temp.ping_uses SET used_at=now()-interval '121 seconds'")?
+        observe(mut db,mut h,0,report(FOURTH,"five @def"))?
+        assert scalar(mut db,"SELECT count(*) FROM pg_temp.ping_uses")? == "3"
+    }
+}
+
+@tag("postgres")
+test "autocomplete requires a live session and returns only usable shortcuts outside the v2 socket" {
+    provide { crypto.Unaudited, std.sys.Host, tls.Disabled } {
+        let (db, svc) = test_database(ping_service)?
+        defer { db.close() }
+        let _ = rows(mut db,"INSERT INTO identity_links VALUES ('1',$1,'Quartz')",[FIRST])?
+        let _ = rows(mut db,"INSERT INTO minecraft_sessions(token_hash,minecraft_uuid,expires_at) VALUES (decode($1,'hex'),$2,now()+interval '1 hour')",[hash("pretend"),FIRST])?
+        assert autocomplete_pings(mut db,svc.hall,"Bearer invalid")?.status == 401
+        let raw = "GET /api/v1/guilds/pings HTTP/1.1\r\nHost: stage.example\r\nAuthorization: Bearer pretend\r\n\r\n"
+        let scan: u64 = 0
+        let .Whole { req } = http.next_request(raw,mut scan,8192) else { fail NotFound {} }
+        let res = route(mut db,mut svc,req,raw,"127.0.0.1",7)?
+        assert res.status == 200 && res.body.contains("Defense") && !res.body.contains("43")
+        assert !std.json.encode(snapshot(svc.hall)).contains("aliases")
+        svc.hall.directory.members.insert("87",Member { name: "Def", roles: [] })
+        assert autocomplete_pings(mut db,svc.hall,"Bearer pretend")?.body.contains("\"def\"")
+        let who = signed(svc,"set","who")
+        let _ = svc.hall.directory.members.remove("87")
+        let _ = press(mut db,mut svc,who,["owner"])?
+        assert autocomplete_pings(mut db,svc.hall,"Bearer pretend")?.body == "[]"
+        assert unlink(mut db,"1")?
+        assert autocomplete_pings(mut db,svc.hall,"Bearer pretend")?.status == 401
+    }
+}
+
+@tag("postgres")
+test "a rejected webhook carries the ping across restarts but an uncertain attempt cannot rearm it" {
+    provide { crypto.Unaudited, std.sys.Host, tls.Disabled, discord.Offline } {
+        let (db, svc) = test_database(ping_service)?
+        defer { db.close() }
+        observe(mut db,mut svc.hall,0,report(FIRST,"rally @def"))?
+        let first = pending_post(mut db,svc.hall)?
+        let route = Route { channel: "80", owned: ["55"], url: std.Redacted.new("https://discord.com/api/webhooks/55/fake") }
+        let rest = test_bot()?
+        defer rest.close()
+        discord.Fake.push(.RateLimited { retry_after_ms: 60_000, global: true })
+        let refused = post(rest,route,first,"item:")
+        assert refused is .Retry(_) && discord.Fake.accepted() == 0
+        record(mut db,first,refused)?
+        let fresh = sample()
+        fresh.directory = svc.hall.directory.clone()
+        fresh.book = load_book(mut db,svc.config)?
+        let second = pending_post(mut db,fresh)?
+        assert second.message.allowed_roles == ["43"] && !second.readback
+        record(mut db,second,.Retry(1))?
+        record(mut db,first,.Retry(1))?
+        assert scalar(mut db,"SELECT notify_on FROM pg_temp.ping_uses")? == "3"
+        let third = pending_post(mut db,fresh)?
+        let restarted = test_bot()?
+        defer restarted.close()
+        discord.Fake.push(.LostResponse)
+        let lost = post(restarted,route,third,"item:")
+        assert lost is .Unknown && discord.Fake.accepted() == 1
+        let .Json { data } = discord.Fake.requests()[1].body else { fail NotFound {} }
+        assert field(field(std.json.Value.parse(data)?,"allowed_mentions"),"roles").encode() == "[\"43\"]"
+        record(mut db,third,lost)?
+        let fourth = pending_post(mut db,svc.hall)?
+        assert fourth.readback && fourth.message.allowed_roles.is_empty()
+        record(mut db,fourth,.Retry(1))?
+        let last = pending_post(mut db,fresh)?
+        assert last.readback && last.message.allowed_roles.is_empty() && last.message.text == first.message.text
+        assert scalar(mut db,"SELECT count(*) FROM pg_temp.ping_uses")? == "1"
+    }
+}
+
+@tag("postgres")
+test "a crash between claim and receipt cannot repeat a role notification" {
+    provide { crypto.Unaudited, std.sys.Host, tls.Disabled } {
+        let (db, svc) = test_database(ping_service)?
+        defer { db.close() }
+        observe(mut db,mut svc.hall,0,report(FIRST,"defend @def"))?
+        let first = pending_post(mut db,svc.hall)?
+        assert first.message.allowed_roles == ["43"]
+        let retry = pending_post(mut db,svc.hall)?
+        assert retry.readback && retry.message.allowed_roles.is_empty()
+        record(mut db,first,.Retry(1))?
+        assert scalar(mut db,"SELECT notify_on FROM pg_temp.ping_uses")? == "1"
+    }
+}
+
+@tag("postgres")
+test "only home guild Minecraft names reserve new shortcuts and later names never divert a ping" {
+    provide { crypto.Unaudited, std.sys.Host, tls.Disabled } {
+        let (db, svc) = test_database(configured)?
+        defer { db.close() }
+        svc.hall.directory.members.insert("2",Member { name: "Def", username: "Defend", roles: ["42"] })
+        let guest = svc.hall.roster.players.remove(FOURTH) ?? fail NotFound {}
+        guest.guild.uuid = THIRD
+        svc.hall.roster.players.insert(FOURTH.clone(),move guest)
+        assert new_ping(mut db,mut svc,"43",details("quARTZ"))?.contains("Minecraft name")
+        assert new_ping(mut db,mut svc,"43",details("def, defend, jasper"))?.contains("Added")
+        let toggle = signed(svc,"set","on")
+        assert press(mut db,mut svc,toggle)?.contains("Undo")
+        let choose = signed(svc,"choose")
+        assert !press(mut db,mut svc,choose,["0"])?.contains("takes priority")
+        let player = svc.hall.roster.players.remove(SECOND) ?? fail NotFound {}
+        player.username = "DeF"
+        svc.hall.roster.players.insert(SECOND.clone(),move player)
+        let _ = rows(mut db,"INSERT INTO identity_links VALUES ('2',$1,'DeF')",[SECOND])?
+        assert press(mut db,mut svc,choose,["0"])?.contains("@def also matches a home guild player")
+        let who = signed(svc,"set","who")
+        assert press(mut db,mut svc,who,["captain"])?.contains("Undo")
+        observe(mut db,mut svc.hall,0,report(FIRST,"help @def @defend"))?
+        let post = pending_post(mut db,svc.hall)?
+        assert post.message.allowed_roles == ["43"] && post.message.allowed_users.is_empty()
+        assert post.message.text == "help <@&43> <@&43>"
+        record(mut db,post,.Delivered("200"))?
+        observe(mut db,mut svc.hall,0,report(SECOND,"again @def"))?
+        let blocked = pending_post(mut db,svc.hall)?
+        assert blocked.message.text == "again @def" && blocked.message.allowed_users.is_empty()
+    }
+}

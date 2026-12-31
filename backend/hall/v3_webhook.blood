@@ -1,0 +1,58 @@
+namespace hall;
+
+priv fn next_delivery(mut db: pg.Conn, hall: Hall, lane: str) -> (Option<Attempt>,u64)
+    needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+    let ns = hall.book.space
+    let head = rows(mut db,"""
+        SELECT id,channel,greatest(0,ceil(extract(epoch FROM due-now())*1000))::bigint FROM (
+          (SELECT event_id AS id,false AS channel,created_at AS created,retry_at AS due
+           FROM bridge_events WHERE delivery_state IN ('pending','retry') AND delivery_channel=$1
+           ORDER BY created_at,event_id LIMIT 1)
+          UNION ALL
+          (SELECT id,true,sent,retry_at FROM $ns.room_messages WHERE $1='bridge' AND retry_at IS NOT NULL
+           ORDER BY seq LIMIT 1)
+        ) AS queue ORDER BY created,id LIMIT 1
+        """,[lane.clone()])?
+    if head.is_empty() { return (.None,std.u64.MAX) }
+    let delay = std.num.parse_u64(head[0][2]) ?? fail .Codec("retry")
+    if delay>0 { return (.None,delay) }
+    if head[0][1] == "f" { return (claim(mut db,hall,lane)?,0) }
+    let task = rows(mut db,"""
+        UPDATE $ns.room_messages SET attempts=attempts+1,retry_at=now()+interval '30 seconds',first_try=coalesce(first_try,now())
+        WHERE id=$1::uuid AND retry_at<=now() RETURNING post,attempts,sent<=now()-interval '15 minutes',
+            (extract(epoch from first_try)*1000)::bigint,attempts<>notify_on,data->'chat'->>'from'
+        """,[head[0][0].clone()])?
+    if task.is_empty() { return (.None,0) }
+    let post = std.json.decode<Post>(task[0][0]) ?? fail .Codec("post")
+    post.first_ms = std.num.parse_i64(task[0][3]) ?? fail .Codec("time")
+    let attempt = std.num.parse_u64(task[0][1]) ?? fail .Codec("attempt")
+    let readback = task[0][4]=="t"
+    if readback {
+        post.allowed_roles.clear()
+        post.allowed_users.clear()
+        for row in rows(mut db,"""
+            SELECT discord FROM $ns.room_messages WHERE discord IS NOT NULL AND sent>now()-interval '30 minutes'
+            UNION SELECT discord_webhook_message_id FROM bridge_events WHERE terminal_at>now()-interval '30 minutes'
+              AND discord_webhook_message_id IS NOT NULL
+            """)? { post.taken.push(row[0].clone()) }
+    } else if !post.allowed_roles.is_empty() {
+        let current = current_roles(mut db,hall,post,"",task[0][5])?
+        post.allowed_roles.retain { role => current.contains(role) }
+    }
+    (.Some(Attempt { message: post, number: attempt, expired: task[0][2]=="t", readback, space: ns.clone(), channel_post: true }),0)
+}
+
+priv fn record_channel(mut db: pg.Conn, job: Attempt, receipt: Receipt) needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+    let ns = job.space
+    let delivered = if receipt is .Delivered(id) && snowflake(id) { id.clone() } else { "" }
+    let terminal = job.expired || !delivered.is_empty() || receipt is .Accepted || receipt is .Permanent
+    let refused = receipt is .Retry(_) || receipt is .MissingWebhook
+    let delay = if receipt is .Retry(seconds) { std.num.clamp(seconds,1,900) }
+        else { std.num.min(60u64,1u64 << std.num.min(6u64,job.number-1)) }
+    let _ = rows(mut db,"""
+        UPDATE $ns.room_messages SET discord=nullif($3,''),post=CASE WHEN NOT $4::bool THEN post END,
+          notify_on=CASE WHEN $6::bool AND notify_on=attempts THEN attempts+1 ELSE notify_on END,
+          retry_at=CASE WHEN NOT $4::bool THEN least(sent+interval '15 minutes',now()+make_interval(secs=>$5::int)) END
+        WHERE id=$1::uuid AND attempts=$2::integer AND retry_at IS NOT NULL
+        """,[job.message.event_id.clone(),"${job.number}",delivered,"$terminal","$delay","$refused"])?
+}

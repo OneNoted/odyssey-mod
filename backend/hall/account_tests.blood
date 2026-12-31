@@ -1,0 +1,107 @@
+namespace hall
+
+priv fn room_token(mut db: pg.Conn, uuid: str) -> str needs { std.sys.Random, std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+    let reply = finish_v3_login(mut db,.Ok(.Some(Joined { name: "Quartz", id: uuid.clone() })))?
+    let s = std.json.decode<Session>(reply.body) ?? fail .Codec("session")
+    assert s.minecraft_uuid == uuid && reply.status == 200
+    hash(s.token)
+}
+
+@tag("postgres")
+test "a waiting session sees every verified profile and the chosen main while v1 stays restricted" {
+    provide { crypto.Unaudited, std.sys.Host, tls.Disabled, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let (db, _) = test_database(fixture)?
+        defer { db.close() }
+        let svc = sandbox_service()?
+        let ip = "192.0.2.1"
+        let challenge = challenge(mut db,ip)?
+        let body = std.json.encode(Complete { username: "Quartz", challenge_id: challenge.challenge_id.clone(), client_nonce: .Some(NONCE) })
+        let raw = "POST /api/v3/auth/minecraft/complete HTTP/1.1\r\nHost: stage.example\r\nContent-Length: ${body.len()}\r\n\r\n$body"
+        let offset = 0u64
+        let .Whole { req } = http.next_request(raw,mut offset,8192) else { fail NotFound {} }
+        let start = route(mut db,mut svc,req,raw,ip,7)?
+        assert route(mut db,mut svc,req,raw,ip,7)?.status == 401
+        let .Some(.Minecraft { username, server, v3: true, .. }) = start.proof else { fail NotFound {} }
+        http.ClientStubCtrl.on_get("/session/minecraft/hasJoined",200,std.json.encode(Joined { name: "Quartz", id: FIRST }))
+        let res = finish_v3_login(mut db,try verify(username,server))?
+        let token = hash(std.json.decode<Session>(res.body)?.token)
+        assert session(mut db,token)?.is_none()
+        assert v3_session(mut db,token)? == .Some(Account { person: "", uuid: FIRST })
+        let empty = room_access(mut db,svc,FIRST)?
+        assert empty.state == "unlinked" && empty.link == "https://discord.com/channels/60" && !in_room(empty)
+        let pick = selection(mut db,"1",FIRST)?
+        assert link_account(mut db,pick)? == 200
+        let more = selection(mut db,"1",SECOND)?
+        assert link_account(mut db,more)? == 200
+        let _ = svc.hall.roster.players.remove(FIRST)
+        let access = room_access(mut db,svc,FIRST)?
+        assert in_room(access) && access.accounts.len() == 2 && access.accounts[0].uuid == SECOND
+        assert access.accounts[0].main && !access.accounts[1].main
+        assert v3_session(mut db,token)? == .Some(Account { person: "1", uuid: FIRST })
+        assert scalar(mut db,"SELECT minecraft_uuid FROM identity_links")? == SECOND
+        assert unlink(mut db,"1")? && v3_session(mut db,token)?.is_none()
+        assert scalar(mut db,"SELECT count(*) FROM accounts")? == "0"
+    }
+}
+
+@tag("postgres")
+test "a new verified owner moves the main, promotes the remaining account and privately notifies the old owner" {
+    provide { crypto.Unaudited, std.sys.Host, tls.Disabled, discord.Offline } {
+        let (db, _) = test_database(fixture)?
+        defer { db.close() }
+        let _ = rows(mut db,"INSERT INTO identity_links VALUES ('11',$1,'Quartz')",[FIRST])?
+        install_accounts(mut db,"pg_temp")?
+        let second = selection(mut db,"11",SECOND)?
+        assert link_account(mut db,second)? == 200
+        let digest = room_token(mut db,SECOND)?
+        let other = room_token(mut db,FIRST)?
+        let _ = rows(mut db,"INSERT INTO minecraft_sessions(token_hash,minecraft_uuid,expires_at) VALUES(decode($1,'hex'),$2,now()+interval '1 hour')",[hash("old"),SECOND])?
+        let transfer = selection(mut db,"12",SECOND)?
+        let _ = db.simple_query("ALTER TABLE identity_links ADD CHECK(discord_user_id<>'12')")?
+        assert (try link_account(mut db,transfer)).is_err()
+        assert v3_session(mut db,digest)?.is_some() && session(mut db,hash("old"))?.is_some()
+        assert scalar(mut db,"SELECT count(*) FROM account_moves")? == "0"
+        let _ = db.simple_query("ALTER TABLE identity_links DROP CONSTRAINT identity_links_discord_user_id_check")?
+        assert link_account(mut db,transfer)? == 200
+        assert v3_session(mut db,digest)?.is_none() && session(mut db,hash("old"))?.is_none()
+        assert v3_session(mut db,other)? == .Some(Account { person: "11", uuid: FIRST })
+        assert scalar(mut db,"SELECT minecraft_uuid FROM identity_links WHERE discord_user_id='11'")? == FIRST
+        assert scalar(mut db,"SELECT minecraft_uuid FROM identity_links WHERE discord_user_id='12'")? == SECOND
+        let alarm = AuditAlarm {}
+        defer release_alarm(move alarm)
+        let rest = test_bot()?
+        defer rest.close()
+        discord.Fake.reply(200,r#"{"type":1,"id":"82","recipients":[{"id":"11"}]}"#)
+        discord.Fake.reply(200,r#"{"id":"10"}"#)
+        move_notices(mut db,rest,"pg_temp",alarm)?
+        let _ = db.simple_query("UPDATE account_moves SET moved=now()-interval '16 minutes',retry=now()")?
+        move_notices(mut db,rest,"pg_temp",alarm)?
+        assert scalar(mut db,"SELECT retry IS NULL AND attempts=1 FROM account_moves")? == "t"
+        let reqs = discord.Fake.requests()
+        assert reqs.len() == 2 && reqs[1].url.ends_with("/channels/82/messages")
+        let .Json { data } = reqs[1].body else { fail NotFound {} }
+        assert data.contains("Quartz") && !data.contains("12")
+        let _ = db.simple_query("DELETE FROM identity_links WHERE discord_user_id='11'")?
+        install_accounts(mut db,"pg_temp")?
+        assert v3_session(mut db,other)?.is_none() && scalar(mut db,"SELECT count(*) FROM accounts")? == "1"
+    }
+}
+
+@tag("postgres")
+test "An older picker cannot undo a new main choice among accounts already linked" {
+    provide { crypto.Unaudited, std.sys.Host, tls.Disabled } {
+        let (db, _) = test_database(fixture)?
+        defer { db.close() }
+        for uuid in [FIRST,SECOND] {
+            let pick = selection(mut db,"1",uuid)?
+            assert link_account(mut db,pick)?==200
+        }
+        let links = rows(mut db,"SELECT minecraft_uuid,linked_at FROM accounts ORDER BY 1")?
+        let old = selection(mut db,"1",SECOND)?
+        let new = selection(mut db,"1",FIRST)?
+        assert link_account(mut db,new)?==200
+        assert link_account(mut db,old)?==409
+        assert scalar(mut db,"SELECT minecraft_uuid FROM identity_links")?==FIRST
+        assert rows(mut db,"SELECT minecraft_uuid,linked_at FROM accounts ORDER BY 1")?==links
+    }
+}

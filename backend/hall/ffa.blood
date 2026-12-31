@@ -1,0 +1,167 @@
+namespace hall
+
+priv fn place_key(value: str) -> str {
+    std.text.lower(std.text.join(std.text.split_whitespace(value.replace("’","'"))," "))
+}
+
+priv fn resolve_place(atlas: Vec<Place>, input: str) -> Option<u64> {
+    let name = place_key(input)
+    let result: Option<u64> = .None
+    for i in 0..atlas.len() {
+        if place_key(atlas[i].name) == name {
+            if result.is_some() { return .None }
+            result = .Some(i)
+        }
+    }
+    result
+}
+
+priv fn ffa_names(atlas: Vec<Place>, input: str) -> Vec<str> fails { Malformed } {
+    let selected: Vec<str> = []
+    for token in input.replace("\n",",").split(",") {
+        let name = token.trim()
+        if name.is_empty() { continue }
+        if !selected.is_empty() && std.text.ascii_lower_str(name).starts_with("and ") { name = name[4..].trim() }
+        let index = resolve_place(atlas,name) ?? fail Malformed { at: 0 }
+        if !selected.contains(atlas[index].name) { selected.push(atlas[index].name.clone()) }
+    }
+    if selected.is_empty() || selected.len() > 25 { fail Malformed { at: 0 } }
+    selected
+}
+
+priv fn ffa_suggestions(atlas: Vec<Place>, action: str, input: str) -> str {
+    let tokens = input.split(",")
+    let query = place_key(tokens.pop() ?? "")
+    let prior = std.text.join(tokens,",")
+    let used: Set<str> = Set.new()
+    for part in tokens { let _ = used.insert(place_key(part)) }
+    let choices: Vec<str> = []
+    for rank in 0..3 {
+        for p in atlas {
+            if (action == "add" && p.ffa) || (action == "remove" && !p.ffa) { continue }
+            let name = place_key(p.name)
+            let score: u64 = if name.starts_with(query) { 0 } else if name.contains(query) { 1 }
+                else if place_key(p.area_name).contains(query) { 2 } else { 3 }
+            if rank != score || used.contains(name) { continue }
+            let value = if prior.is_empty() { p.name.clone() } else { "$prior, ${p.name}" }
+            if (message_length(value) ?? 101) > 100 { continue }
+            let label = "${p.name} · ${p.area_name}${if p.ffa { " · FFA" } else { "" }}"
+            if (message_length(label) ?? 101) > 100 { label = p.name.clone() }
+            choices.push("{\"name\":${std.json.encode(label)},\"value\":${std.json.encode(value)}}")
+            if choices.len() == 25 { return "[${std.text.join(choices,",")}]" }
+        }
+    }
+    "[${std.text.join(choices,",")}]"
+}
+
+priv fn ffa_list(atlas: Vec<Place>, page: u64) -> str {
+    let groups: Map<str,Vec<str>> = Map.new()
+    let areas: Vec<str> = []
+    let count: u64 = 0
+    for p in atlas {
+        if !p.ffa { continue }
+        if !groups.contains(p.area_name) { areas.push(p.area_name.clone()) }
+        let names = groups.get(p.area_name) ?? []
+        names.push(territory_text(p.name))
+        groups.insert(p.area_name.clone(),names)
+        count += 1
+    }
+    if count == 0 { return content("The FFA list is empty.") }
+    areas.sort()
+    let pages: Vec<str> = []
+    let text = ""
+    for area in areas {
+        let first = true
+        for name in groups.get(area) ?? [] {
+            if text.len()+name.len()+area.len()+10 > 3600 { pages.push(text.clone()); text = ""; first = true }
+            if first {
+                if !text.is_empty() { text.push("\n\n") }
+                text.push("**$area**\n")
+            } else { text.push(", ") }
+            text.push(name)
+            first = false
+        }
+    }
+    pages.push(text)
+    let current = std.num.max(1u64,std.num.min(page,pages.len()))
+    """
+    {"allowed_mentions":$NO_PINGS,"embeds":[{"title":"Free-for-all · $count territories","color":16766826,
+    "description":${std.json.encode(pages[current-1])},"footer":{"text":"Page $current/${pages.len()} · FFA losses never ping"}}]}
+    """
+}
+
+priv fn ffa_edit(mut db: pg.Conn, atlas: Vec<Place>, action: str, input: str, manager: bool) -> str
+    needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+    if !manager { return "You need Manage Server to change the FFA list." }
+    if !(action is "add" | "remove") { return "Use /ffa check to reopen this territory." }
+    let names = ffa_names(atlas,input) ?? return "Pick 1–25 known territories separated by commas. Nothing changed."
+    let add = action == "add"
+    let sql = if add {
+        "INSERT INTO territory_ffa SELECT jsonb_array_elements_text($1::jsonb) ON CONFLICT DO NOTHING RETURNING territory"
+    } else { "DELETE FROM territory_ffa WHERE territory IN (SELECT jsonb_array_elements_text($1::jsonb)) RETURNING territory" }
+    let changed = rows(mut db,sql,[std.json.encode(names)])?
+    let status = if add { "Marked as FFA" } else { "Removed from FFA" }
+    let summary = "${status} · ${changed.len()} changed"
+    for name in names {
+        if summary.len()+name.len()*2 > 1800 { summary.push("\n…"); break }
+        summary.push("\n${territory_text(name)}")
+    }
+    summary
+}
+
+priv fn ffa_detail(atlas: Vec<Place>, name: str, manager: bool, attach: bool, dir: str) -> BotMessage needs { std.sys.Fs } {
+    let index = resolve_place(atlas,name) ?? return BotMessage { body: content("Choose a territory from the suggestions.") }
+    let p = atlas[index]
+    let owner = if p.prefix.is_empty() { "No recorded owner" }
+        else { "Held by **${territory_text(p.prefix)}${if p.hq { " HQ" } else { "" }}**" }
+    let card = TerritoryCard { title: p.name.clone(), label: territory_label(p.ffa,p.area_name),
+        link: map_url(p.name), description: owner, color: 0xffd76a }
+    if manager {
+        let id = "$FFA_CODE:${if p.ffa { "remove" } else { "add" }}:${p.name}"
+        if id.len() <= 100 && !p.name.contains(",") {
+            let action = discord.Component.button(id,if p.ffa { "Remove from FFA" } else { "Mark as FFA" },2,false)
+            card.controls = discord.components([discord.Component.row([action])]) ?? "[]"
+        }
+    }
+    if attach && section(atlas,p.name) is .Some(map) { card.file = territory_png(map,card.color,p.hq,dir) }
+    territory_post(card)
+}
+
+priv fn ffa_option(i: discord.Interaction) -> (str,std.json.Value) {
+    let options = std.json.Value.parse(i.options) ?? .Null
+    let sub = options.at(0) ?? .Null
+    let first = field(sub,"options").at(0) ?? .Null
+    (string(sub,"name"),field(first,"value"))
+}
+
+priv fn ffa_job(i: discord.Interaction, raw: std.json.Value) -> ResponseJob {
+    let manager = bits(field(raw,"member"),"permissions") & 40 != 0
+    let attach = bits(raw,"app_permissions") & 32768 != 0
+    ResponseJob { interaction: i.clone(), feature: .Some(.Territory), source: string(field(raw,"data"),"target_id"),
+        manager, attach, reply: if i.kind == 3 { .Some(.DeferUpdate) } else { .Some(.Defer { ephemeral: true }) } }
+}
+
+priv fn ffa_answer(mut db: pg.Conn, cfg: Config, job: ResponseJob) -> BotMessage
+    needs { std.sys.Net, std.sys.Poll, std.sys.Fs, tls.Tls } fails { pg.Error } {
+    let atlas = places(mut db)?
+    let i = job.interaction
+    if i.kind == 3 {
+        let id = i.custom_id.strip_prefix("$FFA_CODE:") ?? ""
+        if (try id.split_once(":")) is .Ok(parts) {
+            let reply = ffa_edit(mut db,atlas,parts.before,parts.after,job.manager)?
+            return BotMessage { body: "{\"content\":${std.json.encode(reply)},\"allowed_mentions\":$NO_PINGS,\"components\":[],\"attachments\":[],\"embeds\":[]}" }
+        }
+    } else if i.name == "Territory details" {
+        if i.channel is .Some(channel) && channel.text() == cfg.territory_channel && snowflake(job.source) {
+            let name = scalar(mut db,"SELECT territory FROM territory_transitions WHERE discord_message_id=$1",[job.source.clone()])?
+            if !name.is_empty() { return ffa_detail(atlas,name,job.manager,job.attach,cfg.terrain) }
+        }
+    } else {
+        let (action,value) = ffa_option(i)
+        if action == "list" { return BotMessage { body: ffa_list(atlas,value.as_u64() ?? 1) } }
+        let input = value.as_str() ?? ""
+        if action == "check" { return ffa_detail(atlas,input,job.manager,job.attach,cfg.terrain) }
+        return BotMessage { body: prune_result(ffa_edit(mut db,atlas,action,input,job.manager)?) }
+    }
+    BotMessage { body: content("Select a territory alert or use /ffa check.") }
+}

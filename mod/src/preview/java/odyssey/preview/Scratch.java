@@ -1,0 +1,23 @@
+package odyssey.preview;
+
+import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.Comparator;
+import java.util.stream.Stream;
+
+public final class Scratch {
+    private Scratch() {}
+
+    public static Path folder() throws IOException {
+        Path folder = Files.createTempDirectory("mod-test");
+        Runtime.getRuntime().addShutdownHook(new Thread(() -> {
+            try (Stream<Path> all = Files.walk(folder)) {
+                for (Path one : all.sorted(Comparator.reverseOrder()).toList()) if (!one.toFile().delete()) one.toFile().deleteOnExit();
+            } catch (IOException | IllegalStateException stillOpen) {
+                System.err.println("Left behind: " + folder);
+            }
+        }));
+        return folder;
+    }
+}

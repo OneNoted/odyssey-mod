@@ -1,0 +1,135 @@
+namespace hall
+
+@derive(std.Json)
+priv struct PanelRole { key: str, role: str, label: str, views: Vec<str>, action: str }
+
+@derive(std.Json)
+priv struct PanelSpec {
+    key: str, guild: str, bot: str, channel: str, alerts: str, accent: u32,
+    title: str, intro: str, description: str, choices: Vec<PanelRole>,
+}
+
+priv struct RolePanel { spec: PanelSpec, components: str, digest: str, behaviour: str }
+
+priv fn ordered(v: std.json.Value) -> str {
+    let parts: Vec<str> = []
+    if v is .Object { keys, .. } {
+        let names = keys.view_of().to_vec()
+        names.sort()
+        for key in names {
+            let item = field(v,key)
+            if key == "disabled" && item.as_bool() == .Some(false) { continue }
+            parts.push("${std.json.encode(key)}:${ordered(item)}")
+        }
+        return "{${std.text.join(parts,",")}}"
+    }
+    if v.is_array() {
+        for item in array(v) { parts.push(ordered(item)) }
+        return "[${std.text.join(parts,",")}]"
+    }
+    v.encode()
+}
+
+priv const VIEW: u64 = 1024
+priv const VOICE_USE: u64 = 0x2300200
+
+priv fn panel_button(choice: PanelRole, id: u32, style: u64, icon: str) -> discord.Component {
+    discord.Component.button("$PANEL_CODE:${choice.key}",choice.label,style,false,.Some(discord.Emoji { name: icon.clone() })).numbered(id)
+}
+
+priv fn panel_key(key: str) -> bool {
+    if key.is_empty() || key.len() > 32 { return false }
+    for i in 0..key.len() {
+        let c = key.byte(i)
+        if !(c >= 97 && c <= 122) && (i == 0 || !((c >= 48 && c <= 57) || c == 45)) { return false }
+    }
+    true
+}
+
+priv fn panel_config(cfg: Config, spec: PanelSpec, alert_role: str) -> RolePanel fails { Malformed } {
+    let bad = Malformed { at: 0 }
+    let c = spec.choices
+    if spec.guild != cfg.room.guild || spec.bot != cfg.application || !snowflake(spec.channel) || !snowflake(spec.alerts)
+        || spec.channel == spec.alerts || c.len() != 4 || spec.accent > 16777215 || !panel_key(spec.key)
+        || (!cfg.territory_channel.is_empty() && cfg.territory_channel != spec.alerts)
+        || (!alert_role.is_empty() && c[3].role != alert_role) { fail bad }
+    let roles: Vec<str> = []
+    let actions: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    let names = ["access","defense","attack","alerts"]
+    let text = spec.description.replace("{channel}","<#${spec.alerts}>")
+    for n in 0..4 {
+        let choice = c[n]
+        if choice.key != names[n] || !snowflake(choice.role) || choice.role == spec.guild || !seen.insert(choice.role.clone())
+            || !(choice.action is "AddOnly" | "Toggle") || !safe_text(choice.label,80) { fail bad }
+        for id in choice.views { if !snowflake(id) { fail bad } }
+        let pair = "\"${choice.key}\",\"${choice.role}\""
+        roles.push("[$pair]")
+        actions.push("[$pair,\"${choice.action}\",${std.json.encode(choice.views)}]")
+        text = text.replace("{${choice.key}}","<@&${choice.role}>")
+    }
+    let controls = discord.components([
+        discord.Component.text(spec.title).numbered(1),
+        discord.Component.container([
+            discord.Component.text(spec.intro).numbered(3),
+            discord.Component.row([panel_button(c[0],5,1,"🫵")]).numbered(4),
+            discord.Component.separator(true,.Some(2)).numbered(6),
+            discord.Component.text(text).numbered(7),
+            discord.Component.row([panel_button(c[1],9,3,"🛡️"),panel_button(c[2],10,2,"📯"),panel_button(c[3],11,2,"🚨")]).numbered(8),
+        ],.Some(spec.accent),.Some(false)).numbered(2),
+    ]) ?? fail bad
+    let components = ordered(std.json.Value.parse(controls) ?? fail bad)
+    let id = std.json.encode(spec.key)
+    let digest = hash("{\"channel\":\"${spec.channel}\",\"components\":$components,\"guild\":\"${spec.guild}\",\"panel\":$id,\"roles\":[${std.text.join(roles,",")}]}")
+    let behaviour = hash("{\"actions\":[${std.text.join(actions,",")}],\"panel\":$id}")
+    RolePanel { spec: spec.clone(), components, digest, behaviour }
+}
+
+priv fn role_safe(role: PanelRole, guild: std.json.Value, channels: Vec<std.json.Value>, highest: u64) -> bool {
+    let found = false
+    for entry in array(field(guild,"roles")) {
+        if string(entry,"id") != role.role { continue }
+        if found || field(entry,"managed").as_bool() != .Some(false) || string(entry,"permissions") != "0"
+            || (field(entry,"position").as_u64() ?? std.u64.MAX) >= highest { return false }
+        found = true
+    }
+    for channel in channels {
+        if !field(channel,"permission_overwrites").is_array() { return false }
+        for rule in array(field(channel,"permission_overwrites")) {
+            if string(rule,"id") != role.role { continue }
+            let declared = role.views.contains(string(channel,"id")) || role.views.contains(string(channel,"parent_id"))
+            let harmless = if declared { VOICE_USE | VIEW } else { VOICE_USE }
+            let allow = std.num.parse_u64(string(rule,"allow")) ?? return false
+            if string(rule,"deny") != "0" || allow & ~harmless != 0 { return false }
+        }
+    }
+    found
+}
+
+priv fn usable_panel(rest: discord.Rest, cfg: Config, p: PanelSpec, choice: str = "") -> Directory
+    needs { discord.Transport, std.sys.Clock, std.sys.Random } fails { discord.Error } {
+    let base = "/guilds/${p.guild}"
+    let guild = discord_object(rest,base)?
+    let member = discord_object(rest,"$base/members/${p.bot}")?
+    let channels = get(rest,"$base/channels")?
+    let d = Directory { bot: p.bot.clone() }
+    let highest: u64 = 0
+    if string(guild,"id") != p.guild { fail .Malformed }
+    for entry in array(field(guild,"roles")) { put_role(mut d,cfg.room,entry) }
+    put_member(mut d,member)
+    let .Some(bot) = d.members.get_view(p.bot) else { fail discord.Error.Malformed }
+    for entry in array(field(guild,"roles")) {
+        if bot.roles.contains(string(entry,"id")) { highest = std.num.max(highest,number(entry,"position")) }
+    }
+    for channel in channels {
+        if string(channel,"id") == p.channel && string(channel,"guild_id") == p.guild && (number(channel,"type") is 0 | 5) {
+            put_channel(mut d,channel)
+        }
+    }
+    if d.ignored != 0 || !d.info.contains(p.guild) || !d.access.contains(p.channel) || guild_permissions(d,p.guild) & 268435456 == 0 { fail .Malformed }
+    if choice.is_empty() && channel_permissions(d,p.guild,p.channel) & 68608 != 68608 { fail .Malformed }
+    for candidate in p.choices {
+        if (choice.is_empty() || choice == candidate.key) && !role_safe(candidate,guild,channels,highest) { fail .Malformed }
+    }
+    d
+}

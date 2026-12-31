@@ -1,0 +1,59 @@
+namespace hall
+
+test "archive accepts only permitted formats on Discord, at most 8 MiB each and 20 MiB per message" {
+    let file = AuditFile { id: "7", filename: "stone.PNG", size: 8388608, url: "https://cdn.discordapp.com/attachments/80/7/stone.png" }
+    assert audit_file_policy(file,12582912) == ""
+    assert audit_file_policy(file,12582913) == "message_budget_exceeded"
+    file.size += 1
+    assert audit_file_policy(file,0) == "too_large"
+    file.size = 10
+    file.content_type = .Some("  Image/SVG+xml")
+    assert audit_file_policy(file,0) == "blocked_file_type"
+    file.content_type = .None
+    file.url = "https://cdn.discordapp.com.foreign.invalid/attachments/80/7/stone.png"
+    assert audit_file_policy(file,0) == "untrusted_url"
+    file.filename = "stone.png.exe"
+    assert audit_file_policy(file,0) == "blocked_file_type"
+}
+
+@tag("postgres")
+test "512 MiB archive evicts unheld files first and wipes delivery bytes with the receipt" {
+    provide { crypto.Unaudited, std.sys.Host, tls.Disabled, http.Client.Stub(http.ClientStubConfig.empty()), AuditQueue("81","pg_temp") } {
+        let db = local_database()?
+        defer { db.close() }
+        let log = audit_lab(mut db)?
+        let at = std.sys.Clock.wall().ns/1000000
+        http.ClientStubCtrl.on(.Get,.Url { url: "https://cdn.discordapp.com/attachments/80/7/stone.png" },200,"made up data")
+        audit_message(mut db,log,sample_note("20")?,at,false)?
+        assert archive_next(mut db,log)?
+        assert !archive_next(mut db,log)?
+        assert http.ClientStubCtrl.request_count() == 1
+        assert scalar(mut db,"SELECT size_bytes FROM audit_attachment_cache")? == "12"
+        audit_delete(mut db,log,"80",["20"],at,false)?
+        assert audit_settle(mut db,log,true)? == 1
+        assert ARCHIVE_CAP == 536870912
+        let _ = db.simple_query("INSERT INTO audit_attachment_cache(attachment_id,message_id,channel_id,filename,size_bytes,data) VALUES ('8','21','80','8.txt',1,'x')")?
+        audit_evict(mut db,1)?
+        assert scalar(mut db,"SELECT attachment_id FROM audit_attachment_cache")? == "7"
+        let job = BotQueue.claim(mut db,30)? ?? fail Malformed { at: 1 }
+        let msg = BotQueue.render(mut db,job)?
+        assert msg.files.len() == 1 && msg.body.contains("attachment://7.png")
+        BotQueue.record(mut db,job,.Delivered("101"))?
+        assert scalar(mut db,"SELECT count(*) FROM audit_attachment_cache")? == "0"
+    }
+}
+
+@tag("postgres")
+test "an expired link is left out of the card and cannot reappear after delivery" {
+    provide { crypto.Unaudited, std.sys.Host, tls.Disabled, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let db = local_database()?
+        defer { db.close() }
+        let log = audit_lab(mut db)?
+        let at = std.sys.Clock.wall().ns/1000000
+        audit_message(mut db,log,sample_note("20")?,at,false)?
+        audit_delete(mut db,log,"80",["20"],at,false)?
+        assert audit_settle(mut db,log,true)? == 1
+        assert !archive_next(mut db,log)?
+        assert scalar(mut db,"SELECT payload::text FROM audit_log_events")?.contains("0 of 1")
+    }
+}

@@ -1,0 +1,377 @@
+namespace hall;
+
+priv struct Route { channel: str, url: std.Redacted<str>, owned: Vec<str> }
+priv struct Outgoing { job: Attempt, route: Route }
+priv struct ResponseJob { upload: Option<(AuditFile,u64)> = .None, manager: bool = false, attach: bool = false, source: str = "", feature: Option<Feature> = .None, interaction: discord.Interaction, body: str = "", attachment: str = "", reply: Option<discord.Reply> = .None }
+
+priv enum Update {
+    Guests,
+    Applications(u64),
+    ShopArt { interaction: discord.Interaction, permissions: u64, style: str },
+    RoleCheck { interaction: discord.Interaction, permissions: u64, lower: Vec<str> },
+    Automation { number: u64, result: Response },
+    Roster(Option<Roster>),
+    Territories { body: str, until: u64 },
+    Login { number: u64, v3: bool, result: Result<Option<Joined>,Malformed> },
+    Link { number: u64, result: LinkResult, roles: Vec<str> },
+    Gateway(discord.Event),
+    Restored(Directory),
+    Offline,
+    Unlocked,
+    Identify(discord.Identify),
+    Hook { lane: str, channel: str, route: Option<Route> },
+    Registered(bool),
+    Checked(str),
+    Synced { epoch: u64, data: Option<Directory> },
+    History { epoch: u64, messages: Vec<std.json.Value>, complete: bool },
+    Posted { job: Attempt, result: Receipt },
+}
+
+priv enum Sync { Directory(Refresh), Resume { room: Room, saved: discord.Resume }, Hook(str), Commands, Check }
+priv struct Refresh { epoch: u64, after: str, room: Room, eco: str, history_access: Option<bool> = .None }
+
+priv struct ProofJob { proof: Proof, room: Room, deadline: u64 }
+
+priv enum GatewayStart { Wait, Lead(Option<discord.Resume>) }
+
+priv struct Bus {
+    received: std.sync.Atomic<u64> = std.sync.Atomic.new(0),
+    last_event: std.sync.Atomic<i64> = std.sync.Atomic.new(0),
+    audit: AuditBus = AuditBus {},
+    stop: std.sync.Atomic<bool> = std.sync.Atomic.new(false),
+    disconnected: std.sync.Channel<bool> = std.sync.Channel.new(1),
+    start: std.sync.Channel<GatewayStart> = std.sync.Channel.new(1),
+    identify: std.sync.Channel<u64> = std.sync.Channel.new(1),
+    metrics: std.sync.Channel<(u64,u64,Scrape)> = std.sync.Channel.new(4),
+    automation: std.sync.Channel<AutomationRequest> = std.sync.Channel.new(8),
+    roster: std.sync.Channel<Map<str,i64>> = std.sync.Channel.new(1),
+    proofs: std.sync.Channel<ProofJob> = std.sync.Channel.new(16),
+    links: std.sync.Channel<ProofJob> = std.sync.Channel.new(8),
+    bridge: std.sync.Channel<Outgoing> = std.sync.Channel.new(1),
+    eco: std.sync.Channel<Outgoing> = std.sync.Channel.new(1),
+    refresh: std.sync.Channel<Sync> = std.sync.Channel.new(3),
+    application_delivery: std.sync.Channel<ApplicationWorld> = std.sync.Channel.new(1),
+    applications: std.sync.Channel<ApplicationJob> = std.sync.Channel.new(32),
+    responses: std.sync.Channel<ResponseJob> = std.sync.Channel.new(32),
+    panel: std.sync.Channel<ResponseJob> = std.sync.Channel.new(16),
+    audit_reads: std.sync.Channel<ResponseJob> = std.sync.Channel.new(8),
+    identity: AuditAlarm = AuditAlarm {},
+    event_send: AuditAlarm = AuditAlarm { at: std.sync.Atomic.new(std.u64.MAX) },
+    land_send: AuditAlarm = AuditAlarm {},
+    land_scan: std.sync.Channel<Vec<str>> = std.sync.Channel.new(1),
+    ffa: std.sync.Channel<ResponseJob> = std.sync.Channel.new(16),
+    guests: std.sync.Channel<ResponseJob> = std.sync.Channel.new(8),
+    prune: std.sync.Channel<ResponseJob> = std.sync.Channel.new(8),
+    uploads: std.sync.Channel<ResponseJob> = std.sync.Channel.new(32),
+    updates: std.sync.Channel<Update> = std.sync.Channel.new(256),
+    lab: Option<u16> = .None,
+    wake: std.sys.Waker,
+}
+
+priv fn release_bus(move bus: Bus) {
+    let _ = bus.stop.into_inner()
+    let _ = bus.last_event.into_inner()
+    let _ = bus.received.into_inner()
+    release_audit(move bus.audit)
+    release_alarm(move bus.identity)
+    bus.disconnected.release()
+    bus.start.release()
+    bus.identify.release()
+    bus.metrics.release()
+    bus.automation.release()
+    bus.roster.release()
+    bus.proofs.release()
+    bus.links.release()
+    bus.bridge.release()
+    bus.eco.release()
+    bus.refresh.release()
+    bus.applications.release()
+    bus.application_delivery.release()
+    bus.responses.release()
+    bus.panel.release()
+    release_alarm(move bus.event_send)
+    release_alarm(move bus.land_send)
+    bus.land_scan.release()
+    bus.ffa.release()
+    bus.guests.release()
+    bus.prune.release()
+    bus.audit_reads.release()
+    bus.uploads.release()
+    bus.updates.release()
+    bus.wake.release()
+}
+
+priv fn report_back(bus: Bus, move update: Update) {
+    if bus.updates.send(move update).is_ok() { bus.wake.wake() }
+}
+
+priv fn worker_http(lab: Option<u16>) -> http.ClientFetchConfig {
+    http.ClientFetchConfig { allow_http: lab.is_some(), allow_private_ips: lab.is_some() }
+}
+
+priv fn announcement_worker(bus: Bus, rest: discord.Rest, cfg: Config, connection: pg.Config, feature: Feature)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns,
+        std.sys.Stdio, std.sys.Fs, tls.Tls, crypto.Crypto } {
+    if !owns(cfg,feature) { return }
+    let source = match feature {
+        .Territory => "territory",
+        .Progression if !isolated_lab(cfg) => "event",
+        _ => return,
+    }
+    let alarm: view AuditAlarm = if feature == .Territory { bus.land_send } else { bus.event_send }
+    provide { http.DnsLookup, http.ClientFetch(worker_http(bus.lab)), discord.Online } {
+        while !bus.stop.load(.Acquire) {
+            let _ = alarm.wake.recv() ?? return
+            let db = pg.connect(connection) ?? {
+                log("${source}_db_failed",0)
+                arm_audit(alarm,tick()+5000)
+                continue
+            }
+            defer db.close()
+            let result = if feature == .Territory { try territory_pass(mut db,rest,cfg,alarm) }
+                else { try event_pass(mut db,rest,cfg,alarm) }
+            if result.is_err() {
+                log("${source}_delivery_failed",0)
+                arm_audit(alarm,tick()+5000)
+            }
+        }
+    }
+}
+
+priv fn roster_worker(bus: Bus, homes: Vec<Home>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, tls.Tls } {
+    provide { http.DnsLookup, http.ClientFetch(worker_http(bus.lab)) } {
+        let budget = PlayerBudget {}
+        while !bus.stop.load(.Acquire) {
+            let accounts = bus.roster.recv() ?? return
+            let fresh = fetch_roster(homes,bus.lab) ?? {
+                report_back(bus,.Roster(.None))
+                continue
+            }
+            sample_outside(mut budget,mut fresh,accounts,bus.lab)
+            report_back(bus,.Roster(.Some(move fresh)))
+        }
+    }
+}
+
+priv fn enqueue_api(bus: Bus, move job: AutomationRequest) -> bool {
+    if job.metrics is .Some(m) { return bus.metrics.try_send((job.number,job.deadline,m.clone())).is_ok() }
+    bus.automation.try_send(move job).is_ok()
+}
+
+priv fn enqueue_proof(bus: Bus, move job: ProofJob) -> bool {
+    if job.proof is .Link { .. } { return bus.links.try_send(move job).is_ok() }
+    bus.proofs.try_send(move job).is_ok()
+}
+
+priv fn login_worker(bus: Bus, rest: discord.Rest, config: Config, queue: std.sync.Channel<ProofJob>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, tls.Tls } {
+    provide { http.DnsLookup, http.ClientFetch(worker_http(bus.lab)), discord.Online } {
+        while !bus.stop.load(.Acquire) {
+            let job = queue.recv() ?? return
+            let cfg = config.clone()
+            cfg.room = job.room
+            report_back(bus,verify_identity(rest,cfg,job.proof,job.deadline))
+        }
+    }
+}
+
+priv fn wait_for_lock(connection: pg.Config)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, tls.Tls, crypto.Crypto } fails { pg.Error } {
+    let waiter = pg.connect(connection)?
+    defer waiter.close()
+    let _ = waiter.simple_query("SET client_connection_check_interval=1000; SELECT pg_advisory_xact_lock(7633174703761304684)")?
+}
+
+priv fn gateway_worker(bus: Bus, rest: discord.Rest, connection: pg.Config, audit: bool, events: bool, check: str)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, tls.Tls, crypto.Crypto } {
+    defer { let _ = bus.disconnected.try_send(true) }
+    let start = bus.start.recv() ?? return
+    while start is .Wait {
+        if (try wait_for_lock(connection)).is_err() { return report_back(bus,.Offline) }
+        report_back(bus,.Unlocked)
+        start = bus.start.recv() ?? return
+    }
+    let .Lead(saved) = start else { return }
+    let guard = pg.connect(connection) ?? return report_back(bus,.Offline)
+    defer guard.close()
+    if (try guard.simple_query("SET client_connection_check_interval=1000; SELECT pg_advisory_lock(7633174703761304686)")).is_err() { return report_back(bus,.Offline) }
+    for extra in [audit,false] {
+        let reason = discord.run_guarded(rest,bus.stop,{ event: discord.Event =>
+            let now = std.sys.Clock.wall().ns
+            if !(event is .Disconnected) { bus.last_event.store(now/1000000000,.Release) }
+            if event is .Dispatch { data, .. } && !json_input(data) { return }
+            if event is .Ready { seq, .. } { bus.received.store(seq,.Release) }
+            let forward = !audit || audit_capture(bus.audit,event,now/1000000,check,bus.updates.len()>=128)
+            if forward && !(event is .Dispatch { kind: "READY", .. }) {
+                if bus.updates.try_send(.Gateway(event.clone())).is_err() { bus.stop.store(true,.Release); bus.wake.wake(); return }
+                bus.wake.wake()
+            }
+            if event is .Dispatch { seq, .. } { bus.received.store(seq,.Release) }
+        },.Some(gateway_intents(extra,events)),{ step: discord.Identify =>
+            report_back(bus,.Identify(step))
+            bus.identify.recv() ?? std.u64.MAX
+        },std.mem.take(mut saved))
+        if !extra || !(reason is .InvalidIntents || reason is .DisallowedIntents) { break }
+        bus.audit.reduced.store(true,.Release)
+        arm_audit(bus.audit.store,0)
+    }
+    report_back(bus,.Offline)
+}
+
+priv fn sync_worker(bus: Bus, rest: discord.Rest, config: Config)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Stdio, tls.Tls } {
+    provide { http.DnsLookup, http.ClientFetch(worker_http(bus.lab)), discord.Online } {
+        let cfg = config.clone()
+        while !bus.stop.load(.Acquire) {
+            let request = bus.refresh.recv() ?? return
+            if request is .Hook(lane) {
+                let channel = if lane == "eco" { cfg.eco.clone() } else { cfg.room.channel.clone() }
+                let route = (try webhook(rest,cfg,channel)).ok()
+                report_back(bus,.Hook { lane: lane.clone(), channel, route })
+                continue
+            }
+            if request is .Check {
+                report_back(bus,.Checked(check_chat(rest,config)))
+                continue
+            }
+            if request is .Commands {
+                report_back(bus,.Registered((try register_commands(rest,config)).is_ok()))
+                continue
+            }
+            let .Directory(refresh) = request else {
+                let .Resume { room, saved } = request else { continue }
+                cfg.room = move room
+                let directory = synchronize(rest,cfg,true) ?? {
+                    let _ = bus.start.try_send(.Lead(.None))
+                    continue
+                }
+                report_back(bus,.Restored(move directory))
+                let _ = bus.start.try_send(.Lead(.Some(saved)))
+                continue
+            }
+            cfg.room = refresh.room.clone()
+            cfg.eco = refresh.eco.clone()
+            let readable = refresh.history_access ?? {
+                let setup = synchronize(rest,cfg) ?? {
+                    log("directory_unavailable",0)
+                    report_back(bus,.Synced { epoch: refresh.epoch, data: .None })
+                    continue
+                }
+                let access = history_access(setup,cfg.room)
+                report_back(bus,.Synced { epoch: refresh.epoch, data: .Some(move setup) })
+                access
+            }
+            if !readable {
+                report_back(bus,.History { epoch: refresh.epoch, messages: [], complete: true })
+            } else if (try history(bus,rest,cfg.room,refresh)).is_err() {
+                report_back(bus,.History { epoch: refresh.epoch, messages: [], complete: false })
+            }
+        }
+    }
+}
+
+priv fn webhook_worker(bus: Bus, rest: discord.Rest, queue: std.sync.Channel<Outgoing>, prefix: str)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, tls.Tls } {
+    provide { http.DnsLookup, http.ClientFetch(worker_http(bus.lab)), discord.Online } {
+        while !bus.stop.load(.Acquire) {
+            let task = queue.recv() ?? return
+            let result = post(rest,task.route,task.job,prefix)
+            report_back(bus,.Posted { job: task.job.clone(), result })
+        }
+    }
+}
+
+priv fn reply_worker(bus: Bus, rest: discord.Rest)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Stdio, tls.Tls } {
+    provide { http.DnsLookup, http.ClientFetch(worker_http(bus.lab)), discord.Online } {
+        while !bus.stop.load(.Acquire) {
+            let job = bus.responses.recv() ?? return
+            if (try acknowledge(rest,mut job)).is_err() { log("response_failed",0); continue }
+            if (job.feature == .Some(.Guests) && bus.guests.try_send(job.clone()).is_err())
+                || (job.feature == .Some(.Prune) && bus.prune.try_send(job.clone()).is_err())
+                || (job.feature == .Some(.Territory) && bus.ffa.try_send(job.clone()).is_err())
+                || (job.feature == .Some(.Audit) && bus.audit_reads.try_send(job.clone()).is_err())
+                || (job.upload.is_some() && bus.uploads.try_send(job.clone()).is_err())
+                || (job.feature == .Some(.Panel) && bus.panel.try_send(job.clone()).is_err()) {
+                if (try job.interaction.edit_original(rest,prune_result("Busy. Please try again later."))).is_err() { log("command_response_failed",0) }
+            }
+            if !job.attachment.is_empty() && bus.uploads.try_send(job.clone()).is_err() { log("upload_dropped",0) }
+        }
+    }
+}
+
+priv fn handle_upload(bus: Bus,rest: discord.Rest,job: ResponseJob)
+    needs { http.Client, discord.Transport, std.sys.Clock, std.sys.Random } fails { discord.Error } {
+    if job.upload is .Some((file,permissions)) {
+        report_back(bus,.ShopArt { interaction: job.interaction.clone(), permissions, style: shop_picture(file) ?? "" })
+    } else if job.feature==.Some(.Progression) {
+        job.interaction.edit_original(rest,job.body)?
+    } else { attach(rest,job)? }
+}
+
+priv fn upload_worker(bus: Bus, rest: discord.Rest)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Stdio, tls.Tls } {
+    provide { http.DnsLookup, http.ClientFetch(worker_http(bus.lab)), discord.Online } {
+        while !bus.stop.load(.Acquire) {
+            let job = bus.uploads.recv() ?? return
+            if (try handle_upload(bus,rest,job)).is_err() { log("upload_failed",0) }
+        }
+    }
+}
+
+priv fn supervise(mut db: pg.Conn, mut svc: Service, listener: std.os.Fd, stop: std.sys.SignalWatcher, rest: discord.Rest, connection: pg.Config)
+    needs { std.sys.Net, std.os.Libc, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Signals, std.sys.Stdio, std.sys.Fs, std.sys.TlsRoots, std.sys.Dns, std.tasks.Tasks, tls.Tls, crypto.Crypto }
+    fails { pg.Error, std.sys.IoError } {
+    let poll = std.sys.Poll.open()?
+    defer std.sys.Poll.close(mut poll)?
+    let wake = poll.waker(std.sys.Token { raw: 0 })?
+    let bus = Bus { lab: svc.config.lab, audit: audit_alarms(wake), identity: AuditAlarm { poll: .Some(wake.share()) },
+        event_send: AuditAlarm { at: std.sync.Atomic.new(std.u64.MAX), poll: .Some(wake.share()) },
+        land_send: AuditAlarm { poll: .Some(wake.share()) }, wake: move wake }
+    defer release_bus(move bus)
+    let cfg = svc.config.clone()
+    scope {
+        let workers = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        workers.push_linear(fork { identity_worker(bus,rest,cfg,connection) })
+        workers.push_linear(fork { command_worker(bus,rest,cfg,connection,.Audit,bus.audit_reads) })
+        workers.push_linear(fork { territory_reader(bus,cfg,connection) })
+        workers.push_linear(fork { announcement_worker(bus,rest,cfg,connection,.Progression) })
+        workers.push_linear(fork { announcement_worker(bus,rest,cfg,connection,.Territory) })
+        workers.push_linear(fork { command_worker(bus,rest,cfg,connection,.Territory,bus.ffa) })
+        workers.push_linear(fork { command_worker(bus,rest,cfg,connection,.Guests,bus.guests) })
+        workers.push_linear(fork { command_worker(bus,rest,cfg,connection,.Prune,bus.prune) })
+        let panel = fork { command_worker(bus,rest,cfg,connection,.Panel,bus.panel) }
+        workers.push_linear(fork { audit_worker(bus,rest,cfg,connection,.Store,bus.audit.store) })
+        workers.push_linear(fork { audit_worker(bus,rest,cfg,connection,.Files,bus.audit.files) })
+        workers.push_linear(fork { audit_worker(bus,rest,cfg,connection,.Posts,bus.audit.posts) })
+        workers.push_linear(fork { audit_worker(bus,rest,cfg,connection,.Recovery,bus.audit.recovery) })
+        workers.push_linear(fork { metrics_worker(bus,cfg.metric_prefix,connection) })
+        workers.push_linear(fork { automation_worker(bus,rest,cfg,connection) })
+        workers.push_linear(fork { roster_worker(bus,cfg.homes) })
+        workers.push_linear(fork { login_worker(bus,rest,cfg,bus.proofs) })
+        workers.push_linear(fork { login_worker(bus,rest,cfg,bus.proofs) })
+        workers.push_linear(fork {
+            gateway_worker(bus,rest,connection,owns(cfg,.Audit),owns(cfg,.Progression),cfg.check_channel)
+        })
+        workers.push_linear(fork { sync_worker(bus,rest,cfg) })
+        workers.push_linear(fork { webhook_worker(bus,rest,bus.bridge,cfg.wire.item_prefix) })
+        workers.push_linear(fork { webhook_worker(bus,rest,bus.eco,cfg.wire.item_prefix) })
+        workers.push_linear(fork { reply_worker(bus,rest) })
+        workers.push_linear(fork { reply_worker(bus,rest) })
+        workers.push_linear(fork { upload_worker(bus,rest) })
+        workers.push_linear(fork { login_worker(bus,rest,cfg,bus.links) })
+        workers.push_linear(fork { application_worker(bus,rest,cfg,connection) })
+        workers.push_linear(fork { delivery_worker(bus,rest,cfg,connection) })
+        let done: Option<()> = try serve(mut db,mut svc,listener,stop,mut poll,bus)
+        bus.stop.store(true,.Release)
+        if svc.leading {
+            let _ = bus.identify.try_send(std.u64.MAX)
+            let _ = bus.disconnected.recv_timeout(1500000000)
+        }
+        std.tasks.scope_token().cancel()
+        std.tasks.Task.cancel(move panel)
+        workers.drain_with { move worker => std.tasks.Task.cancel(move worker) }
+        if done.is_none() { fail pg.Error.Io("loop") }
+    }
+}

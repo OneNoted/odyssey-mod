@@ -1,0 +1,70 @@
+namespace hall
+
+priv fn territory_tick(bus: Bus, mut due: Timers, roster: Roster, now: u64) {
+    fire_audit(bus.land_send,now)
+    due.land_send = bus.land_send.at.load(.Acquire)
+    if now >= due.land_scan && now < roster.until && !roster.guilds.is_empty() {
+        let _ = bus.land_scan.try_send(roster.guilds.keys())
+        due.land_scan = now+10000
+    }
+}
+
+priv fn territory_reader(bus: Bus, cfg: Config, connection: pg.Config)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Stdio, tls.Tls, crypto.Crypto } {
+    if !owns(cfg,.Territory) { return }
+    let colors = 0u64
+    provide { http.DnsLookup, http.ClientFetch(worker_http(bus.lab)) } {
+        while !bus.stop.load(.Acquire) {
+            let homes = bus.land_scan.recv() ?? return
+            let db = pg.connect(connection) ?? { log("territory_db_failed",0); continue }
+            defer { db.close() }
+            if colors <= tick() {
+                if (try refresh_colors(mut db,bus.lab)).is_err() { log("territory_colors_failed",0) }
+                colors = tick()+120000
+            }
+            let scan = poll_territories(mut db,cfg,homes,bus.land_send) ?? { log("territory_snapshot_failed",0); continue }
+            let body = territory_json(mut db,scan) ?? { log("territory_map_failed",0); continue }
+            report_back(bus,.Territories { body, until: tick()+90000 })
+        }
+    }
+}
+
+priv fn territory_access(rest: discord.Rest, cfg: Config) -> bool
+    needs { discord.Transport, std.sys.Clock, std.sys.Random } fails { discord.Error } {
+    let d = live_member(rest,cfg.room,cfg.application)?
+    let channel = cfg.territory_channel
+    let target = discord_object(rest,"/channels/$channel")?
+    if string(target,"guild_id") != cfg.room.guild || string(target,"id") != channel || !field(target,"permission_overwrites").is_array()
+        || !(field(target,"type").as_u64() is .Some(0) | .Some(5)) { fail .Malformed }
+    put_channel(mut d,target)
+    let mask = channel_permissions(d,cfg.room.guild,channel)
+    let required = 1024u64 | 2048u64 | 16384u64 | 65536u64
+    if mask & required != required { fail .Malformed }
+    if !cfg.alert_role.is_empty() {
+        let .Some(role) = d.info.get_view(cfg.alert_role) else { fail discord.Error.Malformed }
+        if !role.mentionable && mask & 131072 == 0 { fail .Malformed }
+    }
+    mask & 32768 != 0
+}
+
+priv fn territory_pass(mut db: pg.Conn, rest: discord.Rest, cfg: Config, alarm: AuditAlarm)
+    needs { std.sys.Net, std.sys.Poll, discord.Transport, std.sys.Clock, std.sys.Random, std.sys.Fs, tls.Tls } fails { pg.Error } {
+    let sent = false
+    loop {
+        let delay = scalar(mut db,"""
+            SELECT greatest(0,ceil(extract(epoch FROM greatest(lease_until,next_attempt_at)-now())*1000))::bigint
+            FROM territory_transitions WHERE delivery_state='pending' ORDER BY transition_id LIMIT 1
+            """)?
+        if delay.is_empty() { return }
+        let wait = std.num.parse_u64(delay) ?? 5000
+        if sent || wait > 0 {
+            arm_audit(alarm,tick()+std.num.max(wait,1000u64))
+            return
+        }
+        let maps = territory_access(rest,cfg) ?? fail .Io("territory permissions")
+        provide { TerritoryQueue(cfg.territory_channel,cfg.alert_role,maps,cfg.terrain) } {
+            let _ = deliver_bot(mut db,rest,cfg.application)?
+        }
+        sent = true
+    }
+}

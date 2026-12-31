@@ -1,0 +1,79 @@
+namespace hall
+
+@derive(Copy)
+priv struct GatewayProgress {
+    seq: u64 = 0,
+    commands: u64 = 0,
+    saved: u64 = 0,
+    renew: u64 = 0,
+    online: bool = false,
+    history_access: Option<bool> = .None,
+}
+
+priv fn gateway_intents(audit: bool, events: bool) -> discord.Intents {
+    discord.Intents { bits: discord.Intents.for_bot(audit).bits | (if events { 65536u64 } else { 0u64 }) }
+}
+
+priv fn restore_gateway(mut db: pg.Conn, mut svc: Service, bus: Bus) -> Option<discord.Resume>
+    needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+    let ns = svc.hall.book.space
+    let cfg = svc.config
+    let audit = owns(cfg,.Audit)
+    let intents = gateway_intents(audit,owns(cfg,.Progression))
+    let state = rows(mut db,"""
+        SELECT session_id,resume_url,seq,commands,audit_needed FROM $ns.gateway_session
+        WHERE application=$1 AND guild=$2 AND intents=$3 AND seen>now()-interval '90 seconds'
+        """,[cfg.application.clone(),cfg.room.guild.clone(),"${intents.bits}"])?
+    if state.is_empty() { return .None }
+    let row = state[0]
+    let seq = std.num.parse_u64(row[2]) ?? fail .Codec("sequence")
+    let commands = std.num.parse_u64(row[3]) ?? fail .Codec("commands")
+    let resume = seq
+    if audit {
+        let session = audit_session(row[0])
+        let needed = std.num.parse_u64(row[4]) ?? fail .Codec("audit sequence")
+        let recorded = scalar(mut db,"""
+            SELECT seq FROM $ns.audit_cursor c JOIN $ns.audit_context s ON s.kind='seed' AND s.id=c.guild
+            WHERE c.guild=$1 AND c.session=$2 AND s.body=to_jsonb(c.session)
+              AND s.seen+interval '30 days'>now()+interval '90 seconds'
+            """,[cfg.room.guild.clone(),"$session"])?
+        let saved = std.num.parse_u64(recorded) ?? return .None
+        if saved < needed { resume = std.num.min(seq,saved) }
+        bus.audit.session.store(session,.Release)
+        bus.audit.seen.store(resume,.Release)
+        bus.audit.saved.store(std.num.min(resume,saved),.Release)
+    }
+    svc.live.gateway = GatewayProgress { seq, commands, saved: seq }
+    svc.live.catchup = true
+    .Some(discord.Resume { id: std.Redacted.new(row[0].clone()), url: row[1].clone(), seq: resume })
+}
+
+priv fn begin_gateway(mut db: pg.Conn, mut svc: Service, event: discord.Event)
+    needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+    let .Ready { session, url, seq, intents, .. } = event else { return }
+    let ns = svc.hall.book.space
+    let _ = rows(mut db,"""
+        INSERT INTO $ns.gateway_session(application,guild,intents,session_id,resume_url,seq,commands,audit_needed)
+        VALUES ($1,$2,$3,$4,$5,$6,$6,$6)
+        ON CONFLICT(application) DO UPDATE SET guild=excluded.guild,intents=excluded.intents,session_id=excluded.session_id,
+          resume_url=excluded.resume_url,seq=$6,commands=$6,audit_needed=$6,seen=now()
+        """,[svc.config.application.clone(),svc.config.room.guild.clone(),"$intents",session.clone(),url.clone(),"$seq"])?
+    svc.live.gateway = GatewayProgress { seq, commands: seq, saved: seq }
+}
+
+priv fn checkpoint_gateway(mut db: pg.Conn, mut svc: Service, bus: Bus, now: u64)
+    needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+    let received = bus.received.load(.Acquire)
+    if !svc.live.catchup && bus.updates.len()==0 && received>svc.live.gateway.seq {
+        svc.live.gateway.seq = received
+    }
+    let progress = svc.live.gateway
+    if !progress.online || (progress.saved==progress.seq && now<progress.renew) { return }
+    let ns = svc.hall.book.space
+    let needed = std.num.min(progress.seq,bus.audit.saved.load(.Acquire))
+    let _ = rows(mut db,"""
+        UPDATE $ns.gateway_session SET seq=$2,commands=$3,audit_needed=$4,seen=now() WHERE application=$1
+        """,[svc.config.application.clone(),"${progress.seq}","${progress.commands}","$needed"])?
+    svc.live.gateway.saved = progress.seq
+    svc.live.gateway.renew = now+15000
+}

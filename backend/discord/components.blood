@@ -1,0 +1,250 @@
+namespace discord
+
+pub struct Component { priv body: str }
+
+@derive(std.Json)
+pub struct Choice {
+    pub label: str
+    pub value: str
+    @std.Json(omit_empty) pub default: Option<bool> = .None
+    @std.Json(omit_empty) pub description: Option<str> = .None
+}
+
+@derive(std.Json)
+pub struct Emoji {
+    pub name: str
+    @std.Json(omit_empty) pub id: Option<str> = .None
+    @std.Json(omit_empty) pub animated: Option<bool> = .None
+}
+
+@derive(std.Json)
+priv struct DefaultValue { id: str, type: str }
+
+pub enum Select { Strings(Vec<Choice>), Users, Roles, Channels, AnyChannel, Radio(Vec<Choice>), Checkboxes(Vec<Choice>) }
+
+priv fn list(items: Vec<Component>) -> str {
+    let bodies = items.map { item => item.body.clone() }
+    "[${std.text.join(bodies, ",")}]"
+}
+
+priv fn component(kind: u64, fields: str) -> Component {
+    Component { body: "{\"type\":$kind,$fields}" }
+}
+
+pub fn Component.numbered(c: Component, id: u32) -> Component {
+    Component { body: "{\"id\":$id,${c.body[1..]}" }
+}
+
+pub fn Component.row(items: Vec<Component>) -> Component {
+    component(1, "\"components\":${list(items)}")
+}
+
+pub fn Component.button(id: str, label: str, style: u64, disabled: bool, emoji: Option<Emoji> = .None) -> Component {
+    let icon = if emoji.is_some() { ",\"emoji\":${std.json.encode(emoji)}" } else { "" }
+    component(2, "\"custom_id\":${std.json.encode(id)},\"label\":${std.json.encode(label)},\"style\":$style,\"disabled\":$disabled$icon")
+}
+
+pub fn Component.link(url: str, label: str) -> Component {
+    component(2, "\"url\":${std.json.encode(url)},\"label\":${std.json.encode(label)},\"style\":5")
+}
+
+pub fn Component.select(id: str, select: Select, placeholder: str = "", min: u64 = 1, max: u64 = 1, selected: Vec<str> = [], required: Option<bool> = .None) -> Component {
+    let key = "\"custom_id\":${std.json.encode(id)}"
+    if !placeholder.is_empty() { key.push(",\"placeholder\":${std.json.encode(placeholder)}") }
+    if !placeholder.is_empty() || min != 1 || max != 1 { key.push(",\"min_values\":$min,\"max_values\":$max") }
+    if select is .Channels && !placeholder.is_empty() { key.push(",\"channel_types\":[0,5]") }
+    let channel = select is .Channels || select is .AnyChannel
+    if !selected.is_empty() && (channel || select is .Roles || select is .Users) {
+        let kind = if channel { "channel" } else if select is .Roles { "role" } else { "user" }
+        let defaults = selected.map { value => DefaultValue { id: value.clone(), type: kind.clone() } }
+        key.push(",\"default_values\":${std.json.encode(defaults)}")
+    }
+    if required.is_some() { key.push(",\"required\":${std.json.encode(required)}") }
+    match select {
+        .Strings(options) => {
+            let items = options.clone()
+            for item in mut items {
+                if selected.contains(item.value) { item.default = .Some(true) }
+            }
+            component(3, "$key,\"options\":${std.json.encode(items)}")
+        }
+        .Users => component(5, key)
+        .Roles => component(6, key)
+        .Channels | .AnyChannel => component(8, key)
+        .Radio(options) => component(21, "$key,\"options\":${std.json.encode(options)}")
+        .Checkboxes(options) => component(22, "$key,\"options\":${std.json.encode(options)}")
+    }
+}
+
+@derive(Copy)
+pub enum Input { Short, Paragraph }
+
+pub fn Component.input(id: str, input: Input, required: bool, value: str = "", hint: str = "", min: u64 = 0, max: u64 = 4000) -> Component {
+    let style: u64 = if input is .Paragraph { 2 } else { 1 }
+    let detail = ""
+    if !value.is_empty() { detail.push(",\"value\":${std.json.encode(value)}") }
+    if !hint.is_empty() { detail.push(",\"placeholder\":${std.json.encode(hint)}") }
+    if min != 0 || max != 4000 { detail.push(",\"min_length\":$min,\"max_length\":$max") }
+    component(4, "\"custom_id\":${std.json.encode(id)},\"style\":$style,\"required\":$required$detail")
+}
+
+pub fn Component.section(text: Vec<Component>, accessory: Component) -> Component {
+    component(9, "\"components\":${list(text)},\"accessory\":${accessory.body}")
+}
+
+pub fn Component.text(content: str) -> Component {
+    component(10, "\"content\":${std.json.encode(content)}")
+}
+
+pub fn Component.thumbnail(url: str) -> Component {
+    component(11, "\"media\":{\"url\":${std.json.encode(url)}}")
+}
+
+pub fn Component.gallery(urls: Vec<str>) -> Component {
+    let entries = urls.map { url => "{\"media\":{\"url\":${std.json.encode(url)}}}" }
+    component(12, "\"items\":[${std.text.join(entries, ",")}]")
+}
+
+pub fn Component.file(name: str) -> Component {
+    let url = std.json.encode("attachment://$name")
+    component(13, "\"file\":{\"url\":$url}")
+}
+
+pub fn Component.separator(divider: bool, spacing: Option<u64> = .None) -> Component {
+    let extra = if spacing is .Some(value) { ",\"spacing\":$value" } else { "" }
+    component(14, "\"divider\":$divider$extra")
+}
+
+pub fn Component.container(items: Vec<Component>, color: Option<u32>, spoiler: Option<bool> = .None) -> Component {
+    let extra = if spoiler is .Some(value) { ",\"spoiler\":$value" } else { "" }
+    component(17, "\"components\":${list(items)},\"accent_color\":${std.json.encode(color)}$extra")
+}
+
+pub fn Component.label(label: str, input: Component, description: str = "") -> Component {
+    let hint = if description.is_empty() { "" } else { ",\"description\":${std.json.encode(description)}" }
+    component(18, "\"label\":${std.json.encode(label)},\"component\":${input.body}$hint")
+}
+
+pub fn Component.upload(id: str, required: bool) -> Component {
+    component(19, "\"custom_id\":${std.json.encode(id)},\"min_values\":${if required { 1u64 } else { 0u64 }},\"max_values\":1,\"required\":$required")
+}
+
+pub fn Component.checkbox(id: str, checked: bool) -> Component {
+    component(23, "\"custom_id\":${std.json.encode(id)},\"default\":$checked")
+}
+
+pub fn Component.collapsible(label: str, items: Vec<Component>) -> Component {
+    component(24, "\"items\":[{\"label\":${std.json.encode(label)},\"components\":${list(items)}}]")
+}
+
+pub fn Component.overflow(actions: Vec<Component>) -> Component {
+    component(25, "\"groups\":[{\"components\":${list(actions)}}]")
+}
+
+pub fn Component.action(id: str, label: str) -> Component {
+    component(26, "\"custom_id\":${std.json.encode(id)},\"label\":${std.json.encode(label)}")
+}
+
+priv struct Totals {
+    priv count: u64 = 0
+    priv characters: u64 = 0
+    priv ids: Set<str> = Set.new()
+}
+
+priv fn check_row(children: std.json.Value) fails { Error } {
+    if children.len() < 1 || children.len() > 5 { fail .Malformed }
+    for i in 0..children.len() {
+        let kind = number(children.at(i) ?? fail Error.Malformed, "type")?
+        match kind {
+            2 | 25 => ()
+            3 | 5 | 6 | 8 if children.len() == 1 => ()
+            _ => fail Error.Malformed
+        }
+    }
+}
+
+priv fn check_label(item: std.json.Value, limit: u64) fails { Error } {
+    let n = string(item, "label").char_count()
+    if n == 0 { fail .Malformed }
+    if n > limit { fail .TooLong }
+}
+
+priv fn count_components(mut totals: Totals, node: std.json.Value) fails { Error } {
+    if node.is_array() {
+        for i in 0..node.len() { count_components(mut totals, node.at(i) ?? fail Error.Malformed)? }
+        return
+    }
+    if !node.is_object() { return }
+    let kind = number(node, "type") ?? 0
+    if kind != 0 { totals.count += 1 }
+    if kind == 10 { totals.characters += string(node, "content").char_count() }
+    if totals.count > 40 || totals.characters > 4000 { fail .TooLong }
+    if node.get_view("custom_id").is_some() {
+        let id = string(node, "custom_id")
+        if id.is_empty() || id.char_count() > 100 || !totals.ids.insert(id) { fail .Malformed }
+    }
+    let n = field(node, "components").len()
+    match kind {
+        1 => check_row(field(node, "components"))?
+        2 => {
+            let style = number(node, "style")?
+            let link = string(node, "url")
+            if style < 1 || style > 5 || (style == 5) != !link.is_empty() { fail .Malformed }
+            if link.char_count() > 512 { fail .TooLong }
+            check_label(node, 80)?
+        }
+        3 | 21 | 22 => {
+            let options = field(node, "options")
+            let min: u64 = if kind == 21 { 2 } else { 1 }
+            let max: u64 = if kind == 3 { 25 } else { 10 }
+            if options.len() < min || options.len() > max { fail .Malformed }
+            let least = number(node, "min_values") ?? 1
+            let most = number(node, "max_values") ?? 1
+            if least > most || most == 0 || most > options.len() { fail .Malformed }
+            for i in 0..options.len() {
+                let item = options.at(i) ?? fail Error.Malformed
+                check_label(item, 100)?
+                if string(item, "description").char_count() > 100 { fail .TooLong }
+                let value = string(item, "value")
+                if value.is_empty() || value.char_count() > 100 { fail .Malformed }
+            }
+        }
+        4 => {
+            let least = number(node, "min_length") ?? 0
+            let most = number(node, "max_length") ?? 4000
+            if least > most || most == 0 || most > 4000 { fail .Malformed }
+            if string(node, "value").char_count() > most || string(node, "placeholder").char_count() > 100 { fail .TooLong }
+        }
+        9 if n < 1 || n > 3 => fail Error.Malformed
+        12 if field(node, "items").len() == 0 || field(node, "items").len() > 10 => fail Error.Malformed
+        17 => {
+            if n == 0 || (number(node, "accent_color") ?? 0) > 0xffffff { fail .Malformed }
+        }
+        18 => {
+            check_label(node, 45)?
+            if string(node, "description").char_count() > 100 { fail .TooLong }
+        }
+        24 => {
+            let item = field(node, "items").at(0) ?? fail Error.Malformed
+            check_label(item, 100)?
+            if field(item, "components").len() == 0 { fail .Malformed }
+        }
+        26 => check_label(node, 80)?
+        25 => {
+            let group = field(node, "groups").at(0) ?? fail Error.Malformed
+            let size = field(group, "components").len()
+            if size < 1 || size > 8 { fail .Malformed }
+        }
+        _ => ()
+    }
+    for key in ["components", "component", "accessory", "items", "groups"] {
+        if node.get_view(key) is .Some(child) { count_components(mut totals, child)? }
+    }
+}
+
+pub fn components(items: Vec<Component>) -> str fails { Error } {
+    let text = list(items)
+    let totals = Totals {}
+    count_components(mut totals, json<std.json.Value>(text)?)?
+    text
+}
