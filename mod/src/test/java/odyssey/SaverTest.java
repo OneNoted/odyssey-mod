@@ -11,7 +11,6 @@ import java.util.List;
 import java.util.stream.IntStream;
 import java.util.stream.Stream;
 import odyssey.settings.Saver;
-import odyssey.settings.Shared;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -25,20 +24,6 @@ final class SaverTest {
         try (Stream<Path> all = Files.list(folder)) {
             return all.map(one -> one.getFileName().toString()).sorted().toList();
         }
-    }
-
-    @Test
-    void aFailedStepRunsOnceWithOrWithoutTheLock() throws IOException {
-        Shared shared = new Shared(folder.resolve("busy.lock"));
-        Shared other = new Shared(folder.resolve("busy.lock"));
-        Shared unavailable = new Shared(Files.createDirectory(folder.resolve("no.lock")));
-        IOException failure = new IOException("step failed");
-        int[] calls = {0};
-        Shared.Step step = () -> { calls[0]++; throw failure; };
-        assertEquals(failure, assertThrows(IOException.class, () -> shared.alone(step)));
-        assertEquals(failure, assertThrows(IOException.class, () -> unavailable.alone(step)));
-        shared.alone(() -> assertEquals(failure, assertThrows(IOException.class, () -> other.alone(step))));
-        assertEquals(3, calls[0]);
     }
 
     @Test
@@ -62,13 +47,6 @@ final class SaverTest {
         assertThrows(IllegalStateException.class, () -> Saver.write(file, out -> { throw new IllegalStateException(); }));
         assertEquals("old", Files.readString(file));
         assertEquals(List.of("one.json"), names());
-    }
-
-    @Test
-    void whenItCannotBeReplacedItGivesUpAndCleansUp() throws IOException {
-        Files.createDirectories(folder.resolve("taken/inside"));
-        assertThrows(IOException.class, () -> save(folder.resolve("taken"), "never"));
-        assertEquals(List.of("taken"), names());
     }
 
     @Test

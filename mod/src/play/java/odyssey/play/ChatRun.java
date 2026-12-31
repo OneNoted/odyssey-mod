@@ -9,16 +9,12 @@ import java.net.http.HttpResponse;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
-import net.fabricmc.fabric.api.client.rendering.v1.hud.HudElementRegistry;
 import net.minecraft.client.gui.screens.ChatScreen;
 import net.minecraft.network.chat.Component;
-import net.minecraft.resources.Identifier;
-import odyssey.Brand;
 import odyssey.game.Chat;
 import odyssey.game.LocalChat;
 import odyssey.net.Model;
 import odyssey.net.Wire;
-import odyssey.platform.Canvas;
 import odyssey.platform.Client;
 import odyssey.play.Run.ChatFault;
 import odyssey.settings.Settings;
@@ -186,49 +182,6 @@ final class ChatRun extends Script {
             game.waitTicks(3);
             check("turning off " + setting.label + " restored the labels", LocalChat::labels);
             game.runOnClient(mc -> setting.set(true));
-        }
-    }
-
-    void load() {
-        game.runOnClient(mc -> LocalChat.connect());
-        after(4126, 240);
-        long joined = heap();
-        send("hour");
-        after(7726, 1000);
-        long loaded = heap();
-        slash(" chat");
-        press(AT, 1);
-        send("icons");
-        after(7731, 200);
-        game.waitFor(mc -> LocalChat.emoji() > 0, 400);
-        say("game heap in MiB on join %d, after 3600 lines %d, with 50 emoji %d".formatted(joined, loaded, heap()));
-        busy(Integer.getInteger("play.chatMinutes", 0));
-        still("emoji");
-        Settings.MOTION.set(false);
-        game.waitTicks(10);
-        still("emoji-still");
-        Settings.MOTION.set(true);
-        press(ESCAPE, 1);
-        game.runOnClient(mc -> LocalChat.kick());
-        say("game heap in MiB after disconnect " + heap());
-    }
-
-    private void busy(int minutes) {
-        int lines = 2400;
-        long[] frames = {0};
-        HudElementRegistry.addLast(Identifier.fromNamespaceAndPath(Brand.ID, "chat_busy"), Canvas.hud(new Canvas(), drawn -> frames[0]++));
-        long start = System.nanoTime();
-        for (int minute = 1; minute <= minutes; minute++) {
-            long expected = 7731L + (long) lines * minute;
-            send("steady " + lines);
-            game.waitFor(mc -> Model.current().after() >= expected - lines / 2, 1000);
-            input.setCursorPos(963, 540);
-            after(expected, 1000);
-            input.setCursorPos(960, 540);
-            long bytes = game.computeOnClient(mc -> LocalChat.emoji());
-            if (bytes == 0) throw new AssertionError("Lost live emoji");
-            say("chat after %d s, %d frames and %d more messages, %d MiB heap, %d RGBA bytes".formatted(
-                (System.nanoTime() - start) / 1_000_000_000, game.computeOnClient(mc -> frames[0]), expected - 7731, heap(), bytes));
         }
     }
 }

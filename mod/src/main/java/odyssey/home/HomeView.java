@@ -110,7 +110,7 @@ public final class HomeView implements Ui.View {
         String last = null;
         for (One one : found) {
             boolean first = !place(one).equals(last);
-            if (first) out.with(card = Kit.framed(Node.column().pad(2, 2).fill(), one.near()));
+            if (first) out.with(card = Kit.pane(Node.column().fill()));
             card.with(open(one, first));
             last = place(one);
         }
@@ -130,7 +130,7 @@ public final class HomeView implements Ui.View {
         Node head = face(worn, one.account(), 16, light, who.guest() ? 0 : role(who));
         Node world = Node.row(Node.space(), Node.text(place(one), !first ? t.quiet : one.near() ? t.b : one.world() != null ? t.soft : t.quiet)).width(wide ? 46 : 40);
         Node row = wide ? Node.row(head, name, job.width(jobs), Node.text(level, t.quiet).width(46), world) : Node.row(head, Node.column(name, Node.row(level.isEmpty() ? null : Node.text(level, t.quiet), job.fill()).gap(6).fill()).gap(4).fill(), world);
-        return Kit.open(ui, row.gap(9).pad(6, 0).center().height(wide ? 24 : 28).fill().key("person " + who.id()).says(who.name(), "Person", place(one), "").act(() -> person = open ? null : who.id()), open, false);
+        return Kit.open(ui, row.gap(9).pad(6, 0).center().height(wide ? 24 : 28).fill().key("person " + who.id()).says(who.name(), "Person", place(one), "").act(() -> person = open ? null : who.id()), open);
     }
 
     private Node side(String key, String name, Integer level, Worn worn, String account, String role, int color, Node accounts) {
@@ -138,7 +138,6 @@ public final class HomeView implements Ui.View {
         int across = wide ? 186 : 158, head = wide ? 48 : 32;
         Node view = Node.stack().size(head + 8, head + 8), title = Node.stack().height(14).fill();
         view.paint(p -> {
-            Kit.nook(p, 0, 0, head + 8, color == t.quiet ? 0 : color);
             worn.head(p, faces, account, 4, 4, head, 1);
         });
         String about = worn.title() == null ? role : role.isEmpty() ? worn.title().words() : role + ", " + worn.title().words();
@@ -148,7 +147,7 @@ public final class HomeView implements Ui.View {
         int room = across - (wide ? 24 : 16);
         Node hero = Node.column(view, title.paint(p -> worn.middle(p, name, title.width(), 0, title.width(), 2, ui.type())),
             ui.type().width(about + "Level 00", false) + 8 > room ? Node.column(facts).gap(5).center() : Node.row(facts).gap(8).center(), gained).center().gap(wide ? 8 : 6).pad(wide ? 12 : 8, wide ? 11 : 7).width(across);
-        return Node.column(Kit.framed(hero), accounts == null ? null : Kit.framed(accounts)).gap(4).width(across).key("side " + key);
+        return Kit.pane(Node.column(hero, accounts)).width(across).key("side " + key);
     }
 
     private int size() { return ui.roomy() ? 16 : 8; }
@@ -157,7 +156,6 @@ public final class HomeView implements Ui.View {
 
     private Node face(Worn worn, String account, int size, double light, int hue) {
         return Node.stack().size(size, size).paint(p -> {
-            Kit.nook(p, -2, -2, size + 4, hue);
             worn.head(p, faces, account, 0, 0, size, light);
         });
     }

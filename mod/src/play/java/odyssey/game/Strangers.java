@@ -13,14 +13,12 @@ import java.io.UncheckedIOException;
 import java.nio.charset.StandardCharsets;
 import java.util.Base64;
 import java.util.List;
-import java.util.Map;
 import java.util.Random;
 import java.util.UUID;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import javax.imageio.ImageIO;
-import odyssey.play.Secret;
 
 public final class Strangers {
     public static final List<UUID> ASKED = new CopyOnWriteArrayList<>();
@@ -96,6 +94,4 @@ public final class Strangers {
         }
         return new ByteArrayInputStream(png.toByteArray());
     }
-
-    public static int known() { return ((Map<?, ?>) Secret.get(Heads.class, Heads.ALL, "slots")).size(); }
 }

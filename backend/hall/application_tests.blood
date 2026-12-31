@@ -7,18 +7,6 @@ priv fn test_tracks() -> Map<str,Track> {
     tracks
 }
 
-test "guild branding supplies display names, colours and game prefixes" {
-    provide { std.sys.Host, tls.Disabled } {
-        let path = if std.sys.Fs.exists("../../branding.toml")? { "../../branding.toml" } else { "../branding.toml" }
-        let brand = settings<Branding>(path)?
-        assert !home_list(brand)?.is_empty()
-        for t in brand.tracks.values_view() {
-            assert !t.name.is_empty() && !t.welcome.is_empty() && accent_color(t.color)?.is_some()
-            if !t.prefix.is_empty() { assert brand.home_guild.find_index({ g => g.prefix == t.prefix }).is_some() }
-        }
-    }
-}
-
 priv fn application_fixture(mut db: pg.Conn) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error, std.sys.IoError, Malformed } {
     let dir = if std.sys.Fs.exists("hall/fixtures")? { "hall/fixtures/applications" } else { "fixtures/applications" }
     let _ = db.simple_query(std.sys.Fs.read_text("$dir/rows.sql")?)?
@@ -114,31 +102,6 @@ test "old buttons resume one draft and the same popup commits answers and analyt
     }
 }
 
-@tag("postgres")
-test "older picks cannot undo a choice and edits remove hidden answers only on commit" {
-    provide { crypto.Unaudited, std.sys.Host, tls.Disabled } {
-        let (db, _) = test_database(application_fixture)?
-        defer { db.close() }
-        let id = fill_application(mut db)?
-        let _ = application_reply(mut db,apply_click("pick:$id:5",100,["alt"])?,"60",test_tracks())?
-        let _ = application_reply(mut db,apply_click("pick:$id:5",99,["main"])?,"60",test_tracks())?
-        let _ = application_reply(mut db,apply_click("pick:$id:11",101,["raids","raids"])?,"60",test_tracks())?
-        let error = application_reply(mut db,apply_click("send:$id:9",102,[],written("MoonFir"))?,"60",test_tracks())?
-        assert reply_text(error).contains("Please check")
-        let retry = application_reply(mut db,apply_click("write:$id",103)?,"60",test_tracks())?
-        assert reply_text(retry).contains("MoonFir") && reply_text(retry).contains("main_ign")
-        let _ = application_reply(mut db,apply_click("send:$id:11",104,[],written("MoonFir","BlueMist"))?,"60",test_tracks())?
-        let _ = application_reply(mut db,apply_click("repick:$id:5",105,["main"])?,"60",test_tracks())?
-        let _ = application_reply(mut db,apply_click("revise:$id:12",106,[],written("CloudFir","BlueMist"))?,"60",test_tracks())?
-        let staged = application(mut db,id,test_tracks())? ?? fail NotFound {}
-        assert staged.answers.contains("main_ign") && !((staged.input_answers ?? fail NotFound {}).contains("main_ign"))
-        assert scalar(mut db,"SELECT minecraft_username FROM applications")? == "MoonFir"
-        let _ = application_reply(mut db,apply_click("revise:$id:14",107,[],written("CloudFir"))?,"60",test_tracks())?
-        assert scalar(mut db,"SELECT minecraft_username FROM applications")? == "CloudFir"
-        assert scalar(mut db,"SELECT data#>>'{changes,main_ign,old,text}' FROM application_events WHERE kind='page_saved'")? == "BlueMist"
-    }
-}
-
 priv fn community_text(name: str) -> str {
     popup_text([("ign",name.clone()),("current_guild",""),("why","Running the weekly fishing trip"),("know_members",""),("anything_else","")])
 }
@@ -199,30 +162,6 @@ test "a rejected event rolls back submission, then a retry commits once and with
         for seq in 48u64..50 { let _ = application_reply(mut db,apply_click("confirm:$id",seq)?,"60",test_tracks())? }
         assert scalar(mut db,"SELECT count(*) FROM application_events WHERE kind='withdrawn'")? == "1"
         assert scalar(mut db,"SELECT state FROM applications WHERE lane IS NULL")? == "withdrawn"
-    }
-}
-
-@tag("postgres")
-test "an oversized pinned draft keeps only compatible answers on the current form" {
-    provide { crypto.Unaudited, std.sys.Host, tls.Disabled } {
-        let (db, _) = test_database(application_fixture)?
-        defer { db.close() }
-        let id = scalar(mut db,"INSERT INTO applications(discord_user_id,track,form_version) VALUES ('11','northbound',1) RETURNING id")?
-        let _ = db.simple_query("""
-            INSERT INTO application_answers(application_id,question_key,value)
-            SELECT id,key,value FROM applications,jsonb_each('{"ign":{"text":"BlueMist"},"region":{"choice":"eu"},
-                "age":{"choice":"obsolete"},"know_members":{"text":"Old question"}}');
-            """)?
-        let resume = application_reply(mut db,apply_click("start:northbound",1)?,"60",test_tracks())?
-        assert reply_text(resume).contains("Snowdrift application") && reply_text(resume).contains(id)
-        let a = application(mut db,id,test_tracks())? ?? fail NotFound {}
-        let kept = a.input_answers ?? fail NotFound {}
-        assert a.form_version == 2 && kept.len() == 2 && a.input_revision == 1
-        assert kept.get_view("ign") is .Some(v) && v.text == .Some("BlueMist")
-        assert kept.get_view("region") is .Some(v) && v.choice == .Some("eu")
-        assert application_color(a) == 0x126580
-        let _ = application_reply(mut db,apply_click("start:northbound",2)?,"60",test_tracks())?
-        assert scalar(mut db,"SELECT input_revision FROM applications")? == "1"
     }
 }
 

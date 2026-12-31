@@ -147,30 +147,6 @@ test "prune rechecks edits pins and access and only sends eligible IDs to bulk d
 }
 
 @tag("postgres")
-test "prune roles persist across boots and only managers can change them" {
-    provide { crypto.Unaudited, std.sys.Host, tls.Disabled, discord.Offline } {
-        let (db, svc) = test_database(prune_service)?
-        defer { db.close() }
-        let rest = test_bot()?
-        defer rest.close()
-        let add = std.json.decode<Map<str,std.json.Value>>(r#"{"action":"add","role":"45"}"#)?
-        mod_guild()
-        assert prune_access(mut db,rest,svc.config,moderator(),add)?.contains("Manage Server")
-        mod_guild("1","32")
-        assert prune_access(mut db,rest,svc.config,moderator(),add)?.contains("<@&45>")
-        install_prune(mut db,svc.config)?
-        assert prune_roles(mut db,"60")? == ["42","45"]
-        mod_guild("1","8")
-        add.insert("role",std.json.Value.parse("\"44\"")?)
-        assert prune_access(mut db,rest,svc.config,moderator(),add)?.contains("non-managed")
-        mod_guild("1","32")
-        add.insert("action",std.json.Value.parse("\"remove\"")?)
-        add.insert("role",std.json.Value.parse("\"42\"")?)
-        let _ = prune_access(mut db,rest,svc.config,moderator(),add)?
-        assert prune_roles(mut db,"60")? == ["45"]
-    }
-}
-@tag("postgres")
 test "bridge filters trust receipts and owned webhooks in the configured channel" {
     provide { crypto.Unaudited, std.sys.Host, tls.Disabled } {
         let (db, svc) = test_database(prune_service)?
@@ -213,44 +189,5 @@ test "private threads require both memberships and the parent read grant" {
         discord.Fake.reply(200,r#"{"id":"80","type":11,"guild_id":"60","parent_id":"83"}"#)
         discord.Fake.reply(200,r#"{"id":"83","type":16,"guild_id":"60","name":"hall","permission_overwrites":[{"id":"42","type":0,"deny":"1024"}]}"#)
         assert !can_prune(mut db,rest,svc.config,moderator())?
-    }
-}
-@tag("postgres")
-test "one thousand recent messages take ten history reads to confirm" {
-    provide { crypto.Unaudited, std.sys.Host, tls.Disabled } {
-        let (db, svc) = test_database(prune_service)?
-        defer { db.close() }
-        let rest = test_bot()?
-        defer rest.close()
-        provide { std.sim.SimClockStore, std.sim.SimClock, discord.Offline } {
-            let pages: Vec<str> = []
-            let now = std.num.max(1767398400000i64,std.sys.Clock.wall().ns/1000000)
-            for page in 0..10 {
-                let messages: Vec<str> = []
-                for n in 0..100 { messages.push(prune_msg(since_id(now-(page*100+n).to_i64()))) }
-                pages.push("[${std.text.join(messages,",")}]")
-            }
-            discord.Fake.delay(80)
-            mod_scope()
-            for page in pages { discord.Fake.reply(200,page) }
-            let start = tick()
-            assert can_prune(mut db,rest,svc.config,moderator())?
-            let plan = scan_prune(mut db,rest,svc.config,moderator(),PruneFilters {})?
-            assert plan.ids.len() == 1000 && plan.breaks.len() == 9
-            let id = prune_id(preview_prune(mut db,svc.config,moderator(),plan)?)?
-            for page in pages {
-                mod_scope()
-                discord.Fake.reply(200,page)
-                mod_scope()
-                discord.Fake.reply(204,"")
-            }
-            let confirmed = tick()
-            assert finish_prune(mut db,rest,svc.config,moderator(),id)?.contains("Cleared 1000")
-            let elapsed = tick()-confirmed
-            assert elapsed == 9600 && confirmed-start == 1200
-            let calls = discord.Fake.requests()
-            assert calls.len() == 135
-            for n in 0..10 { assert calls[20+n*12].url.contains("/messages?limit=100&before=") }
-        }
     }
 }

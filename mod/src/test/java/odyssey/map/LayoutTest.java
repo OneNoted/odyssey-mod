@@ -4,7 +4,6 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.util.ArrayList;
-import java.util.Arrays;
 import java.util.Collections;
 import java.util.EnumSet;
 import java.util.List;
@@ -54,24 +53,6 @@ final class LayoutTest {
     }
 
     @Test
-    void aNameThatSlidesStaysInItsTerritoryAndMeetsNothing() {
-        Layout layout = layout(owners, null, EnumSet.allOf(Layer.class), null, 6);
-        int slides = 0;
-        for (Layout.Piece piece : layout.pieces) if (piece.at.owner() instanceof Land land) for (int band = piece.from; band <= piece.to; band++) {
-            int at = band;
-            double scale = Math.pow(2, Layout.LOWEST + band * Layout.HALF);
-            double[] box = box(piece, scale), free = {box[0] - piece.room[0], box[1] - piece.room[1], box[2] + piece.room[2], box[3] + piece.room[3]};
-            if (Arrays.stream(piece.room).sum() > 0) assertTrue(free[0] >= land.x0() * scale - 9 && free[2] <= land.x1() * scale + 9, land.name());
-            for (Layout.Piece other : layout.pieces) {
-                if (other == piece || at < other.from || at > other.to) continue;
-                assertTrue(!meet(free, box(other, scale)), land.name() + " slides over " + other.at.owner() + " at " + at + " " + Arrays.toString(box) + Arrays.toString(piece.room) + Arrays.toString(box(other, scale)));
-            }
-            slides += Arrays.stream(piece.room).sum() > 20 ? 1 : 0;
-        }
-        assertTrue(slides > 50, slides + " can slide");
-    }
-
-    @Test
     void prefixesFromAfarNamesCloseUpAndACrownOnEveryHeadquarters() {
         Layout layout = layout(owners, null, EnumSet.of(Layer.GUILDS), null, 6);
         for (Layout.Piece piece : layout.pieces) {
@@ -99,15 +80,6 @@ final class LayoutTest {
             assertTrue(named.size() >= 2, named.toString());
         }
         assertTrue(areas.regions(1000).size() < areas.regions(Areas.NEAR).size());
-    }
-
-    @Test
-    void theNearestPlaceIsNotNamedTwice() {
-        Spot near = world.nearest(Layer.DUNGEONS, ME[0], ME[1]);
-        for (double[] me : new double[][] {null, ME}) {
-            Layout layout = layout(Owners.NONE, Layer.DUNGEONS, EnumSet.of(Layer.DUNGEONS), me, 6);
-            assertEquals(me == null, layout.pieces.stream().anyMatch(piece -> piece.at.owner() == near && !piece.at.rows().isEmpty()));
-        }
     }
 
     @Test

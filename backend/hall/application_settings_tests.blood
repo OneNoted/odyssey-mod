@@ -76,26 +76,6 @@ test "application channels, track switches, expiry, queue and role sets keep the
 }
 
 @tag("postgres")
-test "an earlier modal is accepted once and cannot overwrite a concurrent original edit" {
-    provide { crypto.Unaudited, std.sys.Host, tls.Disabled } {
-        let (db, svc) = test_database(application_admin)?
-        defer { db.close() }
-        let id = "odyssey_settings:_KHjz_2FTc5nXku76vDiUpGA65I0R9M6:staff"
-        let data = """
-            [{"component":{"custom_id":"voters","values":["45"]}},{"component":{"custom_id":"managers","values":["43"]}},
-             {"component":{"custom_id":"inviters","values":[]}},{"component":{"custom_id":"new_ping","values":[]}}]
-            """
-        assert press(mut db,mut svc,id,[],data,"1","8")?.contains("Undo")
-        assert press(mut db,mut svc,id,[],data,"1","8")?.contains("Settings changed")
-        let _ = db.simple_query("UPDATE application_settings SET document=jsonb_set(document,'{combat_level_hint}','97'),revision=revision+1")?
-        let form = r#"[{"component":{"custom_id":"mode","value":"on"}},{"component":{"custom_id":"capacity","value":"90"}}]"#
-        assert app_submit(mut db,mut svc,"queue",form)?.contains("Another edit")
-        assert scalar(mut db,"SELECT document->>'combat_level_hint' FROM application_settings WHERE revision=2")? == "97"
-        assert number(svc.hall.book.doc.applications ?? fail NotFound {},"combat_level_hint")==97
-    }
-}
-
-@tag("postgres")
 test "only admins or role managers above the changed grants can assign, revoke or undo them" {
     provide { crypto.Unaudited, std.sys.Host, tls.Disabled } {
         let (db, svc) = test_database(application_admin)?

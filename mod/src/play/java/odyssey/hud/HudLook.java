@@ -17,8 +17,6 @@ public final class HudLook {
         throw new AssertionError(name + " is not shown");
     }
 
-    public static boolean snapping() { return view().dragging() && !view().guides().isEmpty(); }
-
     public static int percent(String name) {
         for (Element element : view().hud().elements) if (element.name.equals(name)) return view().place(element).percent();
         throw new AssertionError(name);

@@ -185,9 +185,9 @@ public final class LookupView implements Ui.View {
         Node field = parts.field("query", all == null ? "" : HINT, Icon.SEARCH, 60, query, "", right).fill();
         Node head = Node.row(trail.isEmpty() ? null : parts.key(Icon.BACK, "Back", false, this::escape), field).gap(5).fill();
         String none = all != null ? "Nothing found" : trouble.isEmpty() ? "Loading" : "Wynncraft can't be reached";
-        Node body = Node.row(Kit.framed(rail(parts).pad(3, 3))).gap(5);
+        Node body = Node.row(Kit.pane(rail(parts).pad(3, 3))).gap(5);
         if (shown < 0) body.with(Node.column(Node.words(none, theme.bare)).pad(4, 7).grow(1));
-        else body.with(Kit.framed(Node.column(grid).pad(4, 4).grow(1)), card.build(data, found[shown], (way, to) -> go(way, to, found[shown])));
+        else body.with(Kit.pane(Node.column(grid).pad(4, 4).grow(1)), card.build(data, found[shown], (way, to) -> go(way, to, found[shown])));
         return parts.page(head, body, null);
     }
 

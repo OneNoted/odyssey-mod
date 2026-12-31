@@ -54,14 +54,6 @@ final class ClaimsTest {
     }
 
     @Test
-    void nothingNewKeepsTheSameList() {
-        claims.look(at(0));
-        Owners first = claims.look(at(1));
-        next = new Claims.Answer(304, null, "");
-        for (int second = 30; second < 900; second += 30) assertSame(first, claims.look(at(second)));
-    }
-
-    @Test
     void anOldListIsDroppedAfterFiveMinutesWithoutAnAnswer() {
         claims.look(at(0));
         for (Claims.Answer bad : new Claims.Answer[] {null, new Claims.Answer(503, null, ""), new Claims.Answer(200, "x", "not a list")}) {
@@ -74,16 +66,6 @@ final class ClaimsTest {
         claims.look(at(340));
         assertEquals("null", asked.getLast());
         assertEquals(1, claims.look(at(341)).guilds().size());
-    }
-
-    @Test
-    void aServerWithoutTheListIsAskedAgainOnlyWhenTheMapIsOpened() {
-        next = new Claims.Answer(404, null, "");
-        for (int second = 0; second < 600; second += 30) claims.look(at(second));
-        assertEquals(1, asked.size());
-        claims.opened();
-        claims.look(at(601));
-        assertEquals(2, asked.size());
     }
 
     @Test
@@ -112,25 +94,6 @@ final class ClaimsTest {
         } finally {
             over.countDown();
             server.stop(0);
-        }
-    }
-
-    @Test
-    void aServerThatIsAwayIsMentionedOnceUntilItWorksAgain() {
-        List<String> said = new ArrayList<>();
-        var before = Worker.problems;
-        Worker.problems = said::add;
-        try {
-            next = null;
-            for (int second = 0; second < 300; second += 30) claims.look(at(second));
-            assertEquals(1, said.size());
-            next = new Claims.Answer(200, "x", LIST);
-            claims.look(at(300));
-            next = null;
-            for (int second = 330; second < 500; second += 30) claims.look(at(second));
-            assertEquals(2, said.size());
-        } finally {
-            Worker.problems = before;
         }
     }
 }

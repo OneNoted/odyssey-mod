@@ -9,12 +9,6 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 
 @Mixin(value = Stage.class, remap = false)
 abstract class StageMixin {
-    @Inject(method = {"draw", "upload"}, at = @At("HEAD"))
-    private void play$begin(CallbackInfo info) { Probe.begin(Probe.OURS); }
-
-    @Inject(method = {"draw", "upload"}, at = @At("RETURN"))
-    private void play$end(CallbackInfo info) { Probe.end(Probe.OURS); }
-
     @Inject(method = "paint", at = @At("HEAD"))
     private void play$paint(CallbackInfo info) { Probe.refuse("painting"); }
 

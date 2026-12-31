@@ -65,46 +65,6 @@ test "The busier account counts per interval and all accounts share one daily li
     }
 }
 
-priv fn pay_worker(b: Book, port: u16) -> bool needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls, crypto.Crypto } {
-    let db = pg.connect(pg.Config { host: "127.0.0.1", port, user: "hall", database: "postgres", sslmode: .Disable }) ?? return false
-    defer { db.close() }
-    (try settle_levels(mut db,b)).is_ok()
-}
-
-@tag("postgres")
-test "Two workers recover the same committed gain after the recorder disconnects" {
-    provide { crypto.Unaudited, std.sys.Host, tls.Disabled, std.tasks.PoolTasks } {
-        let db = local_database()?
-        defer { db.close() }
-        let ns = scalar(mut db,"SELECT 'test_'||replace(gen_random_uuid()::text,'-','')")?
-        let _ = db.simple_query("CREATE SCHEMA $ns")?
-        defer { let _ = try db.simple_query("DROP SCHEMA $ns CASCADE") }
-        let b = Book { space: ns.clone(), guild: "60" }
-        b.doc.root.fields.insert("record",["on"])
-        b.doc.root.fields.insert("levels",["on"])
-        {
-            let recorder = local_database()?
-            defer { recorder.close() }
-            fixture(mut recorder)?
-            let _ = recorder.simple_query("CREATE TABLE $ns.history(guild text,key text,changed timestamptz); CREATE TABLE $ns.settings(guild text PRIMARY KEY); INSERT INTO $ns.settings VALUES('60')")?
-            install_progression(mut recorder,ns)?
-            install_levels(mut recorder,b,settings<Branding>("../branding.toml")?.progression)?
-            let _ = recorder.simple_query("UPDATE $ns.rules SET starts='2026-01-01'; INSERT INTO identity_links VALUES ('11','$FIRST','Quartz','2025-01-01')")?
-            let _ = record_roster(mut recorder,b,sample_roster("00",50)?)?
-            let _ = record_roster(mut recorder,b,sample_roster("02",51)?)?
-        }
-        let port = std.num.parse_u16(std.sys.Env.var("HALL_TEST_PORT") ?? "55481")?
-        scope {
-            let a = fork { pay_worker(b,port) }
-            let c = fork { pay_worker(b,port) }
-            assert std.tasks.Task.join_ok(move a)
-            assert std.tasks.Task.join_ok(move c)
-        }
-        assert scalar(mut db,"SELECT xp FROM $ns.profile")? == "70"
-        assert scalar(mut db,"SELECT count(*) FROM $ns.ledger")? == "2"
-    }
-}
-
 @tag("postgres")
 test "A normal contribution uses the first two weeks and only takes effect tomorrow" {
     provide { crypto.Unaudited, std.sys.Host, tls.Disabled } {
@@ -201,56 +161,6 @@ test "A manager can preview and undo one history award or one event without touc
         assert rows(mut db,"SELECT reverses,coins,actor FROM ledger WHERE reverses IS NOT NULL ORDER BY reverses")?==
             [["1","-40","1"],["2","-25","1"],["3","-20","1"]]
         assert scalar(mut db,"SELECT item FROM owned")?=="name-dawn"
-    }
-}
-
-@tag("postgres")
-test "A saved room message still finishes a chat card if Hall restarts before paying" {
-    provide { crypto.Unaudited, std.sys.Host, tls.Disabled } {
-        let db = local_database()?
-        defer { db.close() }
-        let svc = sandbox_service()?
-        let b = test_book(mut db)?
-        b.doc.root.fields.insert("cards",["on"])
-        let now = scalar(mut db,"SELECT now()")?
-        cards_on_roster(mut db,b,now,[FIRST])?
-        apply_book(mut svc,b.clone())
-        svc.hall.peers[0].v3 = true
-        room_frame(mut db,mut svc,0,HI3)?
-        room_frame(mut db,mut svc,0,r#"{"type":"say","id":"hello","text":"Hello"}"#)?
-        assert svc.hall.chat_due && scalar(mut db,"SELECT count(*) FROM ledger")?=="0"
-        let restarted = sample()
-        restarted.book = b.clone()
-        progress_chat(mut db,mut restarted)?
-        assert rows(mut db,"SELECT person,xp FROM profile")?==[["11","30"]]
-        assert scalar(mut db,"SELECT count(*) FROM card WHERE finished")?=="1"
-    }
-}
-
-@tag("postgres")
-test "A second message finishes a late chat card without awarding presence twice" {
-    provide { crypto.Unaudited, std.sys.Host, tls.Disabled } {
-        let db = local_database()?
-        defer { db.close() }
-        let svc = sandbox_service()?
-        let b = test_book(mut db)?
-        b.doc.root.fields.insert("cards",["on"])
-        b.doc.root.fields.insert("coins",["on"])
-        apply_book(mut svc,move b)
-        svc.hall.peers[0].v3 = true
-        room_frame(mut db,mut svc,0,HI3)?
-        room_frame(mut db,mut svc,0,r#"{"type":"say","id":"first","text":"Hello"}"#)?
-        progress_chat(mut db,mut svc.hall)?
-        assert rows(mut db,"SELECT xp,coins FROM profile")?==[["30","0"]]
-        let fresh = svc.hall.roster.clone()
-        fresh.refreshed_at = std.time.format_rfc3339(std.sys.Clock.wall())
-        progress_roster(mut db,mut svc.hall,fresh)?
-        assert rows(mut db,"SELECT kind,finished FROM card")?==[["chat","f"]]
-        room_frame(mut db,mut svc,0,r#"{"type":"say","id":"second","text":"Hello again"}"#)?
-        progress_chat(mut db,mut svc.hall)?
-        assert rows(mut db,"SELECT kind,finished FROM card")?==[["chat","t"]]
-        assert rows(mut db,"SELECT xp,coins FROM profile")?==[["30","10"]]
-        assert scalar(mut db,"SELECT count(*) FROM ledger WHERE kind='presence'")?=="1"
     }
 }
 

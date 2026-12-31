@@ -1,7 +1,6 @@
 package odyssey.level;
 
 import static odyssey.ui.Color.alpha;
-import static odyssey.ui.Color.mix;
 
 import java.util.Locale;
 import java.util.function.Supplier;
@@ -17,7 +16,7 @@ import odyssey.ui.Ui;
 
 public final class LevelView implements Ui.View {
     private static final String ROW = "body ";
-    private static final int BODIES = 6;
+    private static final int BODIES = 6, NODE = 9, SPACE = 4;
     private final Supplier<Progress> source;
     private final Door door;
     private Progress shown;
@@ -50,23 +49,27 @@ public final class LevelView implements Ui.View {
         for (int tier = 0; tier < rows.length; tier++) Kit.open(ui, rows[tier], tier == chosen);
         Node list = Node.column();
         for (int tier = BODIES - 1; tier >= 0; tier--) list.with(rows[tier]);
-        Node rail = Node.stack().width(9);
-        Node climb = Kit.framed(Node.row(rail.paint(p -> climb(p, rail, rows)), list.fill()).gap(ui.roomy() ? 10 : 6).pad(6, 4).fill());
+        Node rail = Node.stack().width(NODE);
+        Node climb = Node.row(rail.paint(p -> climb(p, rail, rows)), list.fill()).gap(ui.roomy() ? 14 : 10).fill();
         return parts.page(null, Node.row(Node.column(side(ui, parts, chosen, mine)).center().width(ui.roomy() ? 270 : 180), climb).gap(ui.roomy() ? 20 : 10).center().grow(1), foot);
     }
 
     private void climb(Paint p, Node at, Node[] rows) {
         Theme t = p.theme;
-        int[] marks = new int[BODIES];
-        for (int tier = 0; tier < BODIES; tier++) marks[tier] = rows[tier].top() - at.top() + rows[tier].height() / 2;
-        int low = marks[0], high = marks[BODIES - 1], mine = Show.tier(shown.level()), next = Math.min(mine + 1, BODIES - 1);
-        double way = next == mine ? 0 : (shown.level() - first(mine) + shown.share()) / (first(next) - first(mine));
-        int here = marks[mine] + (int) Math.round((marks[next] - marks[mine]) * way);
-        p.box(2, high, 5, low - high).fill(t.track);
-        p.box(2, here, 5, low - here).fill(t.b, mix(t.a, 0xFF7A4DE8, .35));
-        p.box(2, here, 1, low - here).fill(alpha(Theme.WHITE, .25));
-        for (int tier = 0; tier < BODIES; tier++) p.box(0, marks[tier] - 4, 9, 9).fill(tier <= mine ? t.a : t.key).ring(t.contrast ? Theme.TEXT : tier <= mine ? t.b : t.line);
-        if (next != mine) p.box(0, here - 1, 9, 3).fill(Theme.WHITE);
+        int mine = Show.tier(shown.level());
+        for (int tier = 0; tier < BODIES; tier++) {
+            int y = rows[tier].top() - at.top() + rows[tier].height() / 2 - NODE / 2;
+            boolean done = tier <= mine;
+            p.box(1, y, NODE - 2, NODE).fill(done ? t.b : t.line);
+            p.box(0, y + 1, NODE, NODE - 2).fill(done ? t.b : t.line);
+            p.box(2, y + 2, NODE - 4, NODE - 4).fill(done ? Theme.WHITE : t.night);
+            if (tier == BODIES - 1) continue;
+            int low = y - SPACE, tall = low - (rows[tier + 1].top() - at.top() + rows[tier + 1].height() / 2 + NODE / 2 + 1 + SPACE);
+            double way = tier < mine ? 1 : tier > mine ? 0 : (shown.level() - first(mine) + shown.share()) / (first(tier + 1) - first(mine));
+            int full = (int) Math.round(tall * way);
+            p.box(2, low - tall, NODE - 4, tall).fill(t.contrast ? t.track : alpha(Theme.WHITE, .14));
+            p.box(2, low - full, NODE - 4, full).fill(t.b, t.a);
+        }
     }
 
     private Node side(Ui ui, Parts parts, int tier, int mine) {

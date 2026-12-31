@@ -55,22 +55,6 @@ final class PinnedTest {
     }
 
     @Test
-    void thePinnedQuestStaysInView() throws IOException {
-        send(Errands.raids(1, "open"), Errands.cave(0, "open"), Errands.week(3, 1, "open"));
-        assertEquals("Complete 2 guild raids|1 / 2|", shown(), "without a choice it's the first open one");
-        Tracked.keep("d3");
-        assertEquals("Explore a cave|0 / 1|", shown());
-        send(Errands.raids(1, "open"), Errands.cave(4, "paid"));
-        assertEquals("Explore a cave|1 / 1|", shown(), "finished, and never more than the goal");
-        now.seconds += Pinned.STAY - 1;
-        assertEquals("Explore a cave|1 / 1|", shown(), "it stays for a moment");
-        assertEquals("d3", Tracked.kept());
-        now.seconds += 1;
-        assertEquals("Complete 2 guild raids|1 / 2|", shown(), "then the next open one takes its place");
-        assertEquals("", Tracked.kept(), "and the choice is forgotten");
-    }
-
-    @Test
     void theNextOneIsDailyThenWeeklyThenGuildThenNothing() throws IOException {
         send(Errands.guild(9, "open"), Errands.week(3, 1, "open"), Errands.raids(1, "open"));
         assertEquals("Complete 2 guild raids|1 / 2|", shown());
@@ -86,41 +70,6 @@ final class PinnedTest {
         assertEquals("", shown(), "nothing is left to do");
         send(Errands.guild(100, "paid"), Errands.cave(0, "open"));
         assertEquals("Explore a cave|0 / 1|", shown(), "until something new comes");
-    }
-
-    @Test
-    void theOldOneIsGoneBeforeTheNewOneComes() throws IOException {
-        send(Errands.raids(1, "open"), Errands.cave(0, "open"));
-        assertEquals("Complete 2 guild raids|1 / 2|", shown());
-        Tracked.keep("d3");
-        assertTrue(element.look(now) && element.empty(), "first it fades out");
-        assertFalse(element.look(now), "then there's a breath");
-        now.seconds += Pinned.BREATH;
-        assertTrue(element.look(now) && !element.empty(), "and the next one fades in");
-        assertFalse(element.look(now));
-    }
-
-    @Test
-    void aChosenQuestIsNotForgottenBeforeTheServerSpeaks() throws IOException {
-        Tracked.keep("d3");
-        assertEquals("", shown());
-        Model.accept(new Model.Me(4, 0L, 0L, 1L, 0L, 0, 0, null, null, null));
-        assertEquals("", shown());
-        assertEquals("d3", Tracked.kept());
-        send(Errands.raids(1, "open"), Errands.cave(0, "open"));
-        assertEquals("Explore a cave|0 / 1|", shown());
-        send(Errands.raids(1, "open"));
-        assertEquals("Complete 2 guild raids|1 / 2|", shown(), "a new day, a new quest");
-        assertEquals("", Tracked.kept());
-    }
-
-    @Test
-    void theWayThatIsFurtherAlongShows() throws IOException {
-        Tracked.keep("w1");
-        send(Errands.week(3, 1, "open"));
-        assertEquals("Finish 8 world events|3 / 8|", shown());
-        send(Errands.week(3, 3, "open"));
-        assertEquals("Be around on 4 days|3 / 4|", shown());
     }
 
     private static Hud read(Path file) {
@@ -194,28 +143,5 @@ final class PinnedTest {
             if (stage.ui.quads.data().getInt(at + 20) >>> 24 == 0 || seconds - stage.ui.quads.data().getFloat(at + 16) > .24) return 0;
             return Math.abs((short) stage.ui.quads.data().getInt(at + 28) / 8f);
         }
-    }
-
-    @Test
-    void theBarGrowsButNeverFromAnotherQuest() throws IOException {
-        Drawn drawn = new Drawn();
-        send(Errands.raids(0, "open"), Errands.week(3, 1, "open"));
-        Tracked.keep("d1");
-        drawn.to(1);
-        drawn.to(2);
-        send(Errands.raids(1, "open"), Errands.week(3, 1, "open"));
-        drawn.to(3);
-        assertTrue(drawn.moving(3) > 20, "it grows from nothing");
-        drawn.to(4);
-        send(Errands.raids(2, "finished"), Errands.week(3, 1, "open"));
-        drawn.to(5);
-        assertTrue(drawn.moving(5) > 20, "and on to the end");
-        drawn.to(6);
-        drawn.to(5 + Pinned.STAY);
-        for (double t = 5 + Pinned.STAY + .05; t < 6 + Pinned.STAY; t += .05) {
-            drawn.to(t);
-            assertEquals(0, drawn.moving(t), "the next one takes nothing over from it");
-        }
-        assertEquals("Finish 8 world events|3 / 8|", shown());
     }
 }

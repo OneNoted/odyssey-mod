@@ -5,12 +5,13 @@ import static odyssey.ui.Color.mix;
 
 import java.util.List;
 import java.util.Locale;
+import java.util.Random;
 import java.util.function.Consumer;
 
 public final class Kit {
-    static final double COVER = .80, HAZE = .24;
+    static final double COVER = .80, GLASS = .60, HAZE = .24;
     public static final int MARGIN = 3, SIDE = 14, STRIP = 34, HEAD = MARGIN + STRIP;
-    private static final int LEAST = 432, LOWEST = 240, VIOLET = 0xFF7A4DE8, CLOUD = 0xFF9E5CDB;
+    private static final int LEAST = 432, LOWEST = 240, VIOLET = 0xFF7A4DE8, STAR = 0xFFC3CCF0, STARS = 440;
 
     private Kit() {}
 
@@ -23,32 +24,16 @@ public final class Kit {
         });
     }
 
-    static int bright(Theme t) {
-        int ground = mix(t.glow, t.dusk, COVER), out = 0xFF;
-        for (int shift = 16; shift >= 0; shift -= 8) out = out << 8 | Math.min(255, (int) Math.ceil((ground >> shift & 255) + HAZE * Math.max(t.a >> shift & 255, CLOUD >> shift & 255)));
-        return out;
-    }
-
     public static void ground(Paint p, int x, int y, int w, int h, boolean on) {
         Theme t = p.theme;
-        lit(p, x, y, w, h, on);
-        if (on && !t.contrast) rim(p, x, y, w, h, mix(t.line, t.corner, .45), t.b);
+        if (t.contrast) p.box(x, y, w, h).fill(on ? t.picked : t.touched).ring(Theme.TEXT);
+        else p.box(x, y, w, h).fill(on ? alpha(t.a, .27) : alpha(Theme.WHITE, .09));
     }
 
-    static void lit(Paint p, int x, int y, int w, int h, boolean on) {
-        Theme t = p.theme;
-        int fill = on ? t.picked : t.touched;
-        cut(p, x, y, w, h, mix(fill, Theme.WHITE, .05), fill);
-        if (t.contrast) rim(p, x, y, w, h, Theme.TEXT, Theme.TEXT);
-    }
-
-    public static Node open(Ui ui, Node row, boolean on) { return open(ui, row, on, true); }
-
-    public static Node open(Ui ui, Node row, boolean on, boolean framed) {
+    public static Node open(Ui ui, Node row, boolean on) {
         Consumer<Paint> above = row.paint;
         return row.paint(p -> {
-            if (framed && (on || ui.within(row))) ground(p, 0, 0, row.width(), row.height(), on);
-            else if (on || ui.within(row)) lit(p, 0, 0, row.width(), row.height(), on);
+            if (on || ui.within(row)) ground(p, 0, 0, row.width(), row.height(), on);
             if (above != null) above.accept(p);
         });
     }
@@ -65,68 +50,22 @@ public final class Kit {
 
     public static void plate(Paint p, int w, int h) { plate(p, 0, 0, w, h); }
 
-    public static void plate(Paint p, int x, int y, int w, int h) { plate(p, x, y, w, h, false); }
-
-    public static void plate(Paint p, int x, int y, int w, int h, boolean mine) {
+    public static void plate(Paint p, int x, int y, int w, int h) {
         Theme t = p.theme;
-        p.box(x, y + 1, w, h + 1).fill(alpha(0xFF000000, .38));
-        p.box(x - 1, y + 1, w + 2, h - 1).fill(alpha(0xFF000000, .30));
-        cut(p, x, y, w, h, mix(t.panelled, t.key, .38), t.panelled);
-        rim(p, x, y, w, h, mine ? mix(t.line, t.b, .4) : t.line, mine ? t.b : t.corner);
-        p.box(x + 2, y + 1, w - 4, 1).fill(alpha(Theme.WHITE, .10));
-        p.box(x + 2, y + h - 2, w - 4, 1).fill(alpha(0xFF000000, .28));
+        p.box(x - 1, y - 1, w + 2, h + 2).ring(alpha(0xFF000000, .5));
+        p.box(x, y, w, h).fill(alpha(t.panelled, t.contrast ? 1 : .94)).ring(t.line);
     }
 
-    private static void cut(Paint p, int x, int y, int w, int h, int top, int low) {
-        p.box(x + 1, y, w - 2, h).fill(top, low);
-        p.box(x, y + 1, 1, h - 2).fill(top, low);
-        p.box(x + w - 1, y + 1, 1, h - 2).fill(top, low);
-    }
-
-    private static void rim(Paint p, int x, int y, int w, int h, int edge, int lit) {
-        p.box(x + 1, y, w - 2, 1).fill(edge);
-        p.box(x + 1, y + h - 1, w - 2, 1).fill(mix(edge, p.theme.night, .3));
-        p.box(x, y + 1, 1, h - 2).fill(edge, mix(edge, p.theme.night, .3));
-        p.box(x + w - 1, y + 1, 1, h - 2).fill(edge, mix(edge, p.theme.night, .3));
-        for (int across : new int[] {x + 1, x + w - 4}) for (int down : new int[] {y, y + h - 1}) p.box(across, down, 3, 1).fill(down == y ? lit : mix(lit, edge, .55));
-        for (int across : new int[] {x, x + w - 1}) for (int down : new int[] {y + 1, y + h - 4}) p.box(across, down, 1, 3).fill(down == y + 1 ? lit : mix(lit, edge, .55));
-    }
-
-    public static Node card(Ui ui, Node row, boolean on) {
-        Consumer<Paint> above = row.paint;
-        return row.paint(p -> {
-            plate(p, row.width(), row.height());
-            if (on) ground(p, 0, 0, row.width(), row.height(), true);
-            else if (ui.within(row)) ground(p, 1, 1, row.width() - 2, row.height() - 2, false);
-            if (above != null) above.accept(p);
-        });
-    }
-
-    public static void strip(Paint p, int w, int h) {
-        Theme t = p.theme;
-        p.box(0, 0, w, h).fill(mix(t.panelled, t.key, .38), t.panelled);
-        if (t.contrast) p.box(0, 0, w, 1).fill(Theme.TEXT);
-    }
-
-    public static Node framed(Node node) { return framed(node, false); }
-
-    public static Node framed(Node node, boolean mine) {
+    public static Node pane(Node node) {
         Consumer<Paint> above = node.paint;
         return node.paint(p -> {
-            plate(p, 0, 0, node.width(), node.height(), mine);
+            Theme t = p.theme;
+            p.box(0, 0, node.width(), node.height()).fill(alpha(t.night, t.contrast ? 1 : .36)).ring(t.contrast ? Theme.TEXT : 0);
             if (above != null) above.accept(p);
         });
     }
 
-    public static void nook(Paint p, int x, int y, int size, int hue) { nook(p, x, y, size, size, hue); }
-
-    public static void nook(Paint p, int x, int y, int w, int h, int hue) {
-        Theme t = p.theme;
-        if (t.contrast) return;
-        int color = hue == 0 ? t.corner : hue;
-        cut(p, x, y, w, h, mix(t.panelled, t.night, .9), mix(t.panelled, t.night, .5));
-        p.box(x + 1, y + h / 3, w - 2, h - h / 3).fill(alpha(color, 0), alpha(color, .20));
-    }
+    public static void strip(Paint p, int w, int h) { p.box(0, 0, w, h).fill(p.theme.panelled).ring(p.theme.contrast ? Theme.TEXT : 0); }
 
     public static void cell(Paint p, int x, int y, int w) {
         Theme t = p.theme;
@@ -175,9 +114,9 @@ public final class Kit {
     public static void block(Paint p, int x, int y, int w, int h, int face, boolean hot, boolean down) {
         Theme t = p.theme;
         boolean bright = face != t.key;
-        int lit = hot && !bright ? mix(face, Theme.WHITE, .14) : face;
-        cut(p, x, y, w, h, hot && bright ? t.b : t.night, hot && bright ? t.b : t.night);
-        if (t.contrast) rim(p, x, y, w, h, Theme.TEXT, Theme.TEXT);
+        int lit = hot && !bright ? mix(face, Theme.WHITE, .14) : face, edge = t.contrast ? Theme.TEXT : hot && bright ? t.b : t.night;
+        p.box(x + 1, y, w - 2, h).fill(edge);
+        p.box(x, y + 1, w, h - 2).fill(edge);
         p.box(x + 1, y + 1, w - 2, h - 2).fill(down ? mix(lit, t.night, .25) : mix(lit, Theme.WHITE, .22));
         p.box(x + 1, y + (down ? 1 : 2), w - 2, down ? h - 2 : h - 3).fill(down ? mix(lit, t.night, .2) : lit, mix(lit, t.night, down ? .1 : .18));
         if (!down) p.box(x + 1, y + h - 3, w - 2, 2).fill(mix(lit, t.night, .5));
@@ -209,11 +148,13 @@ public final class Kit {
         int w = Math.max(LEAST, ui.wide()), h = Math.max(LOWEST, ui.high()), wide = w - 2 * MARGIN, tall = h - 2 * MARGIN;
         return Node.stack(kids).size(w, h).key("window").paint(p -> p.same("window", () -> {
             Theme t = p.theme;
-            double solid = t.contrast ? 1 : COVER;
-            p.clouded = !t.contrast && !p.plain();
-            p.back(MARGIN, MARGIN, wide, tall, 0).fill(alpha(t.dusk, solid), alpha(t.night, solid)).ring(t.glow, t.contrast ? 0 : alpha(t.a, HAZE));
+            p.clouded = !t.contrast && !p.plain() && ui.view().title().equals("Level");
+            double solid = t.contrast ? 1 : p.clouded ? COVER : GLASS;
+            p.back(MARGIN, MARGIN, wide, tall, 0).fill(alpha(t.dusk, solid), alpha(t.night, solid)).ring(p.clouded ? t.glow : alpha(t.glow, .3), p.clouded ? alpha(t.a, HAZE) : 0);
             p.box(MARGIN - 1, MARGIN - 1, wide + 2, tall + 2).ring(alpha(t.night, .85));
-            rim(p, MARGIN, MARGIN, wide, tall, t.line, t.corner);
+            p.box(MARGIN, MARGIN, wide, tall).ring(t.contrast ? Theme.TEXT : alpha(t.b, .28));
+            Random dice = new Random(STARS);
+            if (p.clouded) for (int i = 0; i < Math.min(600, wide * tall / STARS); i++) p.box(MARGIN + dice.nextInt(wide), MARGIN + dice.nextInt(tall), 1, 1).fill(alpha(STAR, .5 * Math.pow(dice.nextDouble(), 3)));
         }));
     }
 }

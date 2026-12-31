@@ -5,10 +5,8 @@ import java.nio.file.Path;
 import java.util.List;
 import java.util.stream.IntStream;
 import net.minecraft.client.gui.components.ChatComponent;
-import net.minecraft.client.multiplayer.ServerData;
 import net.minecraft.network.chat.Component;
 import odyssey.Brand;
-import odyssey.game.GuardRun;
 import odyssey.game.Health;
 import odyssey.game.Overhead;
 import odyssey.game.Rewards;
@@ -158,65 +156,5 @@ final class HudRun extends Script {
         tab("tool Done");
         press(ENTER, 10);
         check("Done closes it", () -> Client.shown() == null);
-    }
-
-    void rest() {
-        overhead();
-        Overhead.everywhere = false;
-        for (String name : List.of("play.wynncraft.com", "other.example.org")) {
-            GuardRun.address = new ServerData("Rest", name, ServerData.Type.OTHER);
-            for (int i = 0; i < 160; i++) {
-                int turn = i < 120 ? i * 6 : 0;
-                game.runOnClient(mc -> mc.player.setYRot(turn));
-                game.waitTick();
-            }
-            float clock = game.computeOnClient(mc -> Stage.hud().ui().now());
-            game.runOnClient(mc -> Probe.rest(true));
-            game.waitTicks(120);
-            game.runOnClient(mc -> Probe.rest(false));
-            check("the HUD is drawn on Wynncraft alone, now on " + name, () -> Stage.hud().ui().now() > clock == name.startsWith("play"));
-            say("rest %s: %.1f bytes a frame, %d frames".formatted(name, Probe.each(), Probe.rested));
-            check("a resting HUD allocates next to nothing", () -> Probe.each() < 64);
-        }
-        GuardRun.address = null;
-        Overhead.everywhere = true;
-    }
-
-    void clip() {
-        overhead();
-        beside();
-        game.waitTicks(200);
-        freeze();
-        int dot = game.computeOnClient(mc -> Stage.hud().ui().dot()), wide = game.computeOnClient(mc -> Stage.hud().ui().width()), high = game.computeOnClient(mc -> Stage.hud().ui().height());
-        roll(1.15);
-        double[] at = {wide / 2.0, high * .45};
-        input.setCursorPos(at[0], at[1]);
-        game.runOnClient(mc -> Overhead.arrange());
-        game.waitTicks(3);
-        roll(.5);
-        double[] list = middle(LIST), compass = middle("Compass");
-        sweep(at, list[0] * dot, list[1] * dot, .5);
-        roll(.2);
-        input.holdMouse(LEFT);
-        sweep(at, wide * .35, high * .5, .6);
-        sweep(at, compass[0] * dot, (compass[1] + 60) * dot, .6);
-        roll(.3);
-        check("dragging with a snap guide", HudLook::snapping);
-        sweep(at, wide - 60 * dot, high * .55, .6);
-        input.releaseMouse(LEFT);
-        roll(.5);
-        for (int i = 0; i < 2; i++) {
-            game.runOnClient(mc -> Stage.hud().ui().wheel(1));
-            roll(.25);
-        }
-        check("resized the shopping list", () -> HudLook.percent(LIST) != 100);
-        for (double hold : new double[] {.25, .25, .4}) {
-            control('z');
-            roll(hold);
-        }
-        press(ESCAPE, 1);
-        roll(.5);
-        check("back in play", () -> Client.shown() == null);
-        thaw();
     }
 }

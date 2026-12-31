@@ -142,7 +142,6 @@ public final class Paint {
         chart.frame((this.x + x) * dot, (this.y + y) * dot, w * dot, h * dot);
         add(id * 31 + ++order, Quads.CHART, x, y, w, h);
     }
-    public void solid() { clouded = false; }
     boolean marked() { return marked; }
 
     public void focus(int x, int y, int w, int h) {

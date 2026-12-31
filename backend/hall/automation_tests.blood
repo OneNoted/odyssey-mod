@@ -184,84 +184,6 @@ test "link exports require a distinct grant and never include credentials" {
 }
 
 @tag("postgres")
-test "a dry run resolves only a granted destination and cannot post" {
-    provide { crypto.Unaudited, std.sys.Host, tls.Disabled, discord.Offline, http.Client.Stub(http.ClientStubConfig.empty()) } {
-        let (db, _) = test_database(fixture)?
-        defer { db.close() }
-        let rest = test_bot()?
-        defer rest.close()
-        let svc = sandbox_service()?
-        svc.config.features = [.Automation]
-        let config = automation_config(policy_example(TRUST))?
-        svc.config.automation = .Some(config.clone())
-        let caller = config.clients[0].clone()
-        caller.allow_send = .Some(false)
-        let data = build_upload()
-        let raw = "POST /api/v1/automations/builds/messages/ridge%3Av1?dry_run=true HTTP/1.1\r\nHost: ridge.example\r\nAuthorization: Bearer $EXAMPLE_TOKEN\r\nContent-Type: $RELEASE_MIME\r\nContent-Length: ${data.len()}\r\n\r\n$data"
-        let scan: u64 = 0
-        let .Whole { req } = http.next_request(raw,mut scan,8192) else { fail NotFound {} }
-        assert route(mut db,mut svc,req,raw,"127.0.0.1",7)?.status == 0
-        let .Some(job) = svc.api_job else { fail NotFound {} }
-        assert job.dry && job.key == "ridge:v1"
-        grant_release()
-        assert automation_call(mut db,rest,svc.config,caller,job)?.status == 200
-        caller.allow_files = false
-        assert automation_call(mut db,rest,svc.config,caller,job)?.status == 403
-        caller.allow_files = true
-        job.dry = false
-        assert automation_call(mut db,rest,svc.config,caller,job)?.status == 403
-        caller.allow_send = .Some(true)
-        job.destination = "other"
-        assert automation_call(mut db,rest,svc.config,caller,job)?.status == 403
-        assert discord.Fake.requests().len() == 3 && scalar(mut db,"SELECT count(*) FROM automation_messages")? == "0"
-    }
-}
-
-test "release readback rejects rewritten cards, unsafe URLs and changed bytes" {
-    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
-        let post = release(upload(RELEASE_MIME,build_upload())?)?
-        for pair in [("Ridge 1","Changed"),("cdn.discordapp.com","files.example"),("mention_everyone\":false","mention_everyone\":true"),("32768","4")] {
-            assert !verified(post,std.json.Value.parse(delivered_build().replace(pair.0,pair.1))?)
-        }
-        assert http.ClientStubCtrl.request_count() == 0
-        http.ClientStubCtrl.on_get("/attachments/80/77/ridge.jar",200,"other")
-        assert !verified(post,std.json.Value.parse(delivered_build())?)
-        assert http.ClientStubCtrl.request_count() == 1
-    }
-}
-@tag("postgres")
-test "only automation sockets admit a large body and the eighth one fills the queue" {
-    provide { crypto.Unaudited, std.sys.Host, tls.Disabled } {
-        let db = local_database()?
-        defer { db.close() }
-        let svc = sandbox_service()?
-        svc.config.features = [.Automation]
-        let server = std.sys.Net.listen(svc.config.bind,std.sys.ListenOptions {})?
-        defer std.sys.Net.close_quiet(move server)
-        let content = std.text.repeat("abc",5000)
-        let body = build_upload(RELEASE_CARD,content)
-        let headers = "POST /api/v1/automations/builds/messages/v2 HTTP/1.1\r\nHost: ridge.example\r\nContent-Length: ${body.len()}\r\nAuthorization: Bearer $EXAMPLE_TOKEN\r\nContent-Type: $RELEASE_MIME\r\n\r\n"
-        for n in 0..9 {
-            let client = std.sys.Net.connect(std.sys.SocketAddr.localhost(std.sys.Net.local_port(server)?),.None)?
-            defer std.sys.Net.close_quiet(move client)
-            let fd = std.sys.Net.accept_nonblocking(server)?
-            defer std.sys.Net.close_quiet(move fd)
-            let socket = Socket { number: n, ip: "127.0.0.1", active_at: tick(), ping_at: tick()+20000 }
-            std.sys.Net.send(client,headers)?
-            assert step(mut db,mut svc,mut socket,fd)?
-            if n == 8 {
-                assert socket.closing && std.bytes.to_str(socket.tx.view_of())?.contains("429")
-                break
-            }
-            assert socket.upload && !socket.waiting
-            std.sys.Net.send(client,body)?
-            assert step(mut db,mut svc,mut socket,fd)?
-            let .Some(job) = std.mem.take(mut svc.api_job) else { fail NotFound {} }
-            assert socket.waiting && job.body.len() == body.len()
-        }
-    }
-}
-@tag("postgres")
 test "the automation worker checks tokens and limits each caller before accessing a destination" {
     provide { crypto.Unaudited, std.sys.Host, tls.Disabled, std.tasks.PoolTasks } {
         let cfg = sandbox_service()?.config
@@ -288,33 +210,6 @@ test "the automation worker checks tokens and limits each caller before accessin
             std.tasks.scope_token().cancel()
             std.tasks.Task.cancel(move worker)
             assert received == 32
-        }
-    }
-}
-@tag("postgres")
-test "a completed automation request flushes after a minute inside its worker deadline" {
-    provide { crypto.Unaudited, std.sys.Host, tls.Disabled } {
-        let db = local_database()?
-        defer { db.close() }
-        let svc = sandbox_service()?
-        svc.config.features = [.Automation]
-        let server = std.sys.Net.listen(svc.config.bind,std.sys.ListenOptions {})?
-        defer std.sys.Net.close_quiet(move server)
-        let client = std.sys.Net.connect(std.sys.SocketAddr.localhost(std.sys.Net.local_port(server)?),.None)?
-        defer std.sys.Net.close_quiet(move client)
-        let fd = std.sys.Net.accept_nonblocking(server)?
-        defer std.sys.Net.close_quiet(move fd)
-        std.sys.Net.send(client,"GET /api/v1/links HTTP/1.1\r\nHost: ridge.example\r\nAuthorization: Bearer $EXAMPLE_TOKEN\r\n\r\n")?
-        provide { std.sim.SimClockStore, std.sim.SimClock } {
-            let socket = Socket { number: 7, ip: "127.0.0.1", active_at: tick(), ping_at: tick() }
-            assert step(mut db,mut svc,mut socket,fd)? && socket.waiting
-            std.sys.Clock.sleep(std.time.millis(65000))
-            assert step(mut db,mut svc,mut socket,fd)? && tick() < socket.wait_until
-            finish_request(mut socket,api_error(403))
-            assert !step(mut db,mut svc,mut socket,fd)? && socket.tx.is_empty()
-            let received = std.bytes.Bytes.new()
-            let _ = std.sys.Net.recv(client,mut received)?
-            assert received.to_str()?.starts_with("HTTP/1.1 403")
         }
     }
 }

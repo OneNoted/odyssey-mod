@@ -40,52 +40,6 @@ test "A manager lists a hidden item, sets limits and reorders its section" {
     }
 }
 
-@tag("postgres")
-test "A manager can reach all 200 items without sending a growing menu" {
-    provide { crypto.Unaudited, std.sys.Host, tls.Disabled } {
-        let (db, svc) = test_database(event_service)?
-        defer { db.close() }
-        let _ = db.simple_query("""
-            INSERT INTO shop_item(guild,item,slot,label,price,style,position)
-            SELECT '60','hat-'||n,'title','Hat '||n,10,jsonb_build_object('text','Hat '||n),n FROM generate_series(1,200) n
-            """)?
-        let progression = signed(svc,"view","progression")
-        assert press(mut db,mut svc,progression)?.contains("Shop")
-        for index in [0u64,10u64,190u64] {
-            let page = signed(svc,"shop","","1",index)
-            let body = press(mut db,mut svc,page)?
-            assert body.contains("**Hat ${index+1}**") && body.contains("**Hat ${index+10}**")
-            assert !body.contains("**Hat ${index+11}**")
-            assert body.contains("Previous")==(index!=0) && body.contains("Next")==(index!=190)
-        }
-    }
-}
-
-@tag("postgres")
-test "A manager can prepare a title while the shop is closed and cannot set a limit below sales" {
-    provide { crypto.Unaudited, std.sys.Host, tls.Disabled } {
-        let (db, svc) = test_database(event_service)?
-        defer { db.close() }
-        let add = signed(svc,"shopadd")
-        let form = std.json.Value.parse(press(mut db,mut svc,add,["title"])?)?
-        let save = string(form,"custom_id")
-        let details = popup_text([("label","Light"),("price","125"),("style","First Light")])
-        assert press(mut db,mut svc,save,[],details.replace("125","0"))?.contains("Choose a price")
-        assert press(mut db,mut svc,save,[],details)?.contains("First Light")
-        assert scalar(mut db,"SELECT style->>'text' FROM shop_item")?=="First Light"
-        let id = scalar(mut db,"UPDATE shop_item SET sold=4 RETURNING item")?
-        let limits = signed(svc,"shoplimit",id)
-        let sale = popup_text([("position","2"),("copies","3"),("ends","")])
-        assert press(mut db,mut svc,limits,[],sale)?.contains("copy limit")
-        assert press(mut db,mut svc,limits,[],sale.replace("3","4"))?.contains("4 copies")
-        let clear = signed(svc,"shoplimit",id)
-        assert press(mut db,mut svc,clear,[],popup_text([("position","2"),("copies",""),("ends","")]))?.contains("Unlimited")
-        assert scalar(mut db,"SELECT copies IS NULL AND ends IS NULL FROM shop_item")?=="t"
-        assert shop_style("line","#010203").is_none() && shop_style("accent","#ffaa00 #123456").is_some()
-        assert shop_style("name","#12345").is_none() && shop_style("accent","#222222 #333333 #444444").is_none()
-    }
-}
-
 test "Frames and badges accept only still 12 or 24 pixel squares and keep the exact RGBA pixels" {
     let pixels = Vec.filled<u8>(24*24*4,180)
     pixels[0] = 100

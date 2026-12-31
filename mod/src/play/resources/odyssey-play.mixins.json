@@ -14,8 +14,6 @@
     "ClaimsMixin",
     "GameNarratorMixin",
     "GpuMixin",
-    "OverheadMixin",
-    "PainterMixin",
     "PortraitsMixin",
     "ProfileMixin",
     "ReleaseMixin",

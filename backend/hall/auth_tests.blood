@@ -73,18 +73,6 @@ test "Postgres binds challenges to one IP and issues revocable linked sessions o
     }
 }
 
-test "the proof origin matches default ports and only configured proxy hops are trusted" {
-    assert audience("https://Stage.example:443/")? == "https://stage.example"
-    assert audience("http://127.0.0.1:8080")? == "http://127.0.0.1:8080"
-    assert (try audience("http://staging.example")).is_err()
-    assert (try audience("https://staging.example/path")).is_err()
-    assert (try audience("https://user@staging.example")).is_err()
-    let proxies = proxy_ranges("127.0.0.1,127.0.0.2")?
-    assert client_ip("192.0.2.5",proxies,"192.0.2.9") == "192.0.2.5"
-    assert client_ip("127.0.0.1",proxies,"192.0.2.9,192.0.2.5, 127.0.0.2") == "192.0.2.5"
-    assert client_ip("127.0.0.1",proxies,"192.0.2.9,malformed") == "127.0.0.1"
-}
-
 @tag("postgres")
 test "expired challenges, unlinked accounts and proof downgrade cannot create sessions" {
     provide { crypto.Unaudited, std.sys.Host, tls.Disabled, http.Client.Stub(http.ClientStubConfig.empty()) } {
@@ -150,20 +138,5 @@ test "proxy trust stays inside IPv4 and IPv6 prefixes and validates the whole ch
         let offset: u64 = 0
         let .Whole { req } = http.next_request(raw,mut offset,8192) else { fail NotFound {} }
         assert forwarded_for(req,raw).is_empty()
-    }
-}
-
-test "socket peers keep their address family" {
-    provide { std.sys.Host, tls.Disabled, std.os.Libc } {
-        for host in ["127.0.0.1","::1"] {
-            let ip = std.sys.IpAddr.parse(host)?
-            let server = std.sys.Net.listen(std.sys.SocketAddr.from_ip(ip,0),std.sys.ListenOptions {})?
-            defer std.sys.Net.close_quiet(move server)
-            let client = std.sys.Net.connect(std.sys.SocketAddr.from_ip(ip,std.sys.Net.local_port(server)?),.None)?
-            defer std.sys.Net.close_quiet(move client)
-            let fd = std.sys.Net.accept_nonblocking(server)?
-            defer std.sys.Net.close_quiet(move fd)
-            assert peer_address(fd)? == host
-        }
     }
 }

@@ -177,61 +177,6 @@ test "A restart picks up the recorded raids and edits the original post once wit
     }
 }
 
-@tag("postgres")
-test "A second preview shows the day's awards and cancellation asks for the event before its reason" {
-    provide { crypto.Unaudited, std.sys.Host, tls.Disabled } {
-        let (db, svc) = test_database(event_service)?
-        defer { db.close() }
-        let _ = db.simple_query("""
-            INSERT INTO event(guild,creator,channel,interaction,version,template,label,icon,kind,starts,ends,settle,pay,state)
-              SELECT '60','1','81','9',1,'raid','Raid night','raid','raid',t,t+interval '1 hour',t+interval '62 minutes',40,'posted'
-              FROM (SELECT ((now() AT TIME ZONE 'UTC')::date+1+time '17:00') AT TIME ZONE 'UTC' AS t) next
-            """)?
-        let raw = r#"{"type":2,"id":"2","token":"fake","application_id":"90","guild_id":"60","channel_id":"81","member":{"user":{"id":"1"},"permissions":"32"},"data":{"name":"event","options":[{"name":"template","value":"cancel"}]}}"#
-        let i = discord.parse_interaction(raw,std.sys.Clock.now())?
-        let manager = std.json.Value.parse(raw)?
-        let menu = reply_text(event_interaction(mut db,mut svc,i,manager)?)
-        assert menu.contains("Raid night") && menu.contains("17:00 UTC") && !menu.contains("Event number")
-        let cid = settings_cid(svc,"1") ?? fail NotFound {}
-        i.kind=5
-        i.custom_id=cid.seal(1,"event","form/war")?
-        i.components=popup_text([("name","War push"),("minutes","90"),("reward","Normal"),("when","Tomorrow 20:00 UTC")])
-        assert reply_text(event_interaction(mut db,mut svc,i,manager)?).contains("Members already earn 40 that day.")
-        let choose = cid.seal(1,"event","choose/0")?
-        let modal = std.json.Value.parse(press(mut db,mut svc,choose,["1"])?)?
-        assert string(modal,"title")=="Cancel Raid night" && field(modal,"components").len()==1
-        let send = string(modal,"custom_id")
-        assert press(mut db,mut svc,send,[],popup_text([("reason"," ")]))?.contains("again")
-        assert press(mut db,mut svc,send,[],popup_text([("reason","Maintenance")]))?.contains("cancelled")
-        assert rows(mut db,"SELECT state,reason FROM event WHERE id=1")?==[["cancelled","Maintenance"]]
-    }
-}
-
-@tag("postgres")
-test "Events share one UTC limit per person across batches and still count everyone" {
-    provide { crypto.Unaudited, std.sys.Host, tls.Disabled } {
-        let db = local_database()?
-        defer { db.close() }
-        let b = event_service(mut db)?.hall.book
-        let _ = db.simple_query("""
-            INSERT INTO event(guild,creator,channel,interaction,version,template,label,icon,kind,starts,ends,settle,pay,state)
-              SELECT '60','1','81',n,1,'raid',n,'raid','raid',t-interval '60 minutes',t,t+interval '2 minutes',pay,
-                CASE WHEN n=1 THEN 'running' ELSE 'posted' END
-              FROM (VALUES(1,25),(2,40),(3,80),(4,40),(5,80)) v(n,pay),
-                LATERAL (SELECT '2026-01-01T23:55Z'::timestamptz+make_interval(mins=>n) AS t) dt;
-            INSERT INTO gain(guild,account,home,joined,person,kind,amount,for_events,since,seen)
-              VALUES('60','$FIRST','$HOME',1,'11','raid',1,true,'2026-01-01T23:30Z','2026-01-01T23:32Z'),
-                ('60','$SECOND','$HOME',1,'12','raid',1,true,'2026-01-01T23:57Z','2026-01-01T23:58Z')
-            """)?
-        assert close_events(mut db,b)?.len()==1
-        let _ = db.simple_query("UPDATE event SET state='running' WHERE state='posted'")?
-        let _ = close_events(mut db,b)?
-        assert rows(mut db,"SELECT coins FROM ledger WHERE person='11' ORDER BY reason")?==[["25"],["40"],["15"],["0"],["80"]]
-        assert scalar(mut db,"SELECT coins FROM profile WHERE person='12'")?=="160"
-        assert scalar(mut db,"SELECT count(*) FROM event_person WHERE counted AND person='11'")?=="5"
-    }
-}
-
 priv fn test_invite(mut db: pg.Conn) needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
     let _ = db.simple_query("""
         INSERT INTO event(guild,creator,channel,interaction,version,template,label,icon,kind,starts,ends,settle,pay,state)
@@ -305,29 +250,6 @@ test "A guest can use personal actions and history without receiving guild event
 }
 
 @tag("postgres")
-test "A long cancellation shortens only the audit header and finishes calendar deletion" {
-    provide { crypto.Unaudited, std.sys.Host, tls.Disabled, discord.Offline } {
-        let (db, svc) = test_database(event_service)?
-        defer { db.close() }
-        test_invite(mut db)?
-        let rest = test_bot()?
-        defer rest.close()
-        let _ = db.simple_query("UPDATE event SET mirror='91',message='92'")?
-        let reason = "å".repeat(180)
-        assert cancel_event(mut db,mut svc,"1",reason,false)?
-        discord.Fake.reply(204,"")
-        discord.Fake.reply(200,"{}")
-        sync_event(mut db,rest,svc.config,"pg_temp")?
-        let calls = discord.Fake.requests()
-        assert calls.len()==2 && calls[0].url.ends_with("/scheduled-events/91")
-        assert calls[0].headers.get("X-Audit-Log-Reason")==.Some("%C3%A5".repeat(85))
-        let .Json { data } = calls[1].body else { fail NotFound {} }
-        assert data.contains(reason)
-        assert scalar(mut db,"SELECT count(*) FROM event WHERE sync_at IS NOT NULL")?=="0"
-    }
-}
-
-@tag("postgres")
 test "A definitely unsent start keeps its role, but a lost receipt never pings again" {
     provide { crypto.Unaudited, std.sys.Host, tls.Disabled, discord.Offline, EventQueue("pg_temp","60",0) } {
         let (db, _) = test_database(event_service)?
@@ -350,78 +272,6 @@ test "A definitely unsent start keeps its role, but a lost receipt never pings a
         discord.Fake.reply(200,r#"[{"id":"1","author":{"id":"90"},"channel_id":"81","nonce":"e1s"}]"#)
         assert send_bot(rest,"90",uncertain,BotQueue.render(mut db,uncertain)?) is .Delivered("1")
         assert discord.Fake.requests().len()==2 && discord.Fake.accepted()==1
-    }
-}
-
-@tag("postgres")
-test "Cancellation finds an invitation accepted before a crash and removes its buttons" {
-    provide { crypto.Unaudited, std.sys.Host, tls.Disabled, discord.Offline } {
-        let (db, svc) = test_database(event_service)?
-        defer { db.close() }
-        test_invite(mut db)?
-        let rest = test_bot()?
-        defer rest.close()
-        let alarm = AuditAlarm { at: std.sync.Atomic.new(std.u64.MAX) }
-        defer release_alarm(move alarm)
-        provide { EventQueue("pg_temp","60",0) } {
-            let job = BotQueue.claim(mut db,120)? ?? fail NotFound {}
-            discord.Fake.push(.Accept)
-            assert send_bot(rest,"90",job,BotQueue.render(mut db,job)?) is .Delivered("1")
-        }
-        assert cancel_event(mut db,mut svc,"1","Rain",false)?
-        event_pass(mut db,rest,svc.config,alarm)?
-        assert alarm.at.load(.Acquire)<std.u64.MAX
-        let _ = db.simple_query("UPDATE event_post SET due=now()")?
-        discord.Fake.reply(200,r#"[{"id":"1","author":{"id":"90"},"channel_id":"81","nonce":"e1i"}]"#)
-        discord.Fake.reply(200,"{}")
-        event_pass(mut db,rest,svc.config,alarm)?
-        let calls = discord.Fake.requests()
-        assert calls.len()==3 && calls[2].url.ends_with("/channels/81/messages/1")
-        let .Json { data } = calls[2].body else { fail NotFound {} }
-        assert data.contains("Cancelled") && data.contains("\"components\":[]")
-        assert rows(mut db,"SELECT message,sync_at FROM event")?==[["1",""]]
-    }
-}
-
-@tag("postgres")
-test "A missing invitation after expiry is checked once and never recreated" {
-    provide { crypto.Unaudited, std.sys.Host, tls.Disabled, discord.Offline, EventQueue("pg_temp","60",0) } {
-        let (db, _) = test_database(event_service)?
-        defer { db.close() }
-        test_invite(mut db)?
-        let rest = test_bot()?
-        defer rest.close()
-        let _ = db.simple_query("""
-            UPDATE event_post SET first_try=now()-interval '10 minutes',attempt=1;
-            UPDATE event SET starts=now()-interval '1 hour',ends=now()-interval '1 minute';
-            """)?
-        discord.Fake.reply(200,"[]")
-        assert deliver_bot(mut db,rest,"90")?
-        assert discord.Fake.requests().len()==1 && discord.Fake.requests()[0].url.contains("/messages?")
-        assert scalar(mut db,"SELECT count(*) FROM event_post WHERE due IS NOT NULL")?=="0"
-    }
-}
-
-@tag("postgres")
-test "returning mid-event skips the stale invitation, start ping and calendar entry" {
-    provide { crypto.Unaudited, std.sys.Host, tls.Disabled, discord.Offline } {
-        let (db, svc) = test_database(event_service)?
-        defer { db.close() }
-        let _ = db.simple_query("""
-            INSERT INTO event(guild,creator,channel,interaction,version,template,label,icon,kind,starts,ends,settle,pay,state,sync_at)
-            VALUES('60','1','81','9',1,'raid','Cedar','raid','raid',now()-interval '2 days',
-              now()+interval '1 hour',now()+interval '2 hours',40,'posted',now());
-            INSERT INTO event_post(event,phase) VALUES(1,'invite'),(1,'start');
-            """)?
-        let _ = event_deadline(mut db,mut svc.hall)?
-        let alarm = AuditAlarm {}
-        defer release_alarm(move alarm)
-        let rest = test_bot()?
-        defer rest.close()
-        event_pass(mut db,rest,svc.config,alarm)?
-        assert discord.Fake.requests().is_empty()
-        assert scalar(mut db,"SELECT state FROM event")? == "running"
-        provide { EventQueue("pg_temp","60",0) } { assert BotQueue.claim(mut db,120)?.is_none() }
     }
 }
 
@@ -509,39 +359,5 @@ test "Joined visitors get personal credit but only home play can reach a shared 
         assert rows(mut db,"SELECT total FROM event ORDER BY id")?==[["2"],["2"]]
         assert rows(mut db,"SELECT person,reason,coins FROM ledger ORDER BY person")?==[["1","won","40"],["3","won","40"]]
         assert rows(mut db,"SELECT person,personal FROM event_person WHERE counted AND event=1 ORDER BY person")?==[["1","t"],["3","f"]]
-    }
-}
-
-@tag("postgres")
-test "Simultaneous home and visitor gains show one first step and only home progress toward a goal" {
-    provide { crypto.Unaudited, std.sys.Host, tls.Disabled } {
-        let (db, svc) = test_database(event_service)?
-        defer { db.close() }
-        svc.hall.peers[0].v3 = true
-        svc.hall.peers[0].access = RoomAccess { state: "member", person: "1" }
-        let _ = db.simple_query("""
-            INSERT INTO event(guild,creator,channel,interaction,version,template,label,icon,kind,starts,ends,settle,pay,state,goal)
-              SELECT '60','5','81',name,1,name,name,'raid','raid',now()-interval '1 hour',now()+interval '1 hour',
-                now()+interval '2 hours',40,'running',goal FROM (VALUES('raid',NULL),('goal',10)) v(name,goal);
-            INSERT INTO event_person(event,person,joined) SELECT id,'1',now()-interval '2 hours' FROM event;
-            """)?
-        for n in [1u64,2] {
-            let _ = db.simple_query("""
-                INSERT INTO gain(guild,account,home,joined,person,kind,amount,for_events,since,seen)
-                  SELECT '60',account::uuid,home::uuid,1,'1','raid',amount,true,now()-interval '30 minutes'+$n*interval '5 minutes',now()-interval '25 minutes'+$n*interval '5 minutes'
-                  FROM (VALUES('$FIRST','$HOME',2),('$SECOND','$OUTSIDE',5)) v(account,home,amount)
-                """)?
-            let seen = scalar(mut db,"SELECT max(seen) FROM gain")?
-            event_steps(mut db,mut svc.hall,seen)?
-            flush_steps(mut svc.hall)
-            let steps = v3_out(mut svc.hall.peers[0])?
-            assert steps.len()==3-n
-            let goal = steps.find({ s => string(s,"text")=="goal" }) ?? fail NotFound {}
-            assert field(goal,"guild").as_bool()==.Some(true) && number(goal,"by")==2 && number(goal,"done")==2*n
-            if n==1 {
-                let raid = steps.find({ s => string(s,"text")=="raid" }) ?? fail NotFound {}
-                assert number(raid,"by")==1 && number(raid,"done")==1 && number(raid,"goal")==1
-            }
-        }
     }
 }

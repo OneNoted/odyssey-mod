@@ -256,10 +256,6 @@ public final class Quads {
     public int flags(int quad) { return data.getInt(quad * BYTES + FLAGS); }
     public int unit(int quad, int dot) { return (flags(quad) >> 23 & 31) == 0 ? dot : flags(quad) >> 23 & 31; }
     public int color(int quad, int slot) { return data.getInt(quad * BYTES + FILL + slot * 4); }
-    public boolean rises(int quad, float now) {
-        int curve = data.getInt(quad * BYTES + CURVE);
-        return visible(quad) && (curve >>> 16 & 255) < 255 && now - data.getFloat(quad * BYTES + START) < (curve >>> 4 & 0xFFF) / 1000f;
-    }
     public boolean visible(int quad) { return data.getInt(quad * BYTES + CURVE) >>> 24 > 0; }
     public float factor(int quad) { return (short) data.getInt(quad * BYTES + EXTRA) / 16384f; }
     public int left(int quad) { return (short) data.getInt(quad * BYTES + AT); }

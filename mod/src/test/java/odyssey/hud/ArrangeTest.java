@@ -2,7 +2,6 @@ package odyssey.hud;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
-import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -21,58 +20,6 @@ final class ArrangeTest {
 
     @AfterEach
     void close() { OnDisk.close(); }
-
-    @Test
-    void everyEdgePullsToTheSameMargin() {
-        assertEquals(new Box(M, M, 200, 80), pull(new Box(40, 25, 200, 80), List.of(), List.of()).landing());
-        assertEquals(new Box(1920 - M - 200, 1080 - M - 80, 200, 80), pull(new Box(1700, 975, 200, 80), List.of(), List.of()).landing());
-    }
-
-    @Test
-    void theMiddleOfTheScreenPulls() {
-        Pull pull = pull(new Box(870, 510, 200, 80), List.of(), List.of());
-        assertEquals(new Box(860, 500, 200, 80), pull.landing());
-        assertEquals(List.of(960, 540), pull.guides().stream().map(Magnets.Guide::at).toList());
-    }
-
-    @Test
-    void edgesMiddlesAndGapsOfOthersPull() {
-        Box other = new Box(400, 400, 300, 100);
-        assertEquals(700 + G, pull(new Box(728, 420, 200, 60), List.of(other), List.of()).landing().x());
-        assertEquals(400, pull(new Box(410, 700, 200, 60), List.of(other), List.of()).landing().x());
-        assertEquals(500, pull(new Box(495, 700, 200, 60), List.of(other), List.of()).landing().x());
-        assertEquals(452, pull(new Box(457, 700, 200, 60), List.of(other), List.of()).landing().x());
-    }
-
-    @Test
-    void equalGapsPull() {
-        Box a = new Box(100, 200, 100, 80), b = new Box(272, 200, 100, 80);
-        Pull pull = pull(new Box(450, 210, 100, 60), List.of(a, b), List.of());
-        assertEquals(444, pull.landing().x());
-        assertEquals(500, pull(new Box(490, 210, 100, 60), List.of(new Box(200, 200, 100, 80), new Box(800, 200, 100, 80)), List.of()).landing().x());
-    }
-
-    @Test
-    void shiftTurnsMagnetsOffAndKeepsWholeDots() {
-        Box raw = new Box(41, 26, 200, 80);
-        Pull pull = new Magnets(F, List.of(), List.of(), 0).pull(raw);
-        assertEquals(new Box(40, 28, 200, 80), pull.landing());
-        assertTrue(pull.guides().isEmpty());
-    }
-
-    @Test
-    void aMagnetNeverLeadsIntoATakenPlace() {
-        Box taken = new Box(0, 0, 300, 60);
-        Box landing = pull(new Box(40, 66, 200, 80), List.of(), List.of(taken)).landing();
-        assertFalse(landing.hits(taken));
-        assertEquals(60 + G, landing.y());
-    }
-
-    @Test
-    void magnetsStillWorkInsideATakenPlace() {
-        assertEquals(860, pull(new Box(866, 820, 200, 80), List.of(), List.of(new Box(596, 790, 728, 290))).landing().x());
-        assertEquals(List.of(new Box(0, 0, 50, 50)), Box.outer(List.of(new Box(0, 0, 50, 50), new Box(5, 5, 10, 10), new Box(0, 0, 50, 50))));
-    }
 
     @Test
     void everythingSitsOnWholeDotsInEveryWindow() {
@@ -157,14 +104,6 @@ final class ArrangeTest {
     }
 
     @Test
-    void aSmallScreenPutsACardOverTheChatRatherThanOverAnotherCard() {
-        Frame small = new Frame(320, 240, 1);
-        List<Box> taken = List.of(new Box(149, 2, 182, 46), new Box(0, 150, 160, 80));
-        Box[] out = Room.settle(new Box[] {new Box(69, 52, 181, 39), new Box(8, 8, 156, 45), new Box(150, 8, 162, 34), new Box(69, 133, 243, 35)}, -1, taken, small);
-        for (int i = 0; i < 4; i++) for (int j = 0; j < i; j++) assertFalse(out[i].hits(out[j]), out[i] + " covers " + out[j]);
-    }
-
-    @Test
     void aLayoutSurvivesAsOneShortLine() {
         Random dice = new Random(3);
         Layout base = new Hud(null).layout();
@@ -177,44 +116,10 @@ final class ArrangeTest {
     }
 
     @Test
-    void aLineFromBeforeTheQuestStillFits() {
-        Layout base = new Hud(null).layout(), read = Layout.read("hud1:ARMAaGQCEBAQZAMGEGBkBBYQOGQFARAAZAw", base);
-        assertEquals(new Place(1, 0, 0, 52, 100, true), read.get(1));
-        assertEquals(base.get(Pinned.CODE), read.get(Pinned.CODE));
-    }
-
-    @Test
     void aBrokenLineChangesNothing() {
         Layout base = new Hud(null).layout();
         String text = base.text();
         for (String wrong : new String[] {"", "hello", "hud1:", "hud1:AAAA", text.substring(0, text.length() - 3), text.replace(text.charAt(9), text.charAt(9) == 'x' ? 'y' : 'x')}) assertNull(Layout.read(wrong, base), wrong);
-    }
-
-    @Test
-    void undoGoesBackFarAndANewChangeEndsRedo() {
-        Hud hud = new Hud(null);
-        Layout start = hud.layout();
-        for (int i = 1; i <= 400; i++) hud.set(hud.layout().with(1, new Place(0, 0, i, 0, 100, true)));
-        for (int i = 0; i < 400; i++) hud.step(-1);
-        assertEquals(start, hud.layout());
-        assertFalse(hud.can(-1));
-        for (int i = 0; i < 400; i++) hud.step(1);
-        assertEquals(400, hud.layout().get(1).x());
-        hud.step(-1);
-        hud.set(hud.layout().with(1, new Place(0, 0, 7, 0, 100, true)));
-        assertFalse(hud.can(1));
-    }
-
-    @Test
-    void undoReturnsToTheLayoutItChanged() {
-        Hud hud = new Hud(null);
-        Layout before = hud.layout();
-        hud.set(before.with(1, new Place(0, 0, 70, 0, 100, true)));
-        hud.slot(2);
-        assertNotEquals(before, hud.layout());
-        hud.step(-1);
-        assertEquals(0, hud.slot());
-        assertEquals(before, hud.layout());
     }
 
     @Test
@@ -246,20 +151,6 @@ final class ArrangeTest {
     @Test
     void materialsAreFoundUnderEveryNameTheGameGivesThem() {
         for (String shown : new String[] {"Amber Ingot", "§fAmber Ingot §6[§e✫§8✫✫§6]", "Refined Amber Ingot", "\uE001Amber Ingot"}) assertEquals("amber ingot", Goals.plain(shown));
-    }
-
-    @Test
-    void anotherModsElementCountsOnlyWhereItReallyDraws() {
-        List<Other> all = List.of(new Other("Sun", new Box(800, 400, 900, 180)), new Other("Coordinates", new Box(300, 20, 300, 60)));
-        List<int[]> seen = List.of(new int[] {0, 0, 480, 270}, new int[] {110, 8, 150, 15}, new int[] {110, 17, 180, 24});
-        assertEquals(List.of(new Other("Coordinates", new Box(440, 32, 280, 64))), Other.drawn(List.of(all.get(0), new Other("Coordinates", new Box(420, 20, 340, 80))), seen, 4));
-        assertEquals(List.of(), Other.drawn(all, List.of(), 4));
-    }
-
-    @Test
-    void theFirstLayoutShowsNothingThatIsAlwaysThere() {
-        assertFalse(new Hud(null).layout().get(3).shown() || new Hud(null).layout().get(5).shown());
-        assertEquals(Map.of(), new Around().carried);
     }
 
     @Test

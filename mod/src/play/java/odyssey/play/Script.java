@@ -349,21 +349,4 @@ class Script {
             Film.take(game);
         }
     }
-
-    void sweep(double[] from, double toX, double toY, double seconds) {
-        double x = from[0], y = from[1];
-        int steps = Math.max(1, (int) Math.round(seconds * 60));
-        for (int i = 1; i <= steps; i++) {
-            double k = (double) i / steps, eased = k * k * (3 - 2 * k);
-            from[0] = x + (toX - x) * eased;
-            from[1] = y + (toY - y) * eased;
-            input.setCursorPos(from[0], from[1]);
-            roll(1 / 60.0);
-        }
-    }
-
-    void glide(String name, double seconds) {
-        int[] to = game.computeOnClient(mc -> ui().aim(name));
-        sweep(game.computeOnClient(mc -> new double[] {ui().pointerX() * ui().dot(), ui().pointerY() * ui().dot()}), to[0], to[1], seconds);
-    }
 }

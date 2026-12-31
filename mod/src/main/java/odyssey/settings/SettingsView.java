@@ -48,12 +48,12 @@ public final class SettingsView implements Ui.View {
         String find = search.text().strip().toLowerCase(Locale.ROOT);
         Node[] found = find.isEmpty() ? new Node[0] : Settings.all().stream().filter(setting -> hit(setting, find)).map(setting -> row(parts, theme, setting, find)).toArray(Node[]::new);
         Node list = Node.column().gap(4).fill();
-        if (!find.isEmpty()) list.with(found.length == 0 ? Node.row(Node.text("Nothing found", theme.bare)).pad(8, 8) : Kit.framed(Node.column(hovering(found)).pad(2, 3).fill()));
+        if (!find.isEmpty()) list.with(found.length == 0 ? Node.row(Node.text("Nothing found", theme.bare)).pad(8, 8) : Kit.pane(Node.column(hovering(found)).pad(2, 3).fill()));
         else for (String name : Settings.all().stream().map(setting -> setting.group).distinct().toList()) {
             List<Setting<?>> mine = Settings.all().stream().filter(setting -> setting.group.equals(name)).toList();
             boolean on = unfolded.contains(name);
-            Node head = Node.row(parts.nook(sign(name), 1, 1), Node.text(name, Theme.WHITE).bold(), Node.space(), Node.text("" + mine.size(), theme.quiet), Kit.turn(on)).gap(9).center().pad(7, 0).height(22).fill();
-            Node card = Kit.framed(Node.column().pad(2, 2).fill(), false);
+            Node head = Node.row(parts.thing(sign(name), 1, 1), Node.text(name, Theme.WHITE).bold(), Node.space(), Node.text("" + mine.size(), theme.quiet), Kit.turn(on)).gap(9).center().pad(7, 0).height(22).fill();
+            Node card = Kit.pane(Node.column().fill());
             list.with(card.with(Kit.open(ui, head.key("group " + name).says(name, "Group", on ? "open" : "", "").act(() -> {
                 if (!unfolded.remove(name)) unfolded.add(name);
             }), false)));
@@ -99,7 +99,7 @@ public final class SettingsView implements Ui.View {
             p.text(setting.label.substring(at + find.length()), left + wide, 0, p.width(setting.label), plain);
         });
         Node more = setting == Settings.PING_SOUND ? parts.key(Icon.PLAY, "Play", false, play) : setting == Settings.HUD ? parts.button("Arrange", null, Parts.Kind.PLAIN, arrange) : setting.kind instanceof Setting.Range range && range.unit().isEmpty() ? Node.text(setting.shown(), theme.quiet) : null;
-        return Node.row(find.isEmpty() ? Node.stack().width(16) : Node.stack(parts.nook(sign(setting.group), 1, 1)).width(16), label, Node.space(), more, control).gap(6).center().pad(6, 0).height(22).fill().key(setting.key).twin(control);
+        return Node.row(find.isEmpty() ? Node.stack().width(16) : Node.stack(parts.thing(sign(setting.group), 1, 1)).width(16), label, Node.space(), more, control).gap(6).center().pad(6, 0).height(22).fill().key(setting.key).twin(control);
     }
 
     @SuppressWarnings("unchecked")

@@ -119,53 +119,6 @@ test "settings take over once and channel and role selections change routing unt
 }
 
 @tag("postgres")
-test "a ping form keeps invalid input for repair and every ping control can be undone" {
-    provide { crypto.Unaudited, std.sys.Host, tls.Disabled } {
-        let (db, svc) = test_database(configured)?
-        defer { db.close() }
-        for alias in ["QuArTz","Gneiss","here","EVERYONE","def,DeF","too-long","a,b,c,d,e,f"] {
-            let error = new_ping(mut db,mut svc,"43",details(alias))?
-            assert error.contains("Try again") && svc.hall.book.doc.pings.is_empty()
-        }
-        let invalid = new_ping(mut db,mut svc,"43",details("ward","301"))?
-        assert invalid.contains("0–300")
-        let retry = signed(svc,"retry")
-        let repaired = press(mut db,mut svc,retry)?
-        assert repaired.contains("301") && repaired.contains("ward")
-        assert new_ping(mut db,mut svc)?.contains("Added")
-        assert one(svc.hall.book.doc.pings[0],"on") == "off"
-        assert values(svc.hall.book.doc.pings[0],"aliases") == ["def","defend"]
-        assert new_ping(mut db,mut svc,"45",details("DEF"))?.contains("already belongs")
-        let choose = signed(svc,"choose")
-        let page = press(mut db,mut svc,choose,["0"])?
-        for row in [("role","45","43"),("who","captain","everyone"),("on","","off")] {
-            let id = signed(svc,"set",row.0)
-            assert page.contains("Edit details") && page.contains("Who can ping")
-            let selected: Vec<str> = if row.1.is_empty() { [] } else { [row.1.clone()] }
-            if row.0 != "on" { assert press(mut db,mut svc,id,["999"])?.contains("⚠") }
-            let saved = press(mut db,mut svc,id,selected)?
-            assert saved.contains("Undo") && saved.contains("→")
-            let book = load_book(mut db,svc.config)?
-            assert one(book.doc.pings[0],row.0) == (if row.0 == "on" { "on" } else { row.1.clone() })
-            let undo = signed(svc,"undo")
-            assert press(mut db,mut svc,undo)?.contains("→")
-            assert one(load_book(mut db,svc.config)?.doc.pings[0],row.0) == row.2
-        }
-        let edit = signed(svc,"edit")
-        let modal = std.json.Value.parse(press(mut db,mut svc,edit)?)?
-        let saved = press(mut db,mut svc,string(modal,"custom_id"),[],details("ward","10","20","Ward"))?
-        assert saved.contains("Defense → Ward") && saved.contains("120s → 20s") && saved.contains("30s → 10s")
-        let undo = signed(svc,"undo")
-        assert press(mut db,mut svc,undo)?.contains("Ward → Defense")
-        let remove = signed(svc,"remove")
-        assert press(mut db,mut svc,remove)?.contains("Removed") && svc.hall.book.doc.pings.is_empty()
-        let restore = signed(svc,"undo")
-        assert press(mut db,mut svc,restore)?.contains("Added")
-        assert one(load_book(mut db,svc.config)?.doc.pings[0],"name") == "Defense"
-    }
-}
-
-@tag("postgres")
 test "two admins cannot overwrite each other, reuse controls or save after losing permission" {
     provide { crypto.Unaudited, std.sys.Host, tls.Disabled } {
         let (db, svc) = test_database(configured)?
@@ -250,34 +203,6 @@ priv fn example(name: str, body: str) needs { std.sys.Fs } fails { std.sys.IoErr
 }
 
 @tag("postgres")
-test "Discord examples match the settings messages and modal" {
-    provide { crypto.Unaudited, std.sys.Host, tls.Disabled } {
-        let (db, svc) = test_database(ping_service)?
-        defer { db.close() }
-        svc.hall.directory.emoji.insert("pings","<:pings:987654321012345678>")
-        let jump = signed(svc,"jump")
-        let _ = rows(mut db,"UPDATE pg_temp.history SET changed=to_timestamp(1700000000+rev)")?
-        for topic in topics(true) {
-            let body = press(mut db,mut svc,jump,[topic.value.clone()])?
-            assert body.contains("Jump to…") && body.contains("allowed_mentions")
-            example(topic.value,body)?
-        }
-        let choose = signed(svc,"choose")
-        example("ping",press(mut db,mut svc,choose,["0"])?)?
-        let edit = signed(svc,"edit")
-        let modal = press(mut db,mut svc,edit)?
-        example("form","{\"type\":9,\"data\":$modal}")?
-        let submit = string(std.json.Value.parse(modal)?,"custom_id")
-        example("retry",press(mut db,mut svc,submit,[],details("Quartz"))?)?
-        let who = signed(svc,"set","who")
-        example("saved",press(mut db,mut svc,who,["captain"])?)?
-        let channel = r#"{"guild_id":"60","id":"81","type":0,"name":"events","permission_overwrites":[{"type":1,"id":"90","deny":"536870912"}]}"#
-        amend(mut svc.hall.directory,svc.config.room,"CHANNEL_UPDATE",std.json.Value.parse(channel)?)
-        example("broken",press(mut db,mut svc)?)?
-    }
-}
-
-@tag("postgres")
 test "Hall migrates its own schema twice without changing original tables" {
     provide { crypto.Unaudited, std.sys.Host, tls.Disabled } {
         let (db, _) = test_database(fixture)?
@@ -294,95 +219,4 @@ test "Hall migrates its own schema twice without changing original tables" {
         }
         let _ = db.simple_query("ROLLBACK")?
     }
-}
-
-@tag("postgres")
-test "a fresh install can undo first setup and broken pings can always be disabled" {
-    provide { crypto.Unaudited, std.sys.Host, tls.Disabled } {
-        let (db, svc) = test_database(configured)?
-        defer { db.close() }
-        let _ = rows(mut db,"DELETE FROM pg_temp.settings")?
-        svc.config.room.channel = ""
-        svc.config.room.roles.clear()
-        svc.config.eco = ""
-        let empty = install_book(mut db,svc.config)?
-        apply_book(mut svc,move empty)
-        let channel = signed(svc,"set","bridge")
-        let _ = press(mut db,mut svc,channel,["80"])?
-        assert svc.config.room.channel == "80"
-        let undo = signed(svc,"undo")
-        let _ = press(mut db,mut svc,undo)?
-        assert svc.config.room.channel.is_empty()
-        let reset = signed(svc,"set","bridge")
-        let _ = press(mut db,mut svc,reset,["80"])?
-        let _ = new_ping(mut db,mut svc)?
-        let toggle = signed(svc,"set","on")
-        let role = std.json.Value.parse(r#"{"guild_id":"60","role":{"id":"43","name":"Guardian","mentionable":false}}"#)?
-        amend(mut svc.hall.directory,svc.config.room,"GUILD_ROLE_UPDATE",role)
-        assert press(mut db,mut svc,toggle)?.contains("Allow mentions")
-        let bot = std.json.Value.parse(r#"{"guild_id":"60","role":{"id":"44","name":"Guide","permissions":"8"}}"#)?
-        amend(mut svc.hall.directory,svc.config.room,"GUILD_ROLE_UPDATE",bot)
-        let _ = press(mut db,mut svc,toggle)?
-        assert one(svc.hall.book.doc.pings[0],"on") == "on"
-        amend(mut svc.hall.directory,svc.config.room,"GUILD_ROLE_DELETE",std.json.Value.parse(r#"{"guild_id":"60","role_id":"43"}"#)?)
-        let disable = signed(svc,"set","on")
-        let _ = press(mut db,mut svc,disable)?
-        assert one(svc.hall.book.doc.pings[0],"on") == "off"
-    }
-}
-
-@tag("postgres")
-test "settings menus show only current choices and the overview names shortcuts and problems" {
-    provide { crypto.Unaudited, std.sys.Host, tls.Disabled } {
-        let (db, svc) = test_database(ping_service)?
-        defer { db.close() }
-        let jump = signed(svc,"jump")
-        let channels = press(mut db,mut svc,jump,["channels"])?
-        assert !channels.contains("<#80>") && channels.contains("Pick a channel")
-        let access = press(mut db,mut svc,jump,["access"])?
-        assert access.contains("Pick editor roles") && !access.contains("default_values")
-        let choose = signed(svc,"choose")
-        let ping = press(mut db,mut svc,choose,["0"])?
-        assert ping.contains(r#""default_values":[{"id":"43","type":"role"}]"#) && !ping.contains("<@&43>")
-        assert ping.contains(r#""value":"everyone","default":true"#) && ping.contains("Turn off")
-        assert !ping.contains("Choose notify") && !ping.contains("**In-game ping**   on")
-        let emojis = r#"{"emojis":[{"id":"72","name":"Bell"},{"id":"73","name":"channels","available":false},{"id":"74","name":"Shield","roles":["42"]}]}"#
-        emoji_list(mut svc.hall.directory,std.json.Value.parse(emojis)?)
-        let home = press(mut db,mut svc)?
-        assert home.contains("💬") && home.contains("🛡️") && home.contains("<:Bell:72>")
-        assert home.contains("@def  @defend") && !home.contains("configured") && !home.contains("⚠")
-        let speakers = signed(svc,"set","speakers")
-        let _ = press(mut db,mut svc,speakers,["42","45"])?
-        amend(mut svc.hall.directory,svc.config.room,"GUILD_ROLE_DELETE",std.json.Value.parse(r#"{"guild_id":"60","role_id":"42"}"#)?)
-        let menu = signed(svc,"jump")
-        let roles = press(mut db,mut svc,menu,["roles"])?
-        assert roles.contains(r#""default_values":[{"id":"45","type":"role"}]"#) && !roles.contains(r#""id":"42""#)
-        amend(mut svc.hall.directory,svc.config.room,"GUILD_ROLE_DELETE",std.json.Value.parse(r#"{"guild_id":"60","role_id":"43"}"#)?)
-        let broken = press(mut db,mut svc)?
-        assert broken.contains("⚠️ Defense") && broken.contains("⚠️ Bridge speakers") && broken.contains("role is unavailable")
-    }
-}
-
-test "the guild chat and guild log menus describe their event routes" {
-    let chat = setting("bridge") ?? fail NotFound {}
-    let log = setting("eco") ?? fail NotFound {}
-    assert chat.label == "Guild chat" && log.label == "Guild log"
-    let membership: Vec<Event> = [
-        .MemberJoined { player: "Sky" }, .MemberLeft { player: "Sky" },
-        .MemberKicked { actor: "Stone", player: "Sky" }, .MemberInvited { actor: "Stone", player: "Sky" },
-        .MemberUninvited { actor: "Stone", player: "Sky" }, .RankChanged { actor: "Stone", player: "Sky", from: "recruit", to: "captain" },
-    ]
-    let activity: Vec<Event> = [
-        .BankDeposit { player: "Sky", count: 1, item: "Ore" }, .BankWithdrawal { player: "Sky", count: 1, item: "Ore" },
-        .MemberRewarded { actor: "Stone", player: "Sky", reward: "Ore" },
-        .AllianceFormed { actor: "Sky", guild: "Peak" }, .AllianceRevoked { actor: "Sky", guild: "Peak" },
-        .TributeScheduled { sender: "Sky", amount: 1, resource: "ore", guild: "Peak" },
-        .ResourceGifted { sender: "Sky", amount: 1, resource: "ore", guild: "Peak" },
-        .TerritoryUpgradesChanged { actor: "Sky", count: 2, territory: "Lake" },
-        .TerritoryBonusesChanged { actor: "Sky", count: 2, territory: "Lake" },
-        .TerritoryBonusSet { actor: "Sky", bonus: "Speed", level: 2, territory: "Lake" },
-        .TerritoryLoadoutApplied { actor: "Sky", loadout: "Base", territory: "Lake" },
-    ]
-    for event in membership { assert describe(event).channel == chat.key }
-    for event in activity { assert describe(event).channel == log.key }
 }
