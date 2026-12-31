@@ -12,6 +12,7 @@ priv struct Rates {
     cards: Map<str,QuestText> = Map.new(), icons: Map<str,str> = Map.new(),
     xp: Map<str,u64> = Map.new(), reasons: Map<str,str> = Map.new(),
     full: u64 = 600, extra: u64 = 1200, days: u64 = 4,
+    level: u64 = 0, milestone: u64 = 0,
 }
 
 priv const QUEST_KEYS: str = "ARRAY['cards','icons','daily','weekly','guild','guild_goal','weekly_factor','weekly_days','disabled']"
@@ -90,6 +91,22 @@ priv fn install_levels(mut db: pg.Conn, b: Book, rates: Rates)
               WHERE key='normal' OR (key=ANY($QUEST_KEYS) AND EXISTS(SELECT FROM seeded))),'{}')
           WHERE NOT EXISTS(SELECT FROM seeded WHERE doc-'normal'-'looks'-$QUEST_KEYS=$2::jsonb-$QUEST_KEYS)
         """,[b.guild.clone(),std.json.encode(rates)])?
+}
+
+priv fn pay_levels(mut db: pg.Conn, b: Book) needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+    if one(b.doc.root,"levels") != "on" { return }
+    let ns = b.space
+    let _ = rows(mut db,"""
+        INSERT INTO $ns.ledger(guild,person,day,version,kind,key,reason,coins)
+          SELECT guild,person,day,version,'level','level/'||n,'Level '||n,
+            CASE WHEN $2::bool THEN n*CASE WHEN n%10=0 THEN milestone ELSE pay END ELSE 0 END
+          FROM $ns.profile p CROSS JOIN LATERAL generate_series(2,p.level) n CROSS JOIN (
+            SELECT version,(now() AT TIME ZONE 'UTC')::date AS day,(doc->>'level')::bigint AS pay,(doc->>'milestone')::bigint AS milestone
+              FROM $ns.rules WHERE guild=$1 AND starts<=(now() AT TIME ZONE 'UTC')::date ORDER BY version DESC LIMIT 1) r
+          WHERE guild=$1 AND pay>0
+            AND NOT EXISTS(SELECT FROM $ns.ledger l WHERE l.guild=$1 AND l.person=p.person AND l.key='level/'||n)
+          ORDER BY person,n
+        """,[b.guild.clone(),"${one(b.doc.root,"coins") == "on"}"])?
 }
 
 priv const NORMAL_DAY: str = "coalesce(nullif((doc->>'normal')::numeric,0),5000000)"
@@ -178,6 +195,7 @@ priv fn settle_levels(mut db: pg.Conn, b: Book, speaker: str = "", sent: str = "
             FROM totals WHERE total-value<full_rate+extra ORDER BY person,day,total
             ON CONFLICT DO NOTHING
             """,[b.guild.clone(),speaker.clone(),sent.clone()])?
+        pay_levels(mut tx,b)?
         awards
     })?
 }
@@ -207,7 +225,10 @@ priv fn reverse_awards(mut db: pg.Conn, b: Book, target: str, actor: str, reason
         """,[b.guild.clone(),target.clone(),reason.clone(),actor.clone(),"$through"])?
 }
 
-priv fn level_moment(level: u64) -> str { "{\"type\":\"moment\",\"kind\":\"level\",\"level\":$level}" }
+priv fn level_moment(level: u64, coins: u64 = 0) -> str {
+    let payment = if coins>0 { ",\"coins\":$coins" } else { "" }
+    "{\"type\":\"moment\",\"kind\":\"level\",\"level\":$level$payment}"
+}
 
 priv fn me(mut db: pg.Conn, b: Book, person: str, access: RoomAccess = RoomAccess {}) -> str needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
     if !b.progression { return r#"{"type":"me","level":null,"coins":null,"quests":null,"look":{}}"# }

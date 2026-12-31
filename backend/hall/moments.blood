@@ -97,7 +97,7 @@ priv fn preview_menu(p: Panel, rates: Rates) -> discord.Component {
 
 priv fn preview_moment(rates: Rates, actor: str, kind: str, level: u64, gift: str) -> Option<str> needs { std.sys.Clock } {
     let frame = match kind {
-        "level" => level_moment(level),
+        "level" => level_moment(level,level*if level%10==0 { rates.milestone } else { rates.level }),
         "coins" => "{\"type\":\"moment\",\"kind\":\"coins\",\"coins\":${rates.daily}}",
         "card" => card_moment("d0",(rates.cards.get("raid") ?? return .None).one.replace("{goal}","1"),rates.daily),
         "progress" => {
