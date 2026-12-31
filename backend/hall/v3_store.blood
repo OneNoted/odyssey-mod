@@ -28,7 +28,7 @@ priv fn expire_room(mut db: pg.Conn, ns: str) needs { std.sys.Net, std.sys.Poll,
         WITH expired AS (
           DELETE FROM $ns.room_messages WHERE sent<=now()-interval '24 hours' RETURNING id
         )
-        UPDATE $ns.room_messages SET data=data #- '{chat,reply,text}' #- '{chat,reply,from}'
+        UPDATE $ns.room_messages SET data=data #- '{chat,reply,text}' #- '{chat,reply,from}' #- '{chat,reply,author}'
           WHERE quoted IN (SELECT id FROM expired) AND sent>now()-interval '24 hours';
         DELETE FROM $ns.room_requests WHERE created<=now()-interval '30 days';
         DELETE FROM $ns.room_visits WHERE expires<=now();
@@ -128,7 +128,7 @@ priv fn remove_messages(mut db: pg.Conn, mut hall: Hall, room: Room, event: std.
           WHERE NOT gone AND discord IN (SELECT jsonb_array_elements_text($1::jsonb))
           RETURNING seq,id,data->'chat'->>'guild' AS guild,data->'chat'->>'sent_at' AS stamp
         ), replies AS (
-          UPDATE $ns.room_messages SET data=data #- '{chat,reply,text}' #- '{chat,reply,from}'
+          UPDATE $ns.room_messages SET data=data #- '{chat,reply,text}' #- '{chat,reply,from}' #- '{chat,reply,author}'
           WHERE quoted IN (SELECT id FROM deleted) AND coalesce(discord,'') NOT IN (SELECT jsonb_array_elements_text($1::jsonb))
         ), erased AS (
           UPDATE bridge_events SET body=NULL,item_shares='[]',redacted_at=now(),retry_at=NULL
