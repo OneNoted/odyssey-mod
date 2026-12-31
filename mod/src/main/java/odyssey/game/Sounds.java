@@ -40,7 +40,6 @@ public final class Sounds {
         if (show.gathers(before, t)) Client.sound(Holder.direct(SoundEvents.BEACON_ACTIVATE), .5f, .5f);
         int clink = show.clink(before, t);
         if (clink > 0) hear(show.last(clink) ? Corner.Sound.LAST : Corner.Sound.CLINK, clink / 7.0);
-        if (show.bursts(before, t)) Client.sound(Holder.direct(SoundEvents.FIREWORK_ROCKET_BLAST), .8f + (float) Math.random() * .4f, .22f);
         if (!show.ignites(before, t)) return;
         Client.sound(Client.FANFARE, 1, .5f);
         for (float pitch : CHORD) Client.sound(SoundEvents.NOTE_BLOCK_CHIME, pitch, .45f);

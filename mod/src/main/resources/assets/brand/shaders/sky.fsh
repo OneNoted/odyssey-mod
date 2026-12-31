@@ -221,12 +221,10 @@ void main() { o = textureLod(Gas, gl_FragCoord.xy / (R * Shrink), 0.); }
 #else
 uniform sampler2D Gas;
 uniform sampler2D Body;
-const int BURSTS = 9;
-const float FIRST = 1.5, EACH = .42;
 
 void main() {
   vec2 px = vec2(gl_FragCoord.x, R.y - gl_FragCoord.y), p = (px - C) / R.y; float t = T, born = t - Done, r = length(p); vec4 low = textureLod(Gas, gl_FragCoord.xy / R, 0.); float night = low.a; if (night <= 0.) { o = vec4(0.); return; }
-  vec3 neb = low.rgb * low.rgb, blue = lin(A0), cyan = lin(A1), stars = vec3(0.); float thick = smoothstep(.02, .30, max(neb.r, max(neb.g, neb.b))); vec2 dot_ = floor((px - C) / D);
+  vec3 neb = low.rgb * low.rgb, blue = lin(A0), cyan = lin(A1), rose = lin(mix(vec3(.66, .30, .90), A0, .3)), stars = vec3(0.); float thick = smoothstep(.02, .30, max(neb.r, max(neb.g, neb.b))); vec2 dot_ = floor((px - C) / D);
   if (night > .12) {
   for (int l = 0; l < 2; l++) {
     float cs = l == 0 ? 7. : 15.; vec2 c = floor(dot_ / cs), hh = h2(c + float(l) * 37.), at = floor(hh * cs), dd = dot_ - c * cs - at; float m = h1(c + 91. + float(l) * 13.);
@@ -241,18 +239,8 @@ void main() {
   vec3 fire = vec3(0.);
   if (t < Done) for (int i = 0; i < 3; i++) {
     float late = .10 + .09 * float(i), u = pow(clamp((t - late) / (Done - late), 0., 1.), 1.8), a = i == 0 ? -2.62 : i == 1 ? -.40 : -1.15; if (u <= 0.) continue;
-    vec2 dir = vec2(cos(a), sin(a)), e = p - dir * .95 * (1. - u); float along = dot(e, dir), side = abs(e.x * dir.y - e.y * dir.x), wide = .0022 + .0075 * clamp(along / .10, 0., 1.);
+    vec2 dir = vec2(cos(a), sin(a)), e = p - dir * .95 * (1. - u); float along = dot(e, dir), side = abs(e.x * dir.y - e.y * dir.x), wide = mix(.0062, .0010, clamp(along / (.08 + .30 * u), 0., 1.));
     fire += (exp(-length(e) / .0075) * 3.4 + mix(cyan, rose, .35) * smoothstep(-.002, .004, along) * exp(-along / (.05 + .16 * u)) * exp(-pow(side / wide, 2.)) * 2.4) * smoothstep(0., .10, u);
-  }
-  for (int i = 0; i < BURSTS; i++) {
-    float age = t - FIRST - EACH * float(i); if (age < -.34 || age > 1.7) continue;
-    vec2 h = h2(vec2(float(i) * 5.7 + 1., Look1.x + 3.)), mid = vec2((i % 2 == 0 ? -1. : 1.) * (.27 + .40 * h.x), -.11 + .25 * h.y); vec3 tint = i % 3 == 0 ? cyan * 1.2 + .15 : i % 3 == 1 ? blue * 2.4 + .10 : rose * 2.2 + .12;
-    if (age < 0.) { for (int s = 0; s < 4; s++) if (dot_ == floor((mid + vec2(0., .22 * pow((-age + .018 * float(s)) / .34, 2.))) * R.y / D)) fire += tint * (1.8 - .45 * float(s)); continue; }
-    float size = .085 + .055 * h1(h * 31.), far = length(p - mid); if (far > size * 1.6) continue; fire += (tint + .4) * (exp(-far / .022) * 2.2 + exp(-far / .06) * .7) * exp(-age * 8.);
-    for (int k = 0; k < 20; k++) {
-      float a = 6.2832 * (float(k) + h.x) / 20., reach = size * (k % 2 == 0 ? 1. : .62), dim = (1. - smoothstep(.65, 1.7, age)) * (k % 4 == 0 ? .55 + .45 * sin(t * 34. + float(k)) : 1.);
-      for (int s = 0; s < 4; s++) { float old = max(age - .045 * float(s), 0.); if (dot_ == floor((mid + vec2(cos(a), sin(a)) * reach * (1. - exp(-old * 4.4)) + vec2(0., .045 * old * old)) * R.y / D)) fire += (s == 0 ? tint * 1.6 + .5 : tint * (1.1 - .3 * float(s))) * dim; }
-    }
   }
 
   vec3 sky = neb + stars * 1.15 * smoothstep(.12, .62, night) + fire * smoothstep(.08, .45, night);

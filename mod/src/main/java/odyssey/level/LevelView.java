@@ -4,6 +4,7 @@ import static odyssey.ui.Color.alpha;
 
 import java.util.Locale;
 import java.util.function.Supplier;
+import odyssey.Brand;
 import odyssey.home.Door;
 import odyssey.home.Where;
 import odyssey.ui.Icon;
@@ -83,7 +84,7 @@ public final class LevelView implements Ui.View {
     private Node row(Ui ui, Parts parts, int tier, int mine, boolean on, int tall) {
         Theme t = ui.theme();
         String level = "Level " + first(tier), more = tier == mine ? "You" : tier < mine ? "Reached" : "in " + levels(first(tier) - shown.level());
-        Node state = tier < mine ? Node.stack().size(Icon.TICK.wide, Icon.TICK.tall).paint(p -> p.mark(Icon.TICK, 0, 0, t.icon(Icon.TICK.hue))) : Node.text(more, tier != mine ? t.quiet : t.contrast ? Theme.WHITE : t.b);
+        Node state = tier > mine && shown.coins() != null && Brand.MILESTONE > 0 ? Kit.edels(ui, first(tier) * Brand.MILESTONE, "+", t.soft, tier == mine + 1 ? 1 : .6) : tier < mine ? Node.stack().size(Icon.TICK.wide, Icon.TICK.tall).paint(p -> p.mark(Icon.TICK, 0, 0, t.icon(Icon.TICK.hue))) : Node.text(more, tier != mine ? t.quiet : t.contrast ? Theme.WHITE : t.b);
         return Node.row(parts.body(tier, ui.roomy() ? 38 : 24, tall, tier > mine ? .5f : 1), Node.text(level, on ? Theme.WHITE : tier > mine ? t.quiet : t.soft), Node.space(), state).gap(12).pad(ui.roomy() ? 15 : 9, 0).center().height(tall).fill()
             .key(ROW + tier).says(level, "Level", more, "").act(() -> pick = tier);
     }

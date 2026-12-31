@@ -62,7 +62,7 @@ On `none` with the same or missing `person`, return unconfirmed `say` messages t
 | `gone` | A message was deleted |
 | `ack` | The answer to an `id`. `image` asks this one client for an item picture |
 | `me` | Your private XP, coins, quests and equipped looks. Each frame replaces the last. A disabled section is null. A null wallet hides reward amounts. |
-| `moment` | A private update for `level`, `coins`, `progress`, `card`, `event` or `gift`. Ignore unknown kinds. |
+| `moment` | A private update for `level`, `coins`, `progress`, `card`, `event`, `gift` or `cheer`. `cheer` names someone else who reached a tenth level in `from`. Ignore unknown kinds. |
 | `notice` | A code, a short text and maybe a link |
 
 After `hello`, Hall sends `access`. If admitted, the player receives `people` with `full`, `me`, then up to 200 messages after `after` from the last ten minutes. If more were missed, a `notice` with code `gap` comes first. New guests get no old messages. For role guests each connection starts a fresh visit, since a role may have changed while offline.

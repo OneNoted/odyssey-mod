@@ -53,8 +53,8 @@ final class Fireworks {
         wait = EACH;
         left--;
         double side = (left % 2 == 0 ? 1 : -1) * (SIDE * .4 + DICE.nextDouble() * SIDE), turn = Math.toRadians(player.getYRot());
-        Vec3 ahead = player == MC.player ? new Vec3(-Math.sin(turn), 0, Math.cos(turn)) : Vec3.ZERO;
-        Vec3 at = player.position().add(ahead.scale(AWAY)).add(Math.cos(turn) * side, HIGH * (.6 + DICE.nextDouble()), Math.sin(turn) * side);
+        double free = player == MC.player ? Math.max(2, player.pick(AWAY, 1, false).getLocation().distanceTo(player.getEyePosition()) - 1) : 0;
+        Vec3 at = player.position().add(-Math.sin(turn) * free, 0, Math.cos(turn) * free).add(Math.cos(turn) * side, HIGH * (.6 + DICE.nextDouble()), Math.sin(turn) * side);
         Client.firework(at.x, at.y, at.z, List.of(new FireworkExplosion(SHAPES[left % SHAPES.length], IntList.of(COLORS[left % COLORS.length], COLORS[(left + 1) % COLORS.length]), IntList.of(0xFFFFFF), left % 2 == 0, true)));
     }
 }

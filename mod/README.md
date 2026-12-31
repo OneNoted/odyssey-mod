@@ -87,7 +87,7 @@ Home, Level and Quests always have their tab. Shop has one once there is somethi
 
 ## The night sky
 
-`Sky.level(int)` is the only way in. Every tenth level waits, also across a world switch, until no screen is open and the player's health hasn't fallen for five seconds. Other levels wait there too, but only show a notice.
+`Sky.level(level, coins)` is the only way in. Every tenth level waits, also across a world switch, until no screen is open and the player's health hasn't fallen for five seconds. Other levels wait there too, but only show a notice.
 
 | Pass | Draws |
 |---|---|
@@ -96,6 +96,8 @@ Home, Level and Quests always have their tab. Shop has one once there is somethi
 | Sky | Both over the game, before the hand |
 
 All passes are in `sky.fsh`, and `Show` holds every time and place. Each frame sends 32 bytes. The night hangs from the top edge of the screen like a HUD: it lies over the world, stays where it is when you look around, and lets a little of the world through everywhere. Its width, height, density and soft edge are the four constants at the top of `sky.fsh`. The six mountains are one picture, `peaks.png`: red is the light on the rock, green how solid it is, blue the glow behind the ridge. They were rendered from [swissALTI3D](https://www.swisstopo.admin.ch/en/height-model-swissalti3d), ©swisstopo. Naming that source is a condition of the data, so [the notice](NOTICE-swisstopo) ships in the JAR.
+
+Three comets strike the mountain, and what the level pays counts up under its name. `Fireworks` sets off the game's own around the player, and around a friend nearby when the server says they reached a tenth level.
 
 The card is timed during the first 0.8 seconds. If a frame takes more than 4.5 ms, the light version is used until the game closes.
 
