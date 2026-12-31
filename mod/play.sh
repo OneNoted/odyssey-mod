@@ -30,6 +30,9 @@ if [[ $steps =~ home|together|pages ]]; then python3 "$here/src/play/home.py" "$
 mkdir -p "$out/run/mods"
 [[ -z ${PLAY_LOOKUP:-} ]] || install -D "$PLAY_LOOKUP" "$out/run/.$slug-cache/lookup.bin"
 if [[ $steps =~ sky|pages|rewards ]]; then touch "$out/run/.$slug-cache/level"; fi
+if [[ ,$steps =~ ,(map|homemenu) ]]; then
+    : "${PLAY_LOOKUP:?The map needs PLAY_LOOKUP=lookup.bin}" "${PLAY_LAND:?The map needs PLAY_LAND=folder with land-*.bin}" "${PLAY_OWNERS:?The map needs PLAY_OWNERS=a saved answer of /api/v3/territories}"
+fi
 if [[ -n ${PLAY_LAND:-} ]]; then mkdir -p "$out/run/.$slug-cache/land" && cp "$PLAY_LAND"/land-*.bin "$out/run/.$slug-cache/land/"; fi
 [[ -z ${PLAY_MODS:-} ]] || cp "$PLAY_MODS"/*.jar "$out/run/mods/"
 [[ -z ${PLAY_RUN:-} ]] || cp -R "$PLAY_RUN"/. "$out/run/"
@@ -71,6 +74,6 @@ if [[ ,$steps, =~ ,(bridge|bad), ]]; then serve bridge.py 58482; fi
 profile=${PLAY_PROFILE:-$out/run}
 status=0
 "$here/gradlew" -p "$here" --no-daemon --offline -q ":$project:play" -PplayDir="$profile" -PplayArgs="--username ${PLAY_NAME:-Player} --width ${size%x*} --height ${size#*x} ${api[*]-}" ${PLAY_JAVAS:+-Porg.gradle.java.installations.paths="$PLAY_JAVAS"} \
-    -PplayJvm="-Xmx2500M -Djdk.net.hosts.file=$out/hosts -Dfabric.client.gametest -Dplay.steps=$steps -Dplay.size=$size -Dplay.port=${PLAY_PORT:-58483}${sync:+ $sync}${PLAY_JVM:+ $PLAY_JVM}" >"$out/client.log" 2>&1 </dev/null || status=$?
+    -PplayJvm="-Xmx2500M -Djdk.net.hosts.file=$out/hosts -Dfabric.client.gametest -Dplay.steps=$steps -Dplay.size=$size -Dplay.port=${PLAY_PORT:-58483}${PLAY_OWNERS:+ -Dplay.owners=$PLAY_OWNERS}${sync:+ $sync}${PLAY_JVM:+ $PLAY_JVM}" >"$out/client.log" 2>&1 </dev/null || status=$?
 grep -aE '\[play\]|Using graphics (backend|device:)|simple look|Not true|AssertionError|IllegalState|GpuDeviceLoss|Mixin apply|What went wrong|error:' "$out/client.log" | sed '/\[play\] film [0-9]/d; s/^.*\[play\]/[play]/' | cut -c1-400 | awk 'NR <= 400 || /\[play\] (passed|longest)|Not true/'
 exit $status
