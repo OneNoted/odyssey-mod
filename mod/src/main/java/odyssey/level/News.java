@@ -12,7 +12,8 @@ import odyssey.net.Wire;
 
 public final class News {
     public interface Heard {
-        void level(int level);
+        void level(int level, int coins);
+        void cheer(String person);
         void shards(String text, int amount);
         void card(String id, String text, int amount);
         void progress(String id, String icon, String text, long by, long done, long goal);
@@ -34,7 +35,10 @@ public final class News {
         if (!(news instanceof Model.Moment moment)) return;
         switch (moment.kind()) {
             case "level" -> {
-                if (moment.level() != null) heard.level(moment.level());
+                if (moment.level() != null) heard.level(moment.level(), moment.coins() == null ? 0 : moment.coins());
+            }
+            case "cheer" -> {
+                if (moment.from() != null) heard.cheer(moment.from());
             }
             case "coins" -> {
                 if (moment.coins() != null) heard.shards(some(moment.text()), moment.coins());

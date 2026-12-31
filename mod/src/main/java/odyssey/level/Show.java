@@ -8,22 +8,24 @@ import odyssey.hud.Box;
 public final class Show {
     public static final int NOW = 32, LOOK = 5 * 16, SHELF_WIDTH = 1100, SHELF_HEIGHT = 512;
     public static final int WORDS = 46;
-    private static final float IGNITES = .95f, HOLD = 6, FADE = .2f, CLOSES = .4f;
+    private static final float IGNITES = .95f, HOLD = 7.5f, PAYS = 2.1f, PAID = 1.3f, FIRST = 1.5f, EACH = .42f, FADE = .2f, CLOSES = .4f;
     static final float WIDE = .57f, DEEP = .80f, ACROSS = 2.3f, DOWN = 2.1f, INSIDE = .7f;
-    private static final int STRIPS = 12;
-    public final int amount;
+    private static final int STRIPS = 12, BURSTS = 9, CLINKS = 7;
+    public final int amount, coins;
     private final int tier;
     private final boolean still;
     private int width, height, dot;
     private float middle, down;
 
-    private Show(int tier, int amount, boolean still) {
+    private Show(int tier, int amount, int coins, boolean still) {
         this.tier = tier;
         this.amount = amount;
+        this.coins = coins;
         this.still = still;
     }
 
-    public static Show level(int level, boolean still) { return new Show(tier(level), level, still); }
+    public static Show level(int level, boolean still) { return level(level, 0, still); }
+    public static Show level(int level, int coins, boolean still) { return new Show(tier(level), level, coins, still); }
     public static int tier(int level) { return Math.clamp(level / 10, 0, 5); }
 
     public boolean still() { return still; }
@@ -54,6 +56,17 @@ public final class Show {
     public float words(float t) { return fade(t) * unit((clock(t) - 1.35f) / .3f) * (still ? 1 : 1 - unit((t - HOLD + .1f) / .3f)); }
     public boolean gathers(float before, float t) { return !still && before < .15f && t >= .15f; }
     public boolean ignites(float before, float t) { return still ? before < 0 && t >= 0 : passes(before, t, IGNITES); }
+    public float counts(float t) { return still ? 1 : unit((t - PAYS) / .2f); }
+    public int paid(float t) { return Math.round(coins * (still ? 1 : 1 - (float) Math.pow(1 - unit((t - PAYS) / PAID), 2))); }
+    public int clink(float before, float t) { return coins == 0 || still ? 0 : passed(before, t, PAYS + PAID / CLINKS, PAID / CLINKS, CLINKS); }
+    public boolean last(int clink) { return clink == CLINKS; }
+    public boolean bursts(float before, float t) { return !still && passed(before, t, FIRST, EACH, BURSTS) > 0; }
+
+    private static int passed(float before, float t, float first, float each, int many) {
+        for (int i = many; i > 0; i--) if (passes(before, t, first + each * (i - 1))) return i;
+        return 0;
+    }
+
     private static boolean passes(float before, float t, float at) { return before < at && t >= at; }
 
     public List<Box> night(float t) {

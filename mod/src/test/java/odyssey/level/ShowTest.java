@@ -43,15 +43,19 @@ final class ShowTest {
     @Test
     void aLongQueueBecomesOneShowEach() {
         Waiting waiting = new Waiting();
-        for (int level : new int[] {19, 20, 30, 31, 12}) waiting.level(level);
-        assertEquals("Level 30", waiting.take(false).text());
-        assertEquals("Level 31", waiting.take(false).text());
+        for (int level : new int[] {19, 20, 30, 31, 12}) waiting.level(level, level);
+        Show grand = waiting.take(false);
+        assertEquals("Level 30", grand.text());
+        assertEquals(112, grand.coins, "nothing earned is left out");
+        Show plain = waiting.take(false);
+        assertEquals("Level 31", plain.text());
+        assertEquals(0, plain.coins);
         assertTrue(waiting.isEmpty());
         assertNull(waiting.take(false));
         waiting.again(Show.level(40, false));
         assertEquals(40, waiting.take(false).amount);
-        waiting.level(9);
-        waiting.level(10);
+        waiting.level(9, 0);
+        waiting.level(10, 0);
         assertEquals("Level 10", waiting.take(false).text());
         assertTrue(waiting.isEmpty());
     }
@@ -61,7 +65,9 @@ final class ShowTest {
         List<String> heard = new ArrayList<>();
         News.Heard ears = new News.Heard() {
             @Override
-            public void level(int level) { heard.add("level " + level); }
+            public void level(int level, int coins) { heard.add("level " + level + " +" + coins); }
+            @Override
+            public void cheer(String person) { heard.add("cheer " + person); }
             @Override
             public void shards(String text, int amount) { heard.add("shards " + amount); }
             @Override
@@ -88,7 +94,7 @@ final class ShowTest {
         assertEquals(3, heard.stream().filter("fresh"::equals).count(), "a new role starts from nothing, the same one again doesn't");
         Model.Moment told = Frames.moments().stream().filter(moment -> moment.kind().equals("card") && moment.coins() != null).findFirst().orElseThrow();
         String event = Frames.moments().stream().filter(moment -> moment.kind().equals("event")).findFirst().orElseThrow().text();
-        assertTrue(heard.containsAll(List.of("level 21", "card " + told.text() + " " + told.coins(), "shards 40", "event " + event + ", 20:00", "gift Tansy", "card One cave 0", "progress e10 raid +1 79/100")), heard.toString());
+        assertTrue(heard.containsAll(List.of("level 21 +105", "cheer 900000000000000101", "card " + told.text() + " " + told.coins(), "shards 40", "event " + event + ", 20:00", "gift Tansy", "card One cave 0", "progress e10 raid +1 79/100")), heard.toString());
         assertEquals("", News.when(null, ZonedDateTime.now()));
         assertEquals("A gift", News.gift(""));
     }

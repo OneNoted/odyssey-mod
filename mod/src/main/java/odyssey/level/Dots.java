@@ -2,6 +2,7 @@ package odyssey.level;
 
 import java.util.Arrays;
 import java.util.function.IntBinaryOperator;
+import odyssey.ui.Art;
 
 public final class Dots {
     private int[] all = new int[1024];
@@ -19,6 +20,11 @@ public final class Dots {
     Dots seen(float share) {
         seen = share;
         return this;
+    }
+
+    public Dots edel(int x, int y, float share) {
+        seen(share).art(x, y, 9, 9, 1, Art::edel);
+        return seen(1);
     }
 
     void add(int x, int y, int w, int h, int color) {

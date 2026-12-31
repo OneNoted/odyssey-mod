@@ -25,6 +25,7 @@ import odyssey.platform.mixin.ContainerScreenMixin;
 
 public final class Client {
     public static final int MENU = 101, EDGE = 2;
+    public static final Holder<SoundEvent> FANFARE = net.minecraft.sounds.SoundEvents.UI_TOAST_CHALLENGE_COMPLETE;
     private static final Minecraft MC = Minecraft.getInstance();
 
     private Client() {}
@@ -48,6 +49,7 @@ public final class Client {
         return out;
     }
     public static void line(net.minecraft.network.chat.Component line) { MC.player.sendSystemMessage(line); }
+    public static void firework(double x, double y, double z, List<net.minecraft.world.item.component.FireworkExplosion> stars) { MC.level.createFireworks(x, y, z, 0, 0, 0, stars, true); }
     public static void show(Screen screen) { MC.gui.setScreen(screen); }
     public static Screen shown() { return MC.gui.screen(); }
     public static int bosses() { return (Object) MC.gui.hud.getBossOverlay() instanceof odyssey.platform.mixin.BossMixin bosses ? bosses.odyssey$bosses().size() : 0; }

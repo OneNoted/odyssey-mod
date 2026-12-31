@@ -112,7 +112,7 @@ final class HudRun extends Script {
         game.waitFor(mc -> !Rewards.showing(), 200);
         game.runOnClient(mc -> {
             Settings.SKY.set(false);
-            Sky.level(20);
+            Sky.level(20, 0);
         });
         game.waitFor(mc -> Rewards.showing(), 200);
         game.waitTicks(10);

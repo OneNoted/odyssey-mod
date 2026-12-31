@@ -45,6 +45,7 @@ public final class Mod implements ClientModInitializer {
             Sidebar.ahead();
         });
         Sky.start();
+        Fireworks.start();
         Rewards.start();
         Canvas leaving = new Canvas();
         HudElementRegistry.addLast(Identifier.fromNamespaceAndPath(Brand.ID, "leaving"), Canvas.hud(leaving, Stage::leaving));
