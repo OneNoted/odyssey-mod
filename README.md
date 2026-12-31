@@ -14,7 +14,7 @@ One mod, one server and one Discord bot for a [Wynncraft](https://wynncraft.com)
 - Applications, audit log, territory alerts and events
 - Everything is set up with `/settings`
 
-The mod runs on Minecraft 26.4 and 1.21.11 with Fabric. It is still in development, so there is no release yet.
+The mod runs on Minecraft 26.4 and 1.21.11 with Fabric. [Download the latest version](https://github.com/OneNoted/odyssey-mod/releases/latest). It keeps itself up to date.
 
 ## Use it for your guild
 
