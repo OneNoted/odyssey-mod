@@ -11,7 +11,7 @@ import odyssey.ui.Theme;
 
 public final class Lines {
     public static final int QUOTE = safe(Color.mix(0x9caecc, Theme.TEXT, .5));
-    public static final int AQUA = safe(0x55ffff), NAME = 0x00aaaa;
+    public static final int AQUA = 0x55fffe, NAME = 0x00aaaa;
     private static final List<Integer> PLAIN = List.of(0xa0a0a0);
 
     public record Badge(String label, List<Integer> colors) {}

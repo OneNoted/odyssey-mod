@@ -81,7 +81,7 @@ class ReplyTest {
         assertEquals("Warden", badge("1", "captain").label());
         assertEquals("Guest", badge("2", null).label());
         assertEquals("captain", badge(null, "captain").label());
-        var line = new Wire.Chat(2, "b", "guild", null, null, null, "Brannoc", "coming", "now", null, null, null, null, "Vale", "captain");
+        var line = new Wire.Chat(2, "b", "guild", null, null, null, "Brannoc", "coming", "now", null, null, null, null, "Dune", "captain");
         assertEquals("Warden", Lines.badge(line).label());
         assertEquals("Brannoc", Lines.chat(line).getFirst().text());
         assertEquals("Ysolde ", Lines.quote(new Wire.Reply("a", null, "At the dock", "Ysolde")).getFirst().text());
@@ -90,7 +90,7 @@ class ReplyTest {
         Model.reset();
     }
 
-    private static Lines.Badge badge(String from, String rank) { return Lines.badge(new Wire.Chat(2, "b", "guild", from, null, null, "Pip", "coming", "now", null, null, null, null, "Vale", rank)); }
+    private static Lines.Badge badge(String from, String rank) { return Lines.badge(new Wire.Chat(2, "b", "guild", from, null, null, "Pip", "coming", "now", null, null, null, null, "Dune", rank)); }
 
     @Test void onlyVisibleOriginalsAreQuotedAndEachReplyTargetsItsOwnMessage() {
         var words = Lines.quote(new Wire.Reply("a", "1", "At the\ndock", null));

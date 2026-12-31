@@ -195,7 +195,7 @@ async def bad(req):
             role=dict(label="Warden", colors=[0xff947f, 0xf6d994, 0x9acfff]))]))
         photo = next(row for row in server if row.get("seq") == 4124)["files"]
         wave = "<a:wave:910000000000001000>"
-        away = dict(guild=server[0]["guild"].replace("a", "b"), tag="Vale")
+        away = dict(guild=server[0]["guild"].replace("a", "b"), tag=brand["home_guild"][1]["prefix"])
         lines = [(jay, "discord", "Anyone up for a raid?", {}),
                  (jay, "discord", "Meet by the docks", {}),
                  (None, "guild", "We can bring two! Give us five minutes, we are finishing a war on the other side of the map and then we come over", dict(away, author="Ysolde", rank="captain")),

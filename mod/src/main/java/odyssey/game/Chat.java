@@ -169,7 +169,7 @@ public final class Chat {
         for (Component part : parts) all.append(part.getString());
         int[] at = Guild.head(all.toString());
         var ink = parts.getFirst().getStyle().getColor();
-        if (at == null || ink == null || ink.getValue() != 0x55ffff) return null;
+        if (at == null || ink == null || !Guild.aqua(ink.getValue())) return null;
         int start = 0;
         for (Component part : parts) {
             if (start <= at[2]) name = part.getStyle();

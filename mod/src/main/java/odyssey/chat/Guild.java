@@ -10,12 +10,14 @@ public record Guild(String username, String visible, String body) {
     private static final Pattern HEAD = Pattern.compile("([\\x{e000}-\\x{f8ff}\\x{c0000}-\\x{dffff}]+ ){2}([^:\n]{1,64}):");
 
     public record Part(String text, int color, String hover, String insertion, List<Part> children) {
-        public boolean aqua() { return color >> 16 == 85 && (color & 65535) == 65535; }
+        public boolean aqua() { return Guild.aqua(color); }
         boolean leaf() { return children.isEmpty(); }
         boolean is(String value) { return leaf() && text.equals(value); }
         boolean glyphs() { return !text.isEmpty() && text.codePoints().allMatch(Guild::glyph); }
         public void append(StringBuilder out) { out.append(text); for (Part child : children) child.append(out); }
     }
+
+    public static boolean aqua(int color) { return color >> 16 == 85 && (color & 65535) == 65535; }
 
     public static int[] head(String line) {
         var match = HEAD.matcher(line);
