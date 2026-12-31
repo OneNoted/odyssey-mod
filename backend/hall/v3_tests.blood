@@ -327,6 +327,24 @@ test "an unlinked session joins via a home main, gets no relay on the alt and lo
 }
 
 @tag("postgres")
+test "both home guilds read each other's guild chat with the guild and rank of the speaker" {
+    provide { crypto.Unaudited, std.sys.Host, tls.Disabled } {
+        let (db, svc) = test_database(open_room)?
+        defer { db.close() }
+        let rock = number(field(v3_welcome(mut db,mut svc,0)?[0],"relay"),"grant")
+        let dune = number(field(v3_welcome(mut db,mut svc,3)?[0],"relay"),"grant")
+        for (from,to,grant,author,tag) in [(0u64,3u64,rock,"Quartz","Rock"),(3u64,0u64,dune,"Jasper","Dune")] {
+            room_frame(mut db,mut svc,from,std.json.encode(Request3.Line { id: "l", grant, author: author.clone(), text: "Attack at nine", items: [] }))?
+            let own = v3_out(mut svc.hall.peers[from])?
+            assert own.len()==1 && field(own[0],"ok").as_bool()==.Some(true)
+            let line = v3_out(mut svc.hall.peers[to])?
+            assert line.len()==1 && string(line[0],"text")=="Attack at nine" && string(line[0],"author")==author
+            assert string(line[0],"tag")==tag && string(line[0],"rank")=="CHIEF"
+        }
+    }
+}
+
+@tag("postgres")
 test "one event and one ack per request across v2 and v3 observers" {
     provide { crypto.Unaudited, std.sys.Host, tls.Disabled } {
         let (db, svc) = test_database(open_room)?
@@ -436,7 +454,7 @@ test "guild quotes follow guest chat access both live and on resume" {
         let (db, svc) = test_database(open_room)?
         defer { db.close() }
         let sent = std.time.format_rfc3339(std.sys.Clock.wall())
-        let source = RoomMessage { chat: RoomChat { id: FIRST, source: "guild", guild: .Some(HOME), text: "guild line", sent_at: sent.clone() } }
+        let source = RoomMessage { chat: RoomChat { id: FIRST, source: "guild", guild: .Some(HOME), author: .Some("Quartz"), text: "guild line", sent_at: sent.clone() } }
         source.chat.seq = save_message(mut db,"pg_temp",source)?
         let reply = RoomMessage { chat: RoomChat { id: SECOND, source: "discord", text: "reply", sent_at: sent.clone() } }
         quote_message(mut reply,source.chat)
@@ -452,7 +470,7 @@ test "guild quotes follow guest chat access both live and on resume" {
             for frame in frames {
                 let quote = field(frame,"reply")
                 assert string(quote,"id")==FIRST
-                if enabled { assert string(quote,"text")=="guild line" }
+                if enabled { assert string(quote,"text")=="guild line" && string(quote,"author")=="Quartz" }
                 else { assert quote.len()==1 }
             }
         }

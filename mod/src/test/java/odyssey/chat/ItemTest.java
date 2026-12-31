@@ -10,7 +10,7 @@ import org.junit.jupiter.api.Test;
 class ItemTest {
     @Test void labeledItemsAndBoundedPicture() throws Exception {
         var item = new Wire.Item("wynntils", "encoded", "Blade", 123);
-        var chat = new Wire.Chat(1, "id", "guild", null, null, "g", "Pip", "buy encoded", "now", null, null, List.of(item), null);
+        var chat = new Wire.Chat(1, "id", "guild", null, null, "g", "Pip", "buy encoded", "now", null, null, List.of(item), null, null, null);
         assertEquals("buy [Blade]", ItemCard.labels(chat));
         var png = ItemCard.png(java.util.Collections.nCopies(40, new ItemCard.Row("Blade", 123)));
         assertTrue(png.length < 65537);

@@ -24,7 +24,7 @@ import net.minecraft.world.item.ItemStack;
 import odyssey.platform.mixin.ContainerScreenMixin;
 
 public final class Client {
-    public static final int MENU = 101;
+    public static final int MENU = 101, EDGE = 2;
     private static final Minecraft MC = Minecraft.getInstance();
 
     private Client() {}
@@ -39,6 +39,14 @@ public final class Client {
     }
     public static void browse(java.net.URI url) { com.mojang.blaze3d.Blaze3D.openUri(url); }
     public static ItemStack stack(net.minecraft.network.chat.HoverEvent.ShowItem hover) { return hover.item().create(); }
+    public static List<net.minecraft.network.chat.Component> flat(net.minecraft.network.chat.Component line) {
+        List<net.minecraft.network.chat.Component> out = new java.util.ArrayList<>();
+        line.visitWithoutResult((style, text) -> {
+            out.add(net.minecraft.network.chat.Component.literal(text).setStyle(style));
+            return java.util.Optional.empty();
+        }, net.minecraft.network.chat.Style.EMPTY);
+        return out;
+    }
     public static void line(net.minecraft.network.chat.Component line) { MC.player.sendSystemMessage(line); }
     public static void show(Screen screen) { MC.gui.setScreen(screen); }
     public static Screen shown() { return MC.gui.screen(); }

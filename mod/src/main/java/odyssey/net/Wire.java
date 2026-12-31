@@ -23,10 +23,10 @@ public sealed interface Wire {
         public Event { event = java.util.Map.copyOf(event); }
     }
     record Action(String id, String action, String slot, String item, String to, String card, String event, Long revision, Integer price) implements Request {}
-    record Reply(String id, String from, String text) {}
+    record Reply(String id, String from, String text, String author) {}
     record File(String url, String name, String type, long size, Integer width, Integer height) {}
     record Chat(long seq, String id, String source, String from, String account, String guild, String author, String text,
-                String sent_at, Reply reply, Boolean ping, List<Item> items, List<File> files) implements News {
+                String sent_at, Reply reply, Boolean ping, List<Item> items, List<File> files, String tag, String rank) implements News {
         public Chat {
             if (text == null || !text.isBlank() || files == null || files.isEmpty()) body(text, 4000);
             else if (text.length() > 4000) throw new IllegalArgumentException("Invalid attachment caption");

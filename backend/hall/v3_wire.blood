@@ -56,6 +56,7 @@ priv struct PeopleFrame {
 priv struct Quote {
     id: str,
     @std.Json(omit_empty) from: Option<str> = .None,
+    @std.Json(omit_empty) author: Option<str> = .None,
     @std.Json(omit_empty) text: Option<str> = .None,
 }
 
@@ -74,6 +75,8 @@ priv struct RoomChat {
     @std.Json(omit_empty) from: Option<str> = .None,
     @std.Json(omit_empty) account: Option<str> = .None,
     @std.Json(omit_empty) guild: Option<str> = .None,
+    @std.Json(omit_empty) tag: Option<str> = .None,
+    @std.Json(omit_empty) rank: Option<str> = .None,
     @std.Json(omit_empty) author: Option<str> = .None,
     @std.Json(omit_empty) reply: Option<Quote> = .None,
     @std.Json(omit_empty) ping: Option<bool> = .None,

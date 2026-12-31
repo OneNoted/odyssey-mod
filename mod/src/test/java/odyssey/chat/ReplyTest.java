@@ -2,9 +2,8 @@ package odyssey.chat;
 
 import static org.junit.jupiter.api.Assertions.*;
 
-import odyssey.Brand;
+import odyssey.net.Model;
 import odyssey.net.Wire;
-import odyssey.ui.Color;
 import odyssey.ui.Theme;
 import org.junit.jupiter.api.Test;
 
@@ -67,26 +66,39 @@ class ReplyTest {
         assertEquals(Lines.reply("m") + "private", Lines.draft(new Wire.Say("b", "private", "m")));
     }
 
-    @Test void channelAndDiscordUseTheThemeAndGuildKeepsItsOwnTone() {
+    @Test void guildAndDiscordShareTheGuildsToneAndNobodyLooksLikeAGuildPacket() {
         for (String source : java.util.List.of("channel", "discord", "guild")) {
-            var chat = new Wire.Chat(2, "b", source, null, null, null, "Pip", "coming", "now", null, null, null, null);
-            var spans = Lines.chat(chat);
-            boolean guild = source.equals("guild");
-            assertEquals(Lines.safe(Color.mix(Brand.MAIN, Brand.ACCENT, .5)), spans.getFirst().color());
-            assertEquals(guild ? 0x55fffe : Lines.safe(Theme.TEXT), spans.getLast().color());
+            var spans = Lines.chat(new Wire.Chat(2, "b", source, null, null, null, "Pip", "coming", "now", null, null, null, null, null, null));
+            assertEquals(source.equals("channel") ? Lines.safe(Theme.TEXT) : Lines.AQUA, spans.getLast().color());
+            assertEquals("Pip: coming", spans.stream().map(Lines.Span::text).reduce("", String::concat));
             for (var span : spans) assertNotEquals(5636095, span.color());
         }
     }
 
+    @Test void theBadgeIsTheDiscordRankThenTheGameRankAndGuestsSayGuest() {
+        var warden = new Model.Role("Warden", java.util.List.of(0xf0b242));
+        Model.accept(new Model.People(true, java.util.List.of(new Model.Person("1", "Wren", java.util.List.of(new Model.Account("u", "Brannoc", true, null)), warden, null, null, false), new Model.Person("2", "Pip", null, null, null, null, true)), null));
+        assertEquals("Warden", badge("1", "captain").label());
+        assertEquals("Guest", badge("2", null).label());
+        assertEquals("captain", badge(null, "captain").label());
+        var line = new Wire.Chat(2, "b", "guild", null, null, null, "Brannoc", "coming", "now", null, null, null, null, "Vale", "captain");
+        assertEquals("Warden", Lines.badge(line).label());
+        assertEquals("Brannoc", Lines.chat(line).getFirst().text());
+        assertEquals("Ysolde ", Lines.quote(new Wire.Reply("a", null, "At the dock", "Ysolde")).getFirst().text());
+        assertNull(badge(null, null));
+        assertEquals("Wren ", Lines.quote(new Wire.Reply("a", "1", "At the dock", null)).getFirst().text());
+        Model.reset();
+    }
+
+    private static Lines.Badge badge(String from, String rank) { return Lines.badge(new Wire.Chat(2, "b", "guild", from, null, null, "Pip", "coming", "now", null, null, null, null, "Vale", rank)); }
+
     @Test void onlyVisibleOriginalsAreQuotedAndEachReplyTargetsItsOwnMessage() {
-        var quote = new Wire.Reply("a", "1", "At the dock");
-        var spans = Lines.chat(chat(quote));
-        assertEquals("a", spans.getFirst().reply());
-        assertEquals(Lines.QUOTE, spans.getFirst().color());
-        assertTrue(spans.getFirst().text().contains("At the dock"));
-        assertEquals("b", spans.get(1).reply());
-        assertTrue(spans.stream().map(Lines.Span::text).reduce("", String::concat).contains("Unknown: coming"), "someone who left and gave no name");
-        var missing = Lines.chat(chat(new Wire.Reply("a", null, null))).getFirst();
+        var words = Lines.quote(new Wire.Reply("a", "1", "At the\ndock", null));
+        assertEquals("a", words.getLast().reply());
+        assertEquals("At the dock", words.getLast().text());
+        assertEquals("b", Lines.chat(chat(null)).getFirst().reply());
+        assertTrue(Lines.chat(chat(null)).getFirst().text().contains("Unknown"), "someone who left and gave no name");
+        var missing = Lines.quote(new Wire.Reply("a", null, null, null)).getFirst();
         assertNull(missing.reply());
         assertFalse(missing.text().contains("dock"));
         assertNull(Lines.reply("bad id"));
@@ -94,6 +106,6 @@ class ReplyTest {
     }
 
     static Wire.Chat chat(Wire.Reply quote) {
-        return new Wire.Chat(2, "b", "discord", "2", null, null, null, "coming", "now", quote, null, null, null);
+        return new Wire.Chat(2, "b", "discord", "2", null, null, null, "coming", "now", quote, null, null, null, null, null);
     }
 }

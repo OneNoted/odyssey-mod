@@ -5,15 +5,18 @@ import java.util.List;
 import odyssey.Brand;
 import odyssey.net.Model;
 import odyssey.net.Wire;
+import odyssey.settings.Settings;
 import odyssey.ui.Color;
 import odyssey.ui.Theme;
 
 public final class Lines {
     public static final int QUOTE = safe(Color.mix(0x9caecc, Theme.TEXT, .5));
-    private static final int MARKER = safe(Color.mix(Brand.MAIN, Brand.ACCENT, .5));
+    public static final int AQUA = safe(0x55ffff), NAME = 0x00aaaa;
+    private static final List<Integer> PLAIN = List.of(0xa0a0a0);
 
-    public record Span(String text, int color, String hint, String reply, List<Integer> gradient) {
-        Span(String text, int color, String hint, String reply) { this(text, color, hint, reply, null); }
+    public record Badge(String label, List<Integer> colors) {}
+
+    public record Span(String text, int color, String reply, List<Integer> gradient) {
         public Span { text = clean(text); color = safe(color); }
     }
 
@@ -28,38 +31,45 @@ public final class Lines {
         return out.toString();
     }
 
-    static String name(String id, String fallback) {
-        Model.Person person = id == null ? null : Model.current().people().get(id);
-        return person == null ? fallback : person.name();
-    }
+    private static Model.Person person(String id, String player) { return id != null ? Model.current().people().get(id) : player == null ? null : Model.current().named(player); }
+
+    private static Model.Person sender(Wire.Chat chat) { return person(chat.from(), "guild".equals(chat.source()) ? chat.author() : null); }
 
     public static List<Integer> nameColors(Model.Role role) {
-        if (role == null || role.colors().isEmpty() || !odyssey.settings.Settings.ROLE_COLORS.get()) return List.of();
+        if (role == null || role.colors().isEmpty() || !Settings.ROLE_COLORS.get()) return List.of();
         return role.colors().stream().map(color -> safe(Color.lift(color, 0x777d7c, 1.5))).toList();
     }
 
+    public static Badge badge(Wire.Chat chat) {
+        var sender = sender(chat);
+        if (sender != null && sender.guest()) return new Badge("Guest", PLAIN);
+        var colors = sender == null ? List.<Integer>of() : nameColors(sender.role());
+        if (!colors.isEmpty()) return new Badge(sender.role().label(), colors);
+        return chat.rank() == null ? null : new Badge(chat.rank(), PLAIN);
+    }
+
+    private static Span name(Model.Person person, String text, String reply, int plain) {
+        var colors = person == null ? List.<Integer>of() : nameColors(person.role());
+        return new Span(text, colors.isEmpty() ? plain : colors.getFirst(), reply, colors.size() > 1 ? colors : null);
+    }
+
+    public static List<Span> quote(Wire.Reply quote) {
+        if (quote.text() == null) return List.of(new Span("Message unavailable", QUOTE, null, null));
+        var author = person(quote.from(), quote.author());
+        String shown = quote.author() != null ? quote.author() : author == null ? null : author.name();
+        var words = new Span(quote.text().replace('\n', ' '), QUOTE, quote.id(), null);
+        return shown == null ? List.of(words) : List.of(name(author, shown + " ", quote.id(), NAME), words);
+    }
+
     public static List<Span> chat(Wire.Chat chat) {
-        List<Span> line = new ArrayList<>();
-        var quote = chat.reply();
-        if (quote != null) {
-            String preview = quote.text() == null ? "Message unavailable" : name(quote.from(), "Unknown") + ": " + quote.text().replace('\n', ' ');
-            line.add(new Span("↳ " + preview + "\n", QUOTE, null, quote.text() == null ? null : quote.id()));
-        }
-        var sender = chat.from() == null ? null : Model.current().people().get(chat.from());
-        var role = sender == null || !odyssey.settings.Settings.ROLE_COLORS.get() ? null : sender.role();
-        String marker = switch (chat.source()) {
-            case "discord" -> "◆";
-            case "guild" -> "G";
-            default -> sender != null && sender.guest() ? "Guest" : "◇";
-        };
-        boolean guild = "guild".equals(chat.source());
-        line.add(new Span(marker + " ", MARKER, chat.source(), chat.id()));
-        String author = name(chat.from(), chat.author() == null ? "Unknown" : chat.author());
-        var colors = nameColors(role);
-        line.add(new Span(author, colors.isEmpty() ? Brand.ACCENT : colors.getFirst(), role == null ? null : role.label(),
-            chat.id(), colors.size() > 1 ? colors : null));
-        line.add(new Span(": " + ItemCard.labels(chat), guild ? 0x55fffe : Theme.TEXT, null, null));
-        return line;
+        var sender = sender(chat);
+        String author = sender != null && chat.from() != null ? sender.name() : chat.author() == null ? "Unknown" : chat.author();
+        return List.of(name(sender, author, chat.id(), NAME), new Span(": " + ItemCard.labels(chat), "channel".equals(chat.source()) ? Theme.TEXT : AQUA, null, null));
+    }
+
+    public static String face(Wire.Reply quote) {
+        var author = person(quote.from(), quote.author());
+        return author == null || author.accounts().isEmpty() ? null : author.accounts().getFirst().uuid();
     }
 
     public record Shade(List<Integer> colors, double offset) {
