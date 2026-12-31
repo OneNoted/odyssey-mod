@@ -1,0 +1,9 @@
+Terrain data: ©swisstopo
+
+This covers the six mountains in assets/*/peaks.png: Schilthorn, Wetterhorn,
+Eiger, Finsteraarhorn, Matterhorn and Weisshorn. They were rendered from the
+elevation model swissALTI3D of the Federal Office of Topography swisstopo, and
+cut out, lit and coloured for this mod.
+
+Elevation model: https://www.swisstopo.admin.ch/en/height-model-swissalti3d
+Terms of use: https://www.swisstopo.admin.ch/en/terms-of-use-free-geodata-and-geoservices

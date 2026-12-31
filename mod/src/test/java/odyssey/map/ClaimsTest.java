@@ -32,10 +32,10 @@ final class ClaimsTest {
     private static long at(int seconds) { return 5_000_000_000_000L + seconds * 1_000_000_000L; }
 
     @Test
-    void itAsksEveryThirtySecondsAndSendsTheTagBackAsItCame() {
-        for (int second = 0; second <= 60; second++) claims.look(at(second));
+    void itAsksEveryTenSecondsAndSendsTheTagBackAsItCame() {
+        for (int second = 0; second <= 20; second++) claims.look(at(second));
         assertEquals(List.of("null", "W/\"one\"", "W/\"one\""), asked);
-        assertEquals("Flint", claims.look(at(61)).owner("Ridge").name());
+        assertEquals("Flint", claims.look(at(21)).owner("Ridge").name());
     }
 
     @Test
@@ -87,17 +87,12 @@ final class ClaimsTest {
     }
 
     @Test
-    void timesAreShort() {
-        assertEquals(List.of("just now", "5 min", "3 h", "47 h", "2 days"), List.of(Owners.ago(100, 90), Owners.ago(0, 300), Owners.ago(0, 3 * 3600 + 5), Owners.ago(0, 47 * 3600), Owners.ago(0, 48 * 3600)));
-    }
-
-    @Test
     void aServerThatStallsOrSendsTooMuchIsGivenUp() throws Exception {
         CountDownLatch over = new CountDownLatch(1);
         HttpServer server = HttpServer.create(new InetSocketAddress(InetAddress.getLoopbackAddress(), 0), 0);
         server.setExecutor(Executors.newVirtualThreadPerTaskExecutor());
         server.createContext("/", call -> {
-            byte[] some = new byte[call.getRequestURI().getPath().equals("/long") ? 300_000 : 1000];
+            byte[] some = new byte[call.getRequestURI().getPath().equals("/long") ? 600_000 : 1000];
             call.getResponseHeaders().add("ETag", "W/\"one\"");
             call.sendResponseHeaders(200, call.getRequestURI().getPath().equals("/stalls") ? 5000 : 0);
             try (var out = call.getResponseBody()) {

@@ -32,7 +32,7 @@ AT(4) flat out vec4 vEdge0;
 AT(5) flat out vec4 vEdge1;
 AT(6) flat out vec4 vClip;
 AT(7) flat out uvec4 vBits;
-AT(8) flat out vec3 vLight;
+AT(8) flat out vec2 vLight;
 
 #ifdef MODERN
 uniform usamplerBuffer UiQuads;
@@ -72,13 +72,16 @@ void main() {
     else if (chart) {
         vec2 from = floor(rect.xy * UiLens.y + UiLens.zw + 0.5);
         rect = vec4(from, floor((rect.xy + rect.zw) * UiLens.y + UiLens.zw + 0.5) - from);
-    } else rect.y += UiLens.x * float(int(q2.w << 16) >> 16) / 16384.0;
+    } else {
+        float factor = float(int(q2.w << 16) >> 16) / 16384.0, down = UiLens.x * factor;
+        rect.y += abs(factor) == 1.0 ? down : floor(down / view.z + 0.5) * view.z;
+    }
     bool shaped = chart && kind < 2u && ((q2.z >> 13) & 1u) > 0u;
     if (shaped) rect += vec4(pair(q1.z), pair(q1.w) - pair(q1.z));
     if (((q2.z >> 29) & 1u) > 0u) rect += vec4(1.0, 1.0, -2.0, -2.0) * view.z;
     rect = floor(rect + 0.5);
     float presence = mix(float((q1.y >> 16) & 255u), float(q1.y >> 24), k) / 255.0, soft = float(q2.w >> 16);
-    float spread = kind == 1u ? soft + 4.0 * view.z : kind == 2u ? soft : kind == 6u ? view.z : ((q2.z >> 15) & 1u) > 0u ? soft : 0.0, cut = 0.0;
+    float spread = kind == 2u ? soft : kind == 6u ? view.z : ((q2.z >> 15) & 1u) > 0u ? soft : 0.0;
     uvec2 clip = q0.zw;
     if (chart) {
         uvec4 head = words(0);
@@ -86,6 +89,13 @@ void main() {
         float far = log2(max(UiLens.y, 0.0001) / view.z);
         if (q2.x != q2.y) {
             vec2 at = floor(pair(q0.w) * UiLens.y + UiLens.zw + 0.5), near = at + pair(q2.x), away = at + pair(q2.y);
+            vec2 from = upair(head.z) + 3.0 * view.z, to = upair(head.w) - 3.0 * view.z, over = upair(words(1).x), under = upair(words(1).y);
+            if (over.x <= from.x && under.x >= to.x) from.y = max(from.y, under.y + 5.0 * view.z);
+            vec2 moved = clamp(max(from - near, 0.0) - max(away - to, 0.0), pair(q1.z), pair(q1.w)), cut = max(from - near - moved, away + moved - to) / view.z;
+            rect.xy += moved;
+            near += moved;
+            away += moved;
+            presence *= 1.0 - clamp(max(cut.x, cut.y) / 6.0, 0.0, 1.0);
             for (int i = 0; i < 8; i++) {
                 uvec4 two = words(1 + i / 2);
                 uvec2 cover = i % 2 == 0 ? two.xy : two.zw;
@@ -94,23 +104,22 @@ void main() {
             }
         }
         vec2 fade = pair(q2.w) / 1024.0;
-        if (shaped && fade.x != fade.y) presence *= 1.0 - smoothstep(fade.x, fade.y, far);
+        if (shaped && fade.x != fade.y) presence *= 1.0 - 0.45 * smoothstep(fade.x, fade.y, far);
         presence *= clamp((far - band.x) * 25.0, 0.0, 1.0) * clamp((band.y - far) * 25.0, 0.0, 1.0);
         clip = head.zw;
-        cut = float(head.x);
     }
 
     vClip = vec4(upair(clip.x), upair(clip.y));
     vec2 lo = max(rect.xy - spread, vClip.xy), hi = min(rect.xy + rect.zw + spread, vClip.zw);
     vPixel = presence <= 0.0 ? vec2(-1.0) : mix(lo, max(lo, hi), Position.xy);
     vRect = rect;
-    bool plain = kind < 2u;
+    bool plain = kind < 2u || kind == 4u;
     vFill0 = rgba(q3.x);
     vFill1 = plain ? rgba(q3.y) : (q2.z >> 16 & 1u) != 0u ? rgba(q3.w) : vFill0;
     vEdge0 = plain ? rgba(q3.z) : vec4(0.0);
     vEdge1 = plain ? rgba(q3.w) : vec4(0.0);
     vBits = uvec4(q3.yzw, q2.z);
-    vLight = vec3(presence, soft, cut);
+    vLight = vec2(presence, soft);
     gl_Position = vec4(vPixel.x / view.x * 2.0 - 1.0, 1.0 - vPixel.y / view.y * 2.0, 0.0, 1.0);
 }
 #endif

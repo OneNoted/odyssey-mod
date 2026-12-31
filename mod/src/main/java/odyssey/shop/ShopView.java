@@ -11,9 +11,9 @@ import odyssey.net.Asks;
 import odyssey.net.Model;
 import odyssey.net.Wire;
 import odyssey.shop.Looks.Look;
-import odyssey.ui.Color;
 import odyssey.ui.Icon;
 import odyssey.ui.Key;
+import odyssey.ui.Kit;
 import odyssey.ui.Node;
 import odyssey.ui.Paint;
 import odyssey.ui.Parts;
@@ -21,7 +21,7 @@ import odyssey.ui.Theme;
 import odyssey.ui.Ui;
 
 public final class ShopView implements Ui.View {
-    private static final int LEFT = 16, SIDE = 132, RIGHT = 164, EDGE = 432, TOP = 36, GAP = 8, WIDE = 130, TALL = 60, PAGE = 6, HEAD = 56;
+    private static final int SIDE = 132, GAP = 8, WIDE = 130, TALL = 60, HIGH = 3 * TALL + 2 * GAP, PAGE = 6, HEAD = 56;
     private final Faces faces;
     private final Asks asks;
     private final Runnable refresh;
@@ -157,23 +157,17 @@ public final class ShopView implements Ui.View {
         page = Math.min(page, pages() - 1);
         Parts parts = new Parts(ui);
         Theme t = ui.theme();
-        Node window = parts.window(448, 248, parts.tabs().at(10, 6));
-        if (!now.known()) return window.with(Where.of(now).block(ui, door).at(LEFT, TOP).size(EDGE - LEFT, 3 * TALL + 2 * GAP));
-        Where.foot(window, ui, door);
-        if (pays()) {
-            Node purse = parts.purse(data.me().coins());
-            window.with(purse.at(EDGE - purse.wide(), 10));
-        }
-        if (looks == null && now.live() && (data.me() == null || pays())) return window.with(parts.loading().width(EDGE - LEFT).at(LEFT, TOP));
+        Node foot = Where.foot(ui, door);
+        if (!now.known()) return parts.page(null, Where.of(now).block(ui, door), null);
+        if (looks == null && now.live() && (data.me() == null || pays())) return parts.page(null, Node.column(parts.loading()), foot);
         Look look = picked();
-        if (look == null) return window.with((now.live() ? new Where("The shop isn't open yet", "") : Where.of(now)).block(ui, door).at(LEFT, TOP).size(EDGE - LEFT, 3 * TALL + 2 * GAP));
-        window.with(large(parts, t, look).at(LEFT, TOP));
-        Node shelves = Node.stack().at(RIGHT, TOP).size(EDGE - RIGHT, 3 * TALL + 2 * GAP).key("shelf").roll(way -> turn(-way));
+        if (look == null) return parts.page(null, (now.live() ? new Where("The shop isn't open yet", "") : Where.of(now)).block(ui, door), foot);
+        Node shelves = Node.stack().at(SIDE + 16, 0).size(2 * WIDE + GAP, HIGH).key("shelf").roll(way -> turn(-way));
         for (int i = page * PAGE; i < Math.min(shelf().size(), (page + 1) * PAGE); i++) {
             int at = i - page * PAGE;
             shelves.with(cell(parts, t, shelf().get(i), i, shelf().get(i) == look).key("look " + at).at(at % 2 * (WIDE + GAP), at / 2 * (TALL + GAP)));
         }
-        return window.with(shelves);
+        return parts.page(null, Node.column(Node.space(), Node.stack(large(parts, t, look).at(0, 0), shelves).size(SIDE + 16 + 2 * WIDE + GAP, HIGH), Node.space()).center(), foot);
     }
 
     private String account() {
@@ -189,16 +183,16 @@ public final class ShopView implements Ui.View {
         Worn tried = Worn.of(outfit()).with(look);
         boolean has = owned(look), on = wearing(look);
         String state = on ? "Worn" : has ? "Yours" : "";
-        Node side = Node.stack().size(SIDE, 3 * TALL + 2 * GAP).key("large").paint(p -> {
+        Node side = Node.stack().size(SIDE, HIGH).key("large").paint(p -> {
             tried.head(p, faces, account(), (SIDE - HEAD) / 2, 8, HEAD, 1);
             tried.middle(p, name(), SIDE, 76, SIDE - 6, 2, ui.type());
             if (tried.title() != null) middle(p, SIDE, tried.title().words(), 96, t.soft);
             middle(p, SIDE, look.text(), 114, Theme.TEXT);
-            middle(p, SIDE, state, 126, t.quiet);
+            middle(p, SIDE, state, 126, t.bare);
             middle(p, SIDE, trouble, 162, Theme.DANGER);
         });
         pager(side, parts);
-        if (state.isEmpty() && look.price() != null && pays()) side.with(price(parts.purse(look.price()), SIDE, 125));
+        if (state.isEmpty() && look.price() != null && pays()) side.with(price(Kit.edels(ui, look.price(), "", Theme.TEXT, 1), SIDE, 125));
         Node act;
         if (offer != null && !has) act = Node.row(parts.button("Yes, buy", null, Parts.Kind.MAIN, () -> press(look)), parts.button("No", null, Parts.Kind.PLAIN, () -> offer = null)).gap(4);
         else act = parts.button(on ? "Take off" : has ? "Wear" : "Buy", null, on ? Parts.Kind.PLAIN : Parts.Kind.MAIN, () -> press(look));
@@ -209,9 +203,9 @@ public final class ShopView implements Ui.View {
         else if (missing > 0) {
             act.lock("Too expensive");
             if (trouble.isEmpty()) {
-                Node amount = parts.purse(missing);
+                Node amount = Kit.edels(ui, missing, "", Theme.TEXT, 1);
                 int words = ui.type().width("to go", false);
-                side.with(price(Node.row(amount, Node.text("to go", t.quiet).at(amount.wide() + 4, 1)).size(amount.wide() + 3 + words, 10), SIDE, 161));
+                side.with(price(Node.row(amount, Node.text("to go", t.bare).at(amount.wide() + 4, 1)).size(amount.wide() + 3 + words, 10), SIDE, 161));
             }
         }
         side.with(centred(act).at(0, 138));
@@ -224,7 +218,7 @@ public final class ShopView implements Ui.View {
             for (int i = 0; i < pages(); i++) parts.step(p, 5 + i * 9, 6, 7, i == page);
         });
         side.with(centred(parts.bar(parts.key(Icon.BACK, "Earlier looks", false, () -> choose(Math.floorMod(page - 1, pages()) * PAGE)), dots,
-            parts.key(Icon.TO_EAST, "More looks", false, () -> choose((page + 1) % pages() * PAGE)))).at(0, 3 * TALL + 2 * GAP - 21));
+            parts.key(Icon.TO_EAST, "More looks", false, () -> choose((page + 1) % pages() * PAGE)))).at(0, HIGH - 21));
     }
 
     private static Node price(Node node, int room, int y) { return node.at((room - node.wide()) / 2, y); }
@@ -243,8 +237,9 @@ public final class ShopView implements Ui.View {
         Worn alone = Worn.NOTHING.with(look);
         cell.paint(p -> {
             boolean hot = ui.hovered(cell);
-            p.box(0, 0, WIDE, TALL).cut(3).fill(Color.alpha(t.ink, .55)).ring(on ? t.a : hot ? t.trimLit : t.trim, on ? t.b : hot ? t.trimLit : t.trim);
-            if (hot) parts.ground(p, 1, 1, WIDE - 2, TALL - 2, false);
+            Kit.plate(p, WIDE, TALL);
+            if (on) Kit.ground(p, 0, 0, WIDE, TALL, true);
+            else if (hot) Kit.ground(p, 1, 1, WIDE - 2, TALL - 2, false);
             if (look.kind().equals("frame")) alone.head(p, faces, account(), (WIDE - 16) / 2, 14, 16, 1);
             else if (look.words().isEmpty()) alone.middle(p, name(), WIDE, 15, WIDE - 16, 2, ui.type());
             else {
@@ -256,6 +251,6 @@ public final class ShopView implements Ui.View {
             if (ui.focused(cell)) p.focus(3, 3, WIDE - 6, TALL - 6);
         });
         if (has || look.price() == null || !pays()) return cell;
-        return cell.with(price(parts.purse(look.price()), WIDE, 42));
+        return cell.with(price(Kit.edels(ui, look.price(), "", Theme.TEXT, 1), WIDE, 42));
     }
 }

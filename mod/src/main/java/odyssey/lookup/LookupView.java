@@ -12,6 +12,7 @@ import odyssey.map.WorldMap;
 import odyssey.ui.Edit;
 import odyssey.ui.Icon;
 import odyssey.ui.Key;
+import odyssey.ui.Kit;
 import odyssey.ui.Node;
 import odyssey.ui.Paint;
 import odyssey.ui.Parts;
@@ -25,7 +26,7 @@ public final class LookupView implements Ui.View {
     private record Past(String query, int shelf, String title, int[] found, int chosen, int scroll) {}
 
     private static final String HINT = "Search, or try #walkspeed>15";
-    private static final int CELL = 20;
+    private static final int CELL = 20, MOST = 1600;
     private static final List<Shelf> SHELVES = List.of(new Shelf("Everything", Thing.EVERYTHING, EnumSet.allOf(Kind.class)), new Shelf("Weapons", Thing.WEAPON, Set.of(Kind.WEAPON)), new Shelf("Armour", Thing.ARMOUR, Set.of(Kind.ARMOUR)),
         new Shelf("Accessories", Thing.RING, Set.of(Kind.ACCESSORY)), new Shelf("Ingredients", Thing.HERB, Set.of(Kind.INGREDIENT)), new Shelf("Materials and tools", Thing.TOOL, Set.of(Kind.MATERIAL, Kind.TOOL)), new Shelf("Recipes", Thing.SCROLL, Set.of(Kind.RECIPE)),
         new Shelf("Tomes and charms", Thing.BOOK, Set.of(Kind.TOME, Kind.CHARM)), new Shelf("Places", Thing.PIN, Set.of(Kind.PLACE, Kind.TERRITORY)), new Shelf("Events", Thing.EVENT, Set.of(Kind.EVENT)));
@@ -41,7 +42,7 @@ public final class LookupView implements Ui.View {
     private int[] found = new int[0];
     private boolean ready;
     private String title = "", trouble = "", meaning = "";
-    private int shelf, chosen = -1, last, asked = -1;
+    private int shelf, chosen = -1, last, asked = -1, zoom = 1;
     private boolean uses;
     private Node grid;
     private Card card;
@@ -172,7 +173,9 @@ public final class LookupView implements Ui.View {
         if (over >= 0) last = over;
         int shown = current();
         String about = title.isEmpty() ? meaning : title, number = "%,d".formatted(found.length);
-        grid = Node.stack().key("grid").cells(CELL, found.length)
+        zoom = 1;
+        while ((ui.wide() - 280) / (CELL * zoom) * ((ui.high() - 90) / (CELL * zoom)) > MOST) zoom++;
+        grid = Node.stack().key("grid").cells(CELL * zoom, found.length)
             .says("Results", "Grid", shown < 0 ? "nothing found" : all.name(found[shown]) + ", " + (shown + 1) + " of " + found.length, "")
             .act(() -> chosen = ui.cell() < 0 ? shown : ui.cell()).second(() -> {
                 if (ui.cell() >= 0) follow(found[ui.cell()]);
@@ -182,10 +185,10 @@ public final class LookupView implements Ui.View {
         Node field = parts.field("query", all == null ? "" : HINT, Icon.SEARCH, 60, query, "", right).fill();
         Node head = Node.row(trail.isEmpty() ? null : parts.key(Icon.BACK, "Back", false, this::escape), field).gap(5).fill();
         String none = all != null ? "Nothing found" : trouble.isEmpty() ? "Loading" : "Wynncraft can't be reached";
-        Node body = Node.row(rail(parts)).gap(5).pad(4, 0).grow(1);
-        if (shown < 0) body.with(Node.column(Node.words(none, theme.quiet)).pad(4, 7).grow(1));
-        else body.with(grid, card.build(data, found[shown], (way, to) -> go(way, to, found[shown])));
-        return parts.page(head, Node.stack(body), null);
+        Node body = Node.row(Kit.framed(rail(parts).pad(3, 3))).gap(5);
+        if (shown < 0) body.with(Node.column(Node.words(none, theme.bare)).pad(4, 7).grow(1));
+        else body.with(Kit.framed(Node.column(grid).pad(4, 4).grow(1)), card.build(data, found[shown], (way, to) -> go(way, to, found[shown])));
+        return parts.page(head, body, null);
     }
 
     private int current() { return ui.cell() >= 0 && ui.cell() < found.length ? ui.cell() : chosen >= 0 ? chosen : Math.min(last, found.length - 1); }
@@ -205,16 +208,17 @@ public final class LookupView implements Ui.View {
                 search();
             }).yields();
         }
-        return parts.list(shelf, rows).tall(Integer.MAX_VALUE);
+        return parts.list(shelf, rows).gap(1).tall(Integer.MAX_VALUE);
     }
 
     private void cells(Paint p, Parts parts, Catalogue all, int over) {
         int[] rows = ui.rows(grid);
+        int cell = CELL * zoom;
         for (int i = rows[0] * grid.columns(); i < Math.min(found.length, rows[1] * grid.columns()); i++) {
-            int id = found[i], x = i % grid.columns() * CELL, y = i / grid.columns() * CELL;
+            int id = found[i], x = i % grid.columns() * cell, y = i / grid.columns() * cell;
             p.part(id);
-            parts.slot(p, x, y, Card.tint(all, id), i == over, i == chosen);
-            p.sprite(Card.picture(all, id), x + 1, y + 1, Theme.WHITE);
+            parts.slot(p, x, y, cell - 2, Card.tint(all, id), i == over, i == chosen);
+            p.sprite(Card.picture(all, id), x + (cell - 16 * zoom) / 2 - 1, y + (cell - 16 * zoom) / 2 - 1, zoom, Theme.WHITE);
         }
     }
 }

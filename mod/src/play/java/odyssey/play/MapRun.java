@@ -146,6 +146,40 @@ final class MapRun {
         run.shut();
     }
 
+    void page() {
+        command("gamemode spectator @a");
+        Painter.rehearsal = true;
+        command("tp @a 480 150 -1580 200 35");
+        java.nio.file.Path list = java.nio.file.Path.of(System.getProperty("play.owners"));
+        odyssey.map.Claims.start(tag -> new odyssey.map.Claims.Answer(200, "one", java.nio.file.Files.readString(list)));
+        game.waitFor(mc -> odyssey.map.Terrain.now() != null && odyssey.map.Terrain.now().whole(), 1200);
+        Settings.MAP_LIST.write("shut,gathering");
+        open();
+        game.waitFor(mc -> !WorldMap.get().owners().guilds().isEmpty(), 200);
+        game.runOnClient(mc -> WorldMap.get().view.fly(480, -1592, .2, Stage.main().now()));
+        game.waitTicks(40);
+        game.waitFor(mc -> WorldMap.get().settled(), 400);
+        boolean found = false;
+        for (int y = 740; y > 300 && !found; y -= 60) for (int x = 760; x < 1300 && !found; x += 60) {
+            input.setCursorPos(x, y);
+            game.waitTicks(2);
+            found = game.computeOnClient(mc -> WorldMap.get().hovered() instanceof odyssey.map.World.Land land && land.name().equals("Detlas"));
+        }
+        Run.say("found the territory " + found);
+        game.waitTicks(16);
+        shot("map");
+        game.runOnClient(mc -> {
+            WorldMap.get().choose(WorldMap.get().hovered());
+            Stage.main().ui().invalidate();
+        });
+        run.press("Layers");
+        game.waitTicks(10);
+        shot("map-card");
+        run.press("Layers");
+        game.runOnClient(mc -> WorldMap.get().choose(null));
+        run.shut();
+    }
+
     void clip() {
         run.packs("file/wynncraft.zip", true);
         command("gamemode spectator @a");
@@ -159,7 +193,7 @@ final class MapRun {
             Settings.MAP_LIST.write("shut,gathering");
             game.runOnClient(mc -> mc.options.guiScale().set(scale));
             open();
-            Run.say(game.computeOnClient(mc -> "the page is %d by %d dots, a dot is %d pixels".formatted(Stage.main().ui().pageWide(), Stage.main().ui().pageHigh(), Stage.main().ui().dot())));
+            Run.say(game.computeOnClient(mc -> "the page is %d by %d dots, a dot is %d pixels".formatted(Stage.main().ui().wide(), Stage.main().ui().high(), Stage.main().ui().dot())));
             game.waitFor(mc -> !WorldMap.get().owners().guilds().isEmpty(), 200);
             game.runOnClient(mc -> WorldMap.get().view.fly(-110, -3300, -9, Stage.main().now()));
             game.waitTicks(40);
@@ -367,7 +401,7 @@ final class MapRun {
             double ours = game.computeOnClient(mc -> Probe.NANOS[Probe.OURS] / 1e6), theirs = game.computeOnClient(mc -> Probe.NANOS[Probe.GAME] / 1e6);
             Run.say("map %s opening: %.2f ms".formatted(i == 0 ? "first" : "later", took + ours));
             game.waitFor(mc -> WorldMap.get().settled(), 200);
-            if (i == 0) Run.say(game.computeOnClient(mc -> "the page is %d by %d dots, a dot is %d pixels".formatted(Stage.main().ui().pageWide(), Stage.main().ui().pageHigh(), Stage.main().ui().dot())));
+            if (i == 0) Run.say(game.computeOnClient(mc -> "the page is %d by %d dots, a dot is %d pixels".formatted(Stage.main().ui().wide(), Stage.main().ui().high(), Stage.main().ui().dot())));
             Run.say("opening %d: %.2f ms to open, the first frame took %.2f ms of ours and %.2f ms in the game's calls, everything there after %.0f ms, %d quads in %d layers".formatted(i + 1, took, ours, theirs, (System.nanoTime() - from) / 1e6, WorldMap.get().chart.count(), Stage.main().ui().quads.layers()));
             game.waitTicks(10);
             if (i < 2) run.shut();

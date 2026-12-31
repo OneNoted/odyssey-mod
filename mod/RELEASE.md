@@ -10,7 +10,7 @@ If you have the old mod, you don't have to do anything. It brings the new one wh
 **What's new**
 - **Chat:** guild chat and Discord together, now with replies, emoji, pictures and a sound when someone pings you. `/o chat` lets you write to Discord only.
 - **Home:** see who's online and on which world.
-- **Quests:** small goals for every day and every week. They give you levels, and shards for the shop once it opens.
+- **Quests:** small goals for every day and every week. They give you levels, and Edels for the shop once it opens.
 - **Item list:** every item beside your inventory. Search it, or type a sum. Point at an item and press R to see where it comes from, or U to see what it's for.
 - **Map:** the whole world with quests, caves, dungeons and who owns the land. Set a pin and your compass shows the way.
 - **HUD:** compass, shopping list and notices. `/o hud` lets you put everything where you want it.

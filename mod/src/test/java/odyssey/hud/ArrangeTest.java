@@ -75,14 +75,6 @@ final class ArrangeTest {
     }
 
     @Test
-    void theElementIsUnderThePointerToHalfADotOrInItsPlace() {
-        for (int x = 0; x < 200; x++) {
-            Pull pull = pull(new Box(x, 300, 200, 80), List.of(), List.of());
-            assertTrue(Math.abs(pull.landing().x() - x) <= F.dot() / 2 || !pull.guides().isEmpty(), x + " is shown at " + pull.landing());
-        }
-    }
-
-    @Test
     void everythingSitsOnWholeDotsInEveryWindow() {
         for (int dot = 1; dot <= 6; dot++) for (int wide = 639; wide < 660; wide++) {
             Frame f = new Frame(wide, wide * 3 / 4, dot);

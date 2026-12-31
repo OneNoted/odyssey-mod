@@ -93,6 +93,7 @@ public abstract class BrandTask extends DefaultTask {
 
                 public static final String ID = %s, NAME = %s, COMMAND = %s, SERVER = %s, VERSION = %s, BUILT_FOR = %s;
                 public static final int MAIN = 0x%08X, ACCENT = 0x%08X;
+                public static final String[] EMBLEM = {%s};
                 public static final List<Guild> HOME = List.of(%s);
 
                 public static final String VERSION_HEADER = %s, DOMAIN = %s;
@@ -100,7 +101,7 @@ public abstract class BrandTask extends DefaultTask {
 
                 private Brand() {}
             }
-            """.formatted(quote(slug), quote(name), quote(command), quote(server), quote(getModVersion().get()), quote(getBuiltFor().get()), main, accent, guilds,
+            """.formatted(quote(slug), quote(name), quote(command), quote(server), quote(getModVersion().get()), quote(getBuiltFor().get()), main, accent, brand.getString("emblem").strip().lines().map(String::strip).map(BrandTask::quote).collect(java.util.stream.Collectors.joining(", ")), guilds,
                 quote(wire.getString("version_header")),
                 quote(wire.getString("proof_domain")), quote(brand.getString("updates.releases", () -> "")),
                 quote(brand.getString("updates.key", () -> "")), quote(brand.getString("progression.currency.plural", () -> "coins"))));

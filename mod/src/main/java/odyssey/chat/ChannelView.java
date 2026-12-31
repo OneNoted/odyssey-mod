@@ -3,6 +3,7 @@ package odyssey.chat;
 import java.util.List;
 import odyssey.Brand;
 import odyssey.net.Model;
+import odyssey.ui.Kit;
 import odyssey.ui.Node;
 import odyssey.ui.Parts;
 import odyssey.ui.Theme;
@@ -47,16 +48,11 @@ public final class ChannelView implements Ui.View {
             int available = w - 2 * inset - ui.type().width(label, false) - 12;
             String count = offline || denied ? "" : count(snapshot, available, value -> ui.type().width(value, false));
             root.with(Node.stack().size(w, 14).at(x, y - 13).key("channel").paint(p -> {
-                p.box(0, 0, w, 13).cut(2).fill(p.theme.ink);
-                p.box(0, 11, w, 2).fill(p.theme.ink);
+                Kit.strip(p, w, 14);
                 int tint = offline ? Theme.BAD : denied ? p.theme.quiet : guest ? Theme.WHITE : p.theme.b;
                 int used = p.text(label, inset, 3, w - 2 * inset, tint);
                 int room = p.width(count);
                 if (room > 0 && w - used >= room + 12) p.text(count, w - room - inset, 3, room, p.theme.soft);
-                p.part(1);
-                if (offline) for (int at = 0; at < w; at += 8) p.box(at, 13, Math.min(5, w - at), 1).fill(tint);
-                else if (guest || denied) p.box(0, 13, w, 1).fill(tint);
-                else p.line(0, 13, w, 1);
             }));
         }
         if (!options.isEmpty()) {
@@ -78,7 +74,7 @@ public final class ChannelView implements Ui.View {
             int h = size * 16 + 6;
             root.with(Node.stack(new Parts(ui).list(index - first, rows).at(3, 3)).size(w + 6, h)
                 .at(Math.clamp(caret * ui.wide() / width, 3, ui.wide() - w - 9), y - h - (channel ? 16 : 3))
-                .key("choices").paint(p -> p.box(0, 0, w + 6, h).cut(3).fill(p.theme.ink).ring(p.theme.trim, p.theme.trim)));
+                .key("choices").paint(p -> Kit.plate(p, w + 6, h)));
         }
         return root;
     }

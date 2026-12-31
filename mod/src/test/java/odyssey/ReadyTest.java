@@ -19,7 +19,6 @@ final class ReadyTest {
         for (int i = 0; i < 400 && !map.settled(); i++) {
             assertTrue(map.ahead(stage.ui));
             Worker.finish();
-            if (map.tiles() != null) map.tiles().send((pixels, x, y, side) -> {});
         }
         assertTrue(map.settled());
         double x = map.view.x(), z = map.view.z(), far = map.view.far();
@@ -27,7 +26,6 @@ final class ReadyTest {
         stage.frame(1);
         assertTrue(map.settled(), "nothing is missing in the first frame");
         assertTrue(map.chart.count() > Chart.FIRST + 100);
-        assertTrue(map.tiles().shown() > 0);
         assertEquals(x, map.view.x());
         assertEquals(z, map.view.z());
         assertEquals(far, map.view.far());

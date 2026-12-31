@@ -10,12 +10,11 @@ import odyssey.Brand;
 import odyssey.chat.Media;
 
 public final class Folders {
-    private final Path config, cache, map;
+    private final Path config, cache;
 
     public Folders(Path game, Path config) {
         this.config = config;
         cache = game.resolve("." + Brand.ID + "-cache");
-        map = game.resolve("." + Brand.ID + "-map");
     }
 
     public Path settings() { return config.resolve(Brand.ID + ".json"); }
@@ -26,10 +25,8 @@ public final class Folders {
     public Path heads() { return cache.resolve("heads.txt"); }
     public Path home() { return cache.resolve("home.txt"); }
     public Path level() { return cache.resolve("level"); }
-    public Path places() { return cache.resolve("places.bin"); }
     public Path land() { return cache.resolve("land"); }
     public Path pictures() { return cache.resolve("pictures"); }
-    public Path painted() { return map.resolve("painted.bin"); }
 
     public void sweep(Consumer<String> problems) {
         Path old = config.resolve(Brand.ID);

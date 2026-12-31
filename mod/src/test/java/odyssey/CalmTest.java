@@ -9,6 +9,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.function.Consumer;
+import java.util.function.Function;
 import java.util.function.Supplier;
 import java.util.stream.Stream;
 import odyssey.home.HomeView;
@@ -23,6 +24,7 @@ import odyssey.preview.Preview.Stage;
 import odyssey.settings.Settings;
 import odyssey.settings.SettingsView;
 import odyssey.ui.Key;
+import odyssey.ui.Spans;
 import odyssey.ui.Ui;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
@@ -36,7 +38,7 @@ final class CalmTest {
         boolean holds(int px, int py) { return px >= x && px < x + w && py >= y && py < y + h; }
     }
 
-    private record Act(String name, Consumer<Stage> open, Consumer<Stage> act, Rect... places) {
+    private record Act(String name, Consumer<Stage> open, Consumer<Stage> act, List<Function<Stage, Rect>> places) {
         @Override
         public String toString() { return name; }
     }
@@ -48,7 +50,30 @@ final class CalmTest {
         Settings.ROLE_PING.set(true);
     }
 
-    private static Rect in(int x, int y, int w, int h) { return new Rect((x + 16) * 2, (y + 11) * 2, w * 2, h * 2); }
+    private static Function<Stage, Rect> in(int x, int y, int w, int h) { return stage -> new Rect((x + 16) * 2, (y + 11) * 2, w * 2, h * 2); }
+
+    private static Function<Stage, Rect> beside(String name, int wide) {
+        return stage -> {
+            int[] at = Spans.of(stage.ui, name);
+            return new Rect(at[0] * 2, at[1] * 2, wide * 2, at[3] * 2);
+        };
+    }
+
+    private static Function<Stage, Rect> card() {
+        return stage -> {
+            int[] grid = Spans.of(stage.ui, "grid");
+            int left = (grid[0] + grid[2]) * 2, top = grid[1] * 2;
+            return new Rect(left, top, W - left, H - top);
+        };
+    }
+
+    private static Consumer<Stage> over(int column, int row) {
+        return stage -> {
+            Rect cell = cell(column, row).apply(stage);
+            stage.ui.point(cell.x + cell.w / 2, cell.y + cell.h / 2);
+        };
+    }
+
     private static void to(Stage stage, int x, int y) { stage.ui.point((x + 16) * 2, (y + 11) * 2); }
     private static Consumer<Stage> to(int x, int y) { return stage -> to(stage, x, y); }
 
@@ -58,6 +83,8 @@ final class CalmTest {
             stage.ui.point(at[0], at[1]);
         };
     }
+
+    private static Consumer<Stage> open(String query) { return stage -> stage.lookup(query, -16, -11); }
 
     private static Consumer<Stage> click(Consumer<Stage> to) {
         return to.andThen(stage -> {
@@ -75,40 +102,46 @@ final class CalmTest {
         };
     }
 
-    private static Rect cell(int column, int row) { return in(39 + column * 20, 33 + row * 20, 20, 20); }
+    private static Function<Stage, Rect> cell(int column, int row) {
+        return stage -> {
+            int[] grid = Spans.of(stage.ui, "grid");
+            return new Rect((grid[0] + column * 20) * 2, (grid[1] + row * 20) * 2, 40, 40);
+        };
+    }
+
+    private static Act act(String name, Consumer<Stage> open, Consumer<Stage> act) { return new Act(name, open, act, List.of()); }
 
     static Stream<Act> acts() {
-        Consumer<Stage> settings = to("Roles"), lookup = stage -> stage.lookup("", 70, 105);
-        Rect card = in(228, 30, 212, 212);
+        Consumer<Stage> settings = to("Roles"), lookup = open("").andThen(over(1, 3));
         return Stream.of(
-            new Act("the pointer goes from one setting to another", settings, to("Volume")),
-            new Act("and across the groups", to("Chat"), to("World")),
-            new Act("and across the tabs", settings, to("tab Settings")),
-            new Act("the pointer goes across the item grid", lookup, to(130, 85), cell(1, 3), cell(4, 2), card),
-            new Act("far across the item grid", lookup, to(210, 225), cell(1, 3), cell(8, 9), card),
-            new Act("and along its shelves", stage -> stage.lookup("", 25, 45), to(25, 145), in(16, 34, 134, 20), in(16, 134, 134, 20), card),
-            new Act("the pointer goes across Home's list", stage -> HomeScenes.home(stage, () -> Folk.gather(12, 4)).point(260, 96), to(400, 128)),
-            new Act("a letter is typed in Home's search", stage -> {
+            act("the pointer goes from one setting to another", settings, to("Volume")),
+            act("and across the groups", to("Chat"), to("World")),
+            act("and across the tabs", settings, to("tab Settings")),
+            new Act("the pointer goes across the item grid", lookup, over(4, 2), List.of(cell(1, 3), cell(4, 2), card())),
+            new Act("far across the item grid", lookup, over(8, 8), List.of(cell(1, 3), cell(8, 8), card())),
+            new Act("and along its shelves", open("").andThen(to("Weapons")), to("Recipes"), List.of(beside("Weapons", 134), beside("Recipes", 134))),
+            act("the pointer goes across Home's list", stage -> HomeScenes.home(stage, () -> Folk.gather(12, 4)).point(260, 96), to(400, 128)),
+            act("a letter is typed in Home's search", stage -> {
                 HomeScenes.home(stage, () -> Folk.gather(40, 4));
                 stage.ui.type("o");
             }, stage -> stage.ui.type("s")),
-            new Act("the pointer goes over the shop's cards", stage -> to(HomeScenes.shop(stage, new Folk.Desk()), 230, 60), to(370, 130), in(164, 36, 268, 196)),
-            new Act("the wheel turns the shop's page", stage -> to(HomeScenes.shop(stage, new Folk.Desk()), 230, 60), stage -> stage.ui.wheel(-1)),
-            new Act("the connection drops while Home is open", stage -> HomeScenes.home(stage, () -> Folk.gather(12, 4)), stage -> Folk.before(odyssey.net.Standing.UNREACHABLE, () -> Folk.gather(12, 4))),
-            new Act("and comes back", stage -> HomeScenes.home(stage, () -> Folk.before(odyssey.net.Standing.UNREACHABLE, () -> Folk.gather(12, 4))), stage -> Folk.gather(12, 4)),
-            new Act("the pointer goes across the sidebar", stage -> to(stage.sidebar(""), 330, 64), to(400, 118)),
-            new Act("the pointer goes over the map's tools", stage -> stage.map(-600, -2300, -1.6), to(17, 215)),
-            new Act("the search field gets the focus", settings, click(to("Search"))),
-            new Act("the search field loses the focus", click(to("Search")), click(to(300, 230))),
-            new Act("a letter is typed", stage -> stage.ui.type("s"), stage -> stage.ui.type("o")),
-            new Act("a letter is typed over the item grid", stage -> stage.lookup("b", 70, 105), stage -> stage.ui.type("o")),
-            new Act("a letter is typed in the sidebar", stage -> stage.sidebar("b"), stage -> Results.typed("bo")),
-            new Act("the caret goes back", stage -> stage.ui.type("sound"), keys(Key.LEFT, Key.LEFT)),
-            new Act("a group is clicked", settings, click(to("Items"))),
-            new Act("a switch is clicked", settings, click(settings)),
-            new Act("a menu opens", settings, click(to("Sound"))),
-            new Act("Tab goes on", keys(Key.TAB, Key.TAB), keys(Key.TAB)),
-            new Act("the arrow keys go across the item grid", lookup, keys(Key.DOWN, Key.RIGHT), cell(0, 0), cell(1, 0), cell(0, 1), cell(1, 1), cell(1, 3), card, in(228, 0, 212, 30)));
+            new Act("the pointer goes over the shop's cards", stage -> to(HomeScenes.shop(stage, new Folk.Desk()), 230, 60), to(370, 130), List.of(beside("shelf", 268))),
+            act("the wheel turns the shop's page", stage -> to(HomeScenes.shop(stage, new Folk.Desk()), 230, 60), stage -> stage.ui.wheel(-1)),
+            act("the connection drops while Home is open", stage -> HomeScenes.home(stage, () -> Folk.gather(12, 4)), stage -> Folk.before(odyssey.net.Standing.UNREACHABLE, () -> Folk.gather(12, 4))),
+            act("and comes back", stage -> HomeScenes.home(stage, () -> Folk.before(odyssey.net.Standing.UNREACHABLE, () -> Folk.gather(12, 4))), stage -> Folk.gather(12, 4)),
+            act("the pointer goes across the sidebar", stage -> to(stage.sidebar(""), 330, 64), to(400, 118)),
+            act("the pointer goes over the map's tools", stage -> stage.map(-600, -2300, -1.6), to("Closer")),
+            act("the search field gets the focus", settings, click(to("Search"))),
+            act("the search field loses the focus", click(to("Search")), click(to(300, 230))),
+            act("a letter is typed", stage -> stage.ui.type("s"), stage -> stage.ui.type("o")),
+            act("a letter is typed over the item grid", open("b").andThen(over(1, 3)), stage -> stage.ui.type("o")),
+            act("a letter is typed in the sidebar", stage -> stage.sidebar("b"), stage -> Results.typed("bo")),
+            act("the caret goes back", stage -> stage.ui.type("sound"), keys(Key.LEFT, Key.LEFT)),
+            act("a group is clicked", settings, click(to("Chat"))),
+            act("a switch is clicked", settings, click(settings)),
+            act("a menu opens", settings, click(to("Sound"))),
+            act("Tab goes on", keys(Key.TAB, Key.TAB), keys(Key.TAB)),
+            new Act("the arrow keys go across the item grid", lookup, keys(Key.DOWN, Key.RIGHT), List.of(cell(0, 0), cell(1, 0), cell(0, 1), cell(1, 1), cell(1, 3), card())));
     }
 
     private static byte[] look(Stage stage, float now) throws IOException {
@@ -136,19 +169,20 @@ final class CalmTest {
     @ParameterizedTest
     @MethodSource("acts")
     void theAnswerIsThereInTheSameFrameAndNothingElseMoves(Act act) throws IOException {
-        Stage stage = new Stage(Screen.letters(), 2, Screen.MAIN, Screen.ACCENT, false);
+        Stage stage = Screen.stage(2, false);
         act.open.accept(stage);
         stage.frame(1);
         byte[] before = look(stage, 1.8f);
+        Rect[] places = act.places.stream().map(place -> place.apply(stage)).toArray(Rect[]::new);
         act.act.accept(stage);
         byte[] answer = look(stage, 2);
         assertTrue(!changed(before, answer).isEmpty(), "nothing answered");
         for (float later : new float[] {2.016f, 2.05f, 2.1f, 2.2f, 2.5f}) assertEquals("", changed(answer, look(stage, later)), "still changing " + Math.round((later - 2) * 1000) + " ms later");
-        if (act.places.length > 0) assertEquals("", changed(before, answer, act.places), "changed away from what was touched");
+        if (places.length > 0) assertEquals("", changed(before, answer, places), "changed away from what was touched");
     }
 
     private static Stage pages() {
-        Stage stage = new Stage(Screen.letters(), 2, Screen.MAIN, Screen.ACCENT, false);
+        Stage stage = Screen.stage(2, false);
         Stage.library();
         Map<String, Supplier<Ui.View>> tabs = new LinkedHashMap<>();
         Folk.gather(12, 4);
@@ -182,7 +216,7 @@ final class CalmTest {
                 }
                 assertTrue(Math.abs(stage.ui.quads.shift(i, 2.18f, down)) <= Math.max(1, Math.abs(far) * .015f), page + " takes longer than 180 ms");
             }
-            assertTrue(moving.size() < 40, page + ": " + moving.size() + " pieces move, more than the window, its tabs and the planet");
+            assertTrue(moving.size() < 40, page + ": " + moving.size() + " pieces move, more than the window, its tabs and the mountain");
             stage.frame(3);
         }
     }

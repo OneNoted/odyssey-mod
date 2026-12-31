@@ -1,125 +1,110 @@
 package odyssey.map;
 
-import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Comparator;
 import java.util.List;
+import java.util.Map;
+import java.util.TreeMap;
+import java.util.stream.IntStream;
 import odyssey.map.World.Land;
 
 final class Areas {
-    record Box(int guild, int x, int z, int wide, int tall) {}
+    record Box(Land land, int x, int z, int wide, int tall) {}
     record Line(int guild, int x, int z, int wide, int tall, int right, int down) {}
-    record Label(String text, int guild, int x, int z, int wide, int tall) {}
+    record Tag(Owners.Guild guild, List<Land> lands) {}
 
-    static final int CELL = 4, REACH = 24;
-    final List<Box> fills = new ArrayList<>();
-    final List<Line> edges = new ArrayList<>(), seams = new ArrayList<>();
-    final List<Label> labels = new ArrayList<>();
-    private final int left, top, columns, rows;
-    private final short[] land;
-    private final short[] guild;
-
+    static final int GAP = 24, NEAR = 64;
+    private static final int NOTHING = -1, OPEN = Integer.MIN_VALUE;
     final World world;
     final Owners owners;
+    final List<Box> fills = new ArrayList<>();
+    final List<Line> edges = new ArrayList<>(), seams = new ArrayList<>();
+    private final int[] xs, zs, guilds;
+    private final int columns, rows;
+    private final short[] cells;
 
     Areas(World world, Owners owners) {
         this.world = world;
         this.owners = owners;
-        left = Math.floorDiv(world.minX - REACH, CELL) - 1;
-        top = Math.floorDiv(world.minZ - REACH, CELL) - 1;
-        columns = Math.floorDiv(world.maxX + REACH, CELL) + 2 - left;
-        rows = Math.floorDiv(world.maxZ + REACH, CELL) + 2 - top;
-        land = new short[columns * rows];
-        guild = new short[columns * rows];
-        byte[] away = new byte[columns * rows];
-        Arrays.fill(land, (short) -1);
-        Arrays.fill(guild, (short) -1);
-        Arrays.fill(away, Byte.MAX_VALUE);
-        for (int i = 0; i < world.lands.size(); i++) {
-            Land one = world.lands.get(i);
-            for (int z = Math.floorDiv(one.z0() - REACH, CELL); z <= Math.floorDiv(one.z1() + REACH, CELL); z++) for (int x = Math.floorDiv(one.x0() - REACH, CELL); x <= Math.floorDiv(one.x1() + REACH, CELL); x++) {
-                int cx = x * CELL + CELL / 2, cz = z * CELL + CELL / 2, far = Math.max(0, Math.max(Math.max(one.x0() - cx, cx - one.x1()), Math.max(one.z0() - cz, cz - one.z1()))), at = (z - top) * columns + x - left;
-                if (far > REACH || far >= away[at]) continue;
-                away[at] = (byte) far;
-                land[at] = (short) i;
-            }
+        xs = world.lands.stream().flatMapToInt(land -> IntStream.of(land.x0() - 1, land.x0(), land.x1(), land.x1() + 1)).sorted().distinct().toArray();
+        zs = world.lands.stream().flatMapToInt(land -> IntStream.of(land.z0() - 1, land.z0(), land.z1(), land.z1() + 1)).sorted().distinct().toArray();
+        guilds = world.lands.stream().mapToInt(land -> owners.guild(land.name())).toArray();
+        columns = Math.max(0, xs.length - 1);
+        rows = Math.max(0, zs.length - 1);
+        cells = new short[columns * rows];
+        Arrays.fill(cells, (short) NOTHING);
+        for (int i = 0; i < guilds.length; i++) {
+            Land land = world.lands.get(i);
+            int left = Arrays.binarySearch(xs, land.x0()), right = Arrays.binarySearch(xs, land.x1()), bottom = Arrays.binarySearch(zs, land.z1());
+            for (int z = Arrays.binarySearch(zs, land.z0()); z < bottom; z++) Arrays.fill(cells, z * columns + left, z * columns + right, (short) i);
         }
-        int[] holds = world.lands.stream().mapToInt(one -> owners.guild(one.name())).toArray();
-        for (int at = 0; at < land.length; at++) if (land[at] >= 0) guild[at] = (short) holds[land[at]];
+        for (int z = 0; z < rows; z++) close(xs, z * columns, 1);
+        for (int x = 0; x < columns; x++) close(zs, x, columns);
         fill();
-        for (boolean across : new boolean[] {true, false}) lines(across);
-        if (!owners.guilds().isEmpty()) name(owners);
+        for (int z = 1; z < rows; z++) lines(xs, z * columns, 1, zs[z], columns, true);
+        for (int x = 1; x < columns; x++) lines(zs, x, columns, xs[x], 1, false);
+    }
+
+    private int guild(int cell) { return cells[cell] < 0 ? NOTHING : guilds[cells[cell]]; }
+
+    private void close(int[] at, int start, int step) {
+        for (int i = 0, last = -1; i < at.length - 1; i++) {
+            int cell = start + i * step;
+            if (cells[cell] < 0) continue;
+            boolean gap = last >= 0 && last < i - 1 && at[i] - at[last + 1] <= GAP && guild(cell) >= 0 && guild(cell) == guild(start + last * step);
+            for (int j = last + 1; gap && j < i; j++) cells[start + j * step] = cells[cell];
+            last = i;
+        }
     }
 
     private void fill() {
-        boolean[] done = new boolean[guild.length];
+        boolean[] done = new boolean[cells.length];
         for (int z = 0; z < rows; z++) for (int x = 0; x < columns; x++) {
-            int at = z * columns + x, mine = guild[at];
-            if (mine < 0 || done[at]) continue;
-            int wide = 1, tall = 1;
-            while (x + wide < columns && guild[at + wide] == mine && !done[at + wide]) wide++;
-            grow: for (; z + tall < rows; tall++) for (int i = 0; i < wide; i++) if (guild[at + tall * columns + i] != mine || done[at + tall * columns + i]) break grow;
-            for (int j = 0; j < tall; j++) Arrays.fill(done, at + j * columns, at + j * columns + wide, true);
-            fills.add(new Box(mine, (left + x) * CELL, (top + z) * CELL, wide * CELL, tall * CELL));
+            int at = z * columns + x, mine = cells[at], right = x + 1, bottom = z + 1;
+            if (mine < 0 || guilds[mine] < 0 || done[at]) continue;
+            while (right < columns && cells[z * columns + right] == mine && !done[z * columns + right]) right++;
+            while (bottom < rows && same(bottom * columns + x, bottom * columns + right, mine, done)) bottom++;
+            for (int row = z; row < bottom; row++) Arrays.fill(done, row * columns + x, row * columns + right, true);
+            fills.add(new Box(world.lands.get(mine), xs[x], zs[z], xs[right] - xs[x], zs[bottom] - zs[z]));
         }
     }
 
-    private void lines(boolean across) {
-        int runs = across ? rows : columns, steps = across ? columns : rows, next = across ? columns : 1, step = across ? 1 : columns;
-        for (int run = 0; run + 1 < runs; run++) for (int side = 0; side < 3; side++) for (int i = 0, from = 0, open = Integer.MIN_VALUE; i <= steps; i++) {
-            int kind = Integer.MIN_VALUE;
-            if (i < steps) {
-                int a = run * next + i * step, b = a + next, mine = side == 1 ? b : a, other = side == 1 ? a : b;
-                if (side < 2 && guild[mine] >= 0 && guild[mine] != guild[other]) kind = guild[mine];
-                if (side == 2 && land[a] != land[b] && guild[a] == guild[b] && (guild[a] >= 0 || land[a] >= 0 || land[b] >= 0)) kind = guild[a];
-            }
+    private boolean same(int from, int to, int mine, boolean[] done) { return IntStream.range(from, to).allMatch(at -> cells[at] == mine && !done[at]); }
+
+    private void lines(int[] along, int start, int step, int across, int back, boolean flat) {
+        for (int side = 0; side < 3; side++) for (int i = 0, from = 0, open = OPEN; i < along.length; i++) {
+            int kind = i < along.length - 1 ? kind(start + i * step - back, start + i * step, side) : OPEN;
             if (kind == open) continue;
-            if (open != Integer.MIN_VALUE) {
-                int x = (left + (across ? from : run + 1)) * CELL, z = (top + (across ? run + 1 : from)) * CELL, length = (i - from) * CELL, in = side == 0 ? -1 : 0;
-                (side == 2 ? seams : edges).add(new Line(open, x, z, across ? length : 0, across ? 0 : length, across ? 0 : in, across ? in : 0));
+            if (open != OPEN) {
+                int in = side == 0 ? -1 : 0, length = along[i] - along[from];
+                Line line = flat ? new Line(open, along[from], across, length, 0, 0, in) : new Line(open, across, along[from], 0, length, in, 0);
+                (side == 2 ? seams : edges).add(line);
             }
             open = kind;
             from = i;
         }
     }
 
-    private void name(Owners owners) {
-        int[] deep = new int[guild.length], group = new int[guild.length];
-        for (int z = 0; z < rows; z++) for (int x = 0; x < columns; x++) {
-            int at = z * columns + x;
-            if (guild[at] < 0) continue;
-            deep[at] = x == 0 || z == 0 ? 1 : 1 + Math.min(same(at, at - 1, deep), Math.min(same(at, at - columns, deep), same(at, at - columns - 1, deep)));
-        }
-        ArrayDeque<Integer> open = new ArrayDeque<>();
-        for (int start = 0; start < guild.length; start++) {
-            if (guild[start] < 0 || group[start] != 0) continue;
-            int best = start, count = 0;
-            group[start] = 1;
-            open.add(start);
-            while (!open.isEmpty()) {
-                int at = open.poll();
-                count++;
-                if (deep[at] > deep[best]) best = at;
-                for (int to : new int[] {at - 1, at + 1, at - columns, at + columns}) if (to >= 0 && to < guild.length && group[to] == 0 && guild[to] == guild[start]) {
-                    group[to] = 1;
-                    open.add(to);
-                }
-            }
-            if (count < 200) continue;
-            int side = deep[best], x = best % columns - side + 1, z = best / columns - side + 1, wide = side;
-            int from = x, to = x + side;
-            while (from > 0 && column(from - 1, z, side, guild[start])) from--;
-            while (to < columns && column(to, z, side, guild[start])) to++;
-            wide = to - from;
-            labels.add(new Label(owners.guilds().get(guild[start]).prefix(), guild[start], (left + from) * CELL + wide * CELL / 2, (top + z) * CELL + side * CELL / 2, wide * CELL, side * CELL));
-        }
-        labels.sort((a, b) -> Integer.compare(Math.min(b.wide, b.tall * 3), Math.min(a.wide, a.tall * 3)));
+    private int kind(int before, int after, int side) {
+        int mine = guild(side == 1 ? after : before), other = guild(side == 1 ? before : after);
+        if (side < 2) return mine >= 0 && mine != other ? mine : OPEN;
+        if (cells[before] == cells[after] || mine != other) return OPEN;
+        return mine;
     }
 
-    private boolean column(int x, int z, int side, int mine) {
-        for (int i = 0; i < side; i++) if (guild[(z + i) * columns + x] != mine) return false;
-        return true;
+    private static int root(int[] joined, int land) {
+        while (joined[land] != land) land = joined[land];
+        return land;
     }
 
-    private int same(int at, int other, int[] deep) { return guild[at] == guild[other] ? deep[other] : 0; }
+    List<Tag> regions(double near) {
+        int[] joined = IntStream.range(0, guilds.length).toArray();
+        for (int i = 0; i < guilds.length; i++) for (int j = 0; j < i; j++) {
+            if (guilds[i] >= 0 && guilds[i] == guilds[j] && world.lands.get(i).away(world.lands.get(j)) <= near) joined[root(joined, i)] = root(joined, j);
+        }
+        Map<Integer, List<Land>> groups = new TreeMap<>();
+        for (int i = 0; i < guilds.length; i++) if (guilds[i] >= 0) groups.computeIfAbsent(root(joined, i), key -> new ArrayList<>()).add(world.lands.get(i));
+        return groups.values().stream().map(lands -> new Tag(owners.owner(lands.getFirst().name()), lands)).sorted(Comparator.comparingInt(tag -> -tag.lands.size())).toList();
+    }
 }

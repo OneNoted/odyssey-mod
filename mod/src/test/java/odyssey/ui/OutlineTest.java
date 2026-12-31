@@ -18,7 +18,7 @@ final class OutlineTest {
 
     private static int[] draw(int dot, boolean outlined, boolean ink, boolean bold) throws IOException {
         Letters letters = Screen.letters();
-        Preview.Stage stage = new Preview.Stage(letters, dot, 0xFF4F7DF3, 0xFFC4D7FF, true);
+        Preview.Stage stage = Screen.stage(dot, true);
         stage.ui.open(new Ui.View() {
             @Override
             public String title() { return "Test"; }
@@ -54,13 +54,8 @@ final class OutlineTest {
     }
 
     private static Ui show(boolean plain, java.util.function.Consumer<Paint> paint) throws IOException {
-        Ui ui = new Preview.Stage(Letters.own(), 3, 0xFF4F7DF3, 0xFFC4D7FF, true).ui;
-        ui.open(new Ui.View() {
-            @Override
-            public String title() { return "Test"; }
-            @Override
-            public Node build(Ui ui) { return Node.stack().size(200, 60).paint(paint); }
-        }, 0);
+        Ui ui = Screen.stage(3, true).ui;
+        ui.open(Screen.view(page -> Node.stack().size(200, 60).paint(paint)), 0);
         ui.frame(1, WIDE * 3, TALL * 3, 3, true, plain);
         return ui;
     }

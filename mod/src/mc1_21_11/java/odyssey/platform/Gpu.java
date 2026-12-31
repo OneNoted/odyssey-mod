@@ -35,9 +35,9 @@ import odyssey.ui.Chart;
 import odyssey.ui.Quads;
 
 public final class Gpu {
-    public static final int SURFACES = 3;
+    public static final int SURFACES = 3, PASSES = 4, CLOUDS = 3;
     private static final RenderPipeline[] LAYERS = IntStream.range(0, SURFACES * Quads.LAYERS).mapToObj(i -> pipeline("layer" + i, -1)).toArray(RenderPipeline[]::new);
-    private static final RenderPipeline[] BLUR = IntStream.range(0, 3).mapToObj(i -> pipeline("blur" + i, i)).toArray(RenderPipeline[]::new);
+    private static final RenderPipeline[] BLUR = IntStream.range(0, PASSES).mapToObj(i -> pipeline("blur" + i, i)).toArray(RenderPipeline[]::new);
     private static final int[] COUNTS = new int[SURFACES * Quads.LAYERS];
     private static final boolean[] CHARTS = new boolean[SURFACES * Quads.LAYERS];
     private static GpuBufferSlice chart;
@@ -57,8 +57,9 @@ public final class Gpu {
         Identifier shader = Identifier.fromNamespaceAndPath(Brand.ID, "ui");
         RenderPipeline.Builder out = RenderPipeline.builder().withLocation(shader.withSuffix("/" + name)).withVertexShader(shader).withFragmentShader(shader)
             .withDepthTestFunction(DepthTestFunction.NO_DEPTH_TEST).withDepthWrite(false).withSampler("Sampler0");
+        if (blur == CLOUDS) out.withUniform("UiFrame", UniformType.UNIFORM_BUFFER);
         if (blur >= 0) return out.withShaderDefine("BLUR", blur).withoutBlend().withVertexFormat(DefaultVertexFormat.EMPTY, VertexFormat.Mode.TRIANGLES).build();
-        return out.withSampler("Sampler1").withSampler("Sampler2").withSampler("Sampler3").withSampler("Sampler4").withUniform("UiFrame", UniformType.UNIFORM_BUFFER).withUniform("UiQuads", UniformType.TEXEL_BUFFER, TextureFormat.RGBA8)
+        return out.withSampler("Sampler1").withSampler("Sampler2").withSampler("Sampler3").withSampler("Sampler4").withSampler("Sampler5").withUniform("UiFrame", UniformType.UNIFORM_BUFFER).withUniform("UiQuads", UniformType.TEXEL_BUFFER, TextureFormat.RGBA8)
             .withBlend(BlendFunction.TRANSLUCENT).withVertexFormat(DefaultVertexFormat.POSITION_COLOR, VertexFormat.Mode.QUADS).build();
     }
 
@@ -79,6 +80,7 @@ public final class Gpu {
                 pass.setUniform("UiFrame", frame);
                 pass.setUniform("UiQuads", quads);
                 pass.bindTexture("Sampler3", items(), sampler());
+                pass.bindTexture("Sampler5", TARGETS[0], sampler());
                 return COUNTS[i];
             } catch (RuntimeException refused) {
                 Health.refused(refused);
@@ -126,6 +128,7 @@ public final class Gpu {
         try (RenderPass pass = RenderSystem.getDevice().createCommandEncoder().createRenderPass(() -> "UI blur", TARGETS[to], OptionalInt.empty())) {
             pass.setPipeline(BLUR[kind]);
             pass.bindTexture("Sampler0", source, sampler());
+            if (kind == CLOUDS) pass.setUniform("UiFrame", FRAMES[0]);
             pass.draw(0, 3);
         }
     }
@@ -189,6 +192,7 @@ public final class Gpu {
             pass.bindTexture("Sampler2", layer.textureSetup().texure2(), sampler());
             pass.bindTexture("Sampler4", faces == null ? TARGETS[1] : faces, sampler());
             pass.bindTexture("Sampler3", items(), sampler());
+            pass.bindTexture("Sampler5", TARGETS[0], sampler());
             pass.setUniform("UiFrame", frames);
             pass.setUniform("UiQuads", QUADS[0]);
             pass.setVertexBuffer(0, vertices);

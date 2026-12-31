@@ -16,7 +16,7 @@ final class ThingsView implements Ui.View {
     @Override
     public Node build(Ui ui) {
         Parts parts = new Parts(ui);
-        Node window = parts.window(448, 248, parts.tabs().at(10, 6));
+        Node window = parts.window();
         for (Thing thing : Thing.values()) {
             String name = thing.name().charAt(0) + thing.name().substring(1).toLowerCase(Locale.ROOT).replace('_', ' ');
             window.with(Node.stack().size(COLUMN, 16).at(16 + thing.ordinal() / ROWS * COLUMN, 34 + thing.ordinal() % ROWS * ROW).paint(p -> {

@@ -1,7 +1,9 @@
 import asyncio
 import hashlib
 import json
+import socket
 import struct
+import sys
 import tomllib
 import zlib
 from pathlib import Path
@@ -31,6 +33,18 @@ def picture():
                 color = (46, 75, 135) if y % 8 else (125, 163, 209)
             pixels.extend(color)
     return b"\x89PNG\r\n\x1a\n" + block(b"IHDR", struct.pack(">IIBBBBB", 192, 120, 8, 2, 0, 0, 0)) + block(b"IDAT", zlib.compress(pixels)) + block(b"IEND", b"")
+
+
+def film():
+    wide, tall, frames = 160, 120, 12
+    colors = bytes(v for i in range(128) for v in ((i * 53) % 256, (i * 97) % 256, (i * 151) % 256))
+    out = b"GIF89a" + struct.pack("<HHBBB", wide, tall, 0xF6, 0, 0) + colors + b"\x21\xff\x0bNETSCAPE2.0\x03\x01\x00\x00\x00"
+    for frame in range(frames):
+        dots = [1 + frame if (x + y * wide // tall - frame * 13) % wide < 30 else 100 + y // 20 for y in range(tall) for x in range(wide)]
+        codes = b"".join(b"\x80" + bytes(dots[i:i + 120]) for i in range(0, len(dots), 120)) + b"\x81"
+        out += b"\x21\xf9\x04\x04" + struct.pack("<H", 20) + b"\x00\x00\x2c" + struct.pack("<HHHHB", 0, 0, wide, tall, 0) + b"\x07"
+        out += b"".join(bytes([len(codes[i:i + 255])]) + codes[i:i + 255] for i in range(0, len(codes), 255)) + b"\x00"
+    return out + b"\x3b"
 
 
 async def serve(req):
@@ -103,18 +117,6 @@ async def serve(req):
                     await asyncio.sleep(.05)
             await ws.send_json(dict(type="ack", id=key, ok=True))
             continue
-        if row.get("text") in ("past-named", "past-unnamed"):
-            guest = "900000000000000198"
-            photo = next(item for item in server if item.get("seq") == 4124)["files"]
-            if row["text"] == "past-named":
-                await ws.send_json({"type": "chat", "seq": 4128, "id": "m4128", "source": "channel",
-                                    "from": guest, "author": "Mara", "text": "By the oak", "files": photo})
-            else:
-                await ws.send_json({"type": "chat", "seq": 4129, "id": "m4129", "source": "discord",
-                                    "from": guest, "text": "At the lake", "files": photo})
-                await ws.send_json({"type": "chat", "seq": 4130, "id": "m4130", "source": "channel",
-                                    "from": "900000000000000102", "text": "See you there",
-                                    "reply": {"id": "m4128", "from": guest, "text": "By the oak"}})
         if row.get("text") == "scroll":
             await ws.send_json({"type": "chat", "source": "discord", "seq": 4127, "id": "m4127",
                                 "from": "900000000000000102", "text": "Hi <:hello:910000000000000056>"})
@@ -158,45 +160,19 @@ async def delayed(req):
     return ws
 
 
-async def visit(req):
-    if req.path != "/api/v3/ws":
-        return await serve(req)
-    ws = web.WebSocketResponse(protocols=[protocol])
-    await ws.prepare(req)
-    assert (await ws.receive_json())["type"] == "hello"
-    fault["ws"] = ws
-    await ws.send_json(dict(server[1], accounts=server[0]["accounts"]))
-    await ws.send_json(server[4])
-    async for msg in ws:
-        row = msg.json()
-        fault["sent"].append((row["type"], row.get("text")))
-        await ws.send_json(dict(type="ack", id=row["id"], ok=True))
-        if row["type"] == "line":
-            fault["waiting"].set()
-        if row["type"] == "say":
-            await ws.send_json({"type": "chat", "seq": 2, "id": "m2", "source": "channel",
-                                "from": server[0]["person"], "text": "See you there"})
-    return ws
-
-
 async def bad(req):
-    import socket
-
     step = req.match_info["step"]
-    if step in ("start", "guest"):
+    if step == "start":
         if "runner" in fault:
             await fault["runner"].cleanup()
         sock = socket.socket()
         sock.bind(("127.0.0.1", 0))
         app = web.Application()
-        app.router.add_route("*", "/{tail:.*}", visit if step == "guest" else delayed)
+        app.router.add_route("*", "/{tail:.*}", delayed)
         runner = web.AppRunner(app, access_log=None, shutdown_timeout=.2)
         await runner.setup()
         fault.clear()
         fault.update(runner=runner, sock=sock, waiting=asyncio.Event(), release=asyncio.Event(), sent=0)
-        if step == "guest":
-            fault["sent"] = []
-            await web.SockSite(runner, sock).start()
         return web.Response(text=str(sock.getsockname()[1]))
     if step == "slow":
         site = web.SockSite(fault["runner"], fault["sock"])
@@ -205,19 +181,6 @@ async def bad(req):
         await asyncio.wait_for(fault["waiting"].wait(), 20)
     elif step == "release":
         fault["release"].set()
-    elif step == "sharing":
-        await fault["ws"].send_json(dict(server[1], accounts=server[0]["accounts"], guild_chat=True))
-        await fault["ws"].send_json({"type": "chat", "seq": 1, "id": "m1", "source": "guild",
-                                     "from": server[0]["person"], "text": "Welcome aboard"})
-    elif step == "stale":
-        await fault["ws"].send_json(dict(server[0], state="guest", person=server[1]["person"]))
-    elif step == "member":
-        await fault["ws"].send_json(server[0])
-    elif step == "relayed":
-        await asyncio.wait_for(fault["waiting"].wait(), 10)
-    elif step == "verify":
-        await fault["runner"].cleanup()
-        assert fault["sent"] == [("say", "Meet at the docks"), ("line", "Member control")]
     elif step == "page":
         ws = fault["ws"]
         people = server[4]["set"]
@@ -247,14 +210,18 @@ async def bad(req):
 
 
 if __name__ == "__main__":
-    if len(__import__("sys").argv) == 2:
-        path = Path(__import__("sys").argv[1]) / f".{brand['slug']}-cache" / "pictures"
+    if len(sys.argv) == 2:
+        path = Path(sys.argv[1]) / f".{brand['slug']}-cache" / "pictures"
         path.mkdir(parents=True, exist_ok=True)
+        moving = film()
         for link in (file["url"] for row in server for file in row.get("files", [])):
             (path / hashlib.sha256(link.encode()).hexdigest()).write_bytes(picture())
         for number in (55, 56):
             emoji = f"https://cdn.discordapp.com/emojis/9100000000000000{number}.png"
             (path / hashlib.sha256(emoji.encode()).hexdigest()).write_bytes(picture())
+        for number in range(910000000000001000, 910000000000001050):
+            emoji = f"https://cdn.discordapp.com/emojis/{number}.gif"
+            (path / hashlib.sha256(emoji.encode()).hexdigest()).write_bytes(moving)
         raise SystemExit()
     from aiohttp import web
     app = web.Application()

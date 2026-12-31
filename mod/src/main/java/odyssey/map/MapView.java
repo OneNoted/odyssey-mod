@@ -1,50 +1,55 @@
 package odyssey.map;
 
 import static odyssey.ui.Color.alpha;
-import static odyssey.ui.Color.mix;
 
 import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Comparator;
 import java.util.List;
+import java.util.Locale;
+import java.util.Objects;
+import odyssey.home.Rehearsal;
 import odyssey.lookup.Catalogue;
 import odyssey.lookup.Catalogue.Kind;
-import odyssey.lookup.Catalogue.Source;
 import odyssey.lookup.Library;
+import odyssey.map.Owners.Guild;
+import odyssey.map.Owners.Hold;
+import odyssey.map.Owners.Resource;
 import odyssey.map.World.Land;
 import odyssey.map.World.Layer;
 import odyssey.map.World.Spot;
 import odyssey.settings.Settings;
 import odyssey.ui.Edit;
-import odyssey.ui.Host;
 import odyssey.ui.Icon;
 import odyssey.ui.Key;
+import odyssey.ui.Kit;
 import odyssey.ui.Node;
-import odyssey.ui.Paint;
 import odyssey.ui.Parts;
 import odyssey.ui.Theme;
 import odyssey.ui.Thing;
-import odyssey.ui.Type;
 import odyssey.ui.Ui;
 
 public final class MapView implements Ui.View {
+    private enum Panel { SHUT, LAYERS, GUILDS }
     private record Point(int x, int z) {}
 
-    static final int EDGE = 8, TOP = 5, FIELD = 160, CARD = 176, ROWS = 6, STEP = 60, ROOM = 8;
+    private static final int EDGE = 8, GAP = 5, PANEL = 190, CARD = 176, ROW = 16, FACT = 11, STEP = 60, ROOM = 8, STEPS = 5, KEEP = 250_000_000;
     private static final float TWICE = .3f;
     private static boolean prepared;
     private final WorldMap map;
     private final Edit query = new Edit(48, text -> search());
-    private final List<Integer> found = new ArrayList<>();
+    private final List<Object> found = new ArrayList<>();
     private Library.Snapshot data = Library.snapshot();
-    private int[] room = new int[0];
+    private int[] hits = new int[0];
+    private Panel panel = Panel.SHUT;
+    private long looked;
     private int picked;
-    private boolean open;
-    private long counted;
-    private World numbered;
-    private final int[] counts = new int[Layer.values().length + 1];
     private float clicked = -1;
-    private double lastX = -1, lastY = -1, lastFar, lastAtX, lastAtZ;
+    private double lastX = -1, lastY, lastFar, lastAtX, lastAtZ;
+    private boolean moved;
     private Node area;
     private Ui ui;
+    private Theme t;
 
     public MapView() { this(WorldMap.get()); }
 
@@ -53,33 +58,8 @@ public final class MapView implements Ui.View {
     public static void prepare() {
         if (prepared) return;
         prepared = true;
-        Worker.run(() -> {
-            Ui ui = new Ui(new Rehearsal(), new Theme(Theme.WHITE, Theme.WHITE, false));
-            Library.Snapshot nothing = new Library.Snapshot(null, null, null, null, 0);
-            ui.open(new MapView(new WorldMap(() -> nothing)), 0);
-            for (int i = 0; i < 3; i++) {
-                ui.point(900 + i, 500);
-                ui.frame(i / 60f, 1920, 1080, 4, false, false);
-            }
-        });
-    }
-
-    private static final class Rehearsal implements Host, Type {
-        @Override
-        public Type type() { return this; }
-        @Override
-        public String clipboard() { return ""; }
-        @Override
-        public void clipboard(String text) {}
-        @Override
-        public void close() {}
-        @Override
-        public int width(String text, boolean bold) { return text.length() * 6; }
-        @Override
-        public boolean shape(String text, boolean bold, Glyphs out) {
-            out.glyph(0, 0, 5, 8, 0, 0, 5, 8, 0, false);
-            return true;
-        }
+        Library.Snapshot nothing = new Library.Snapshot(null, null, null, null, 0);
+        Rehearsal.of(Theme.WHITE, Theme.WHITE, List.of(() -> new MapView(new WorldMap(() -> nothing))));
     }
 
     @Override
@@ -92,52 +72,93 @@ public final class MapView implements Ui.View {
     public boolean stale() {
         if (ui == null) return true;
         if (ui.plain()) return false;
-        map.point(pointed());
-        boolean changed = map.tick(ui) | recount();
-        if (map == WorldMap.known() && map.lands() && Claims.known() != null) WorldMap.owned(Claims.known().look(System.nanoTime()));
+        Layer pointed = null;
+        if (panel == Panel.LAYERS && found.isEmpty()) for (Layer layer : Layer.values()) if (layer != Layer.GUILDS && ui.on(layer.key)) pointed = layer;
+        map.point(pointed);
+        boolean changed = map.tick(ui);
+        if (map == WorldMap.known() && map.shows(Layer.GUILDS) && Claims.known() != null) WorldMap.owned(Claims.known().look(System.nanoTime()));
         if (!query.text().isBlank() && data.version() != Library.snapshot().version()) {
             search();
             changed = true;
         }
         double x = ui.pointerX(), y = ui.pointerY(), atX = map.view.x(), atZ = map.view.z(), far = map.view.far();
-        if (x == lastX && y == lastY && atX == lastAtX && atZ == lastAtZ && far == lastFar) return changed;
+        moved |= atX != lastAtX || atZ != lastAtZ || far != lastFar;
+        if (moved && panel == Panel.LAYERS && System.nanoTime() - looked > KEEP) {
+            looked = System.nanoTime();
+            moved = false;
+            changed = true;
+        }
+        if (map.view.held() || x == lastX && y == lastY && atX == lastAtX && atZ == lastAtZ && far == lastFar) return changed;
         lastX = x;
         lastY = y;
         lastAtX = atX;
         lastAtZ = atZ;
         lastFar = far;
-        changed |= map.hover(area != null && ui.hovered(area) ? map.under(x - area.left(), y - area.top()) : null);
-        return changed;
+        return changed | map.hover(area != null && ui.hovered(area) ? map.under(x - area.left(), y - area.top()) : null);
     }
 
     private void search() {
         found.clear();
         picked = -1;
         data = Library.snapshot();
-        if (data.search() == null || query.text().isBlank()) return;
-        if (room.length < data.catalogue().size()) room = new int[data.catalogue().size()];
-        int hits = data.search().run(query.text(), room);
-        for (int i = 0; i < hits; i++) if (spot(data.catalogue(), room[i]) != null) found.add(room[i]);
+        String text = query.text().strip().toLowerCase(Locale.ROOT);
+        if (text.isEmpty()) return;
+        for (Guild guild : map.owners().guilds()) {
+            if (guild.prefix().toLowerCase(Locale.ROOT).equals(text) || guild.name().toLowerCase(Locale.ROOT).contains(text)) found.add(guild);
+        }
+        if (data.search() == null) return;
+        Catalogue all = data.catalogue();
+        if (hits.length < all.size()) hits = new int[all.size()];
+        int count = data.search().run(query.text(), hits);
+        for (int i = 0; i < count; i++) {
+            Object place = place(all, hits[i]);
+            if (place != null) found.add(place);
+        }
     }
 
-    private int fitting() { return Math.min(found.size(), ROWS + Math.max(0, ui.pageHigh() - 248) / 16); }
-
-    private static Spot spot(Catalogue all, int id) {
-        Kind kind = all.kind(id);
-        Layer layer = kind == Kind.TERRITORY ? Layer.QUESTS : Layer.of(kind, all.sub(id));
+    private Object place(Catalogue all, int id) {
+        if (all.kind(id) == Kind.TERRITORY) return map.world().named.get(all.name(id));
+        Layer layer = Layer.of(all.kind(id), all.sub(id));
         if (layer == null) return null;
-        for (Source at : all.details(id).sources()) if (at.placed()) return new Spot(id, all.name(id), kind == Kind.TERRITORY ? "Territory" : all.sub(id), layer, at.x(), at.y(), at.z());
-        return null;
+        return all.details(id).sources().stream().filter(Catalogue.Source::placed).findFirst()
+            .map(at -> new Spot(id, all.name(id), all.sub(id), layer, at.x(), at.y(), at.z())).orElse(null);
     }
 
-    private void go(int id) {
-        Spot to = spot(data.catalogue(), id);
-        Object land = null;
-        for (Land one : map.world().lands) if (to.sub().equals("Territory") && one.name().equals(to.name())) land = one;
-        map.choose(land == null ? to : land);
-        map.view.fly(to.x(), to.z(), land == null ? -.625 : -1.125, ui.now());
+    private int rows() { return Math.max(3, (ui.high() - Kit.HEAD - 40) / ROW); }
+    private int fitting() { return Math.min(found.size(), rows()); }
+
+    private int picked() {
+        String held = ui.focus();
+        boolean row = held.startsWith("result ");
+        if (row || picked >= 0) for (int i = 0; i < fitting(); i++) if (ui.on("result " + i)) return i;
+        return Math.min(fitting() - 1, row ? Integer.parseInt(held.substring(7)) : Math.max(0, picked));
+    }
+
+    private int beside() { return Kit.MARGIN + 1 + GAP + (panel == Panel.SHUT && query.text().isEmpty() ? 0 : PANEL + GAP); }
+
+    private void clear() {
+        boolean card = map.chosen() != null, list = panel != Panel.SHUT;
+        map.view.aside((card || list ? PANEL + GAP : 0) + (card && list ? CARD + GAP : 0));
+    }
+
+    private void go(Object to) {
+        map.choose(to);
         query.set("");
         found.clear();
+        clear();
+        double far = map.view.far();
+        switch (to) {
+            case Guild guild -> map.frame(guild, ui.now());
+            case Land land -> map.view.show(land.x(), land.z(), Math.max(far, -.875), ui.now());
+            case Spot spot -> map.view.show(spot.x(), spot.z(), Math.max(far, -.625), ui.now());
+            default -> {}
+        }
+        ui.focusNext("button Close");
+    }
+
+    private void shut() {
+        map.choose(null);
+        ui.focusNext("query");
     }
 
     @Override
@@ -155,60 +176,46 @@ public final class MapView implements Ui.View {
         boolean free = query.text().isEmpty();
         float now = ui.now();
         switch (key) {
+            case PAGE_UP, PAGE_DOWN -> map.view.zoom(key == Key.PAGE_UP ? 1 : -1, now);
             case UP, DOWN -> {
-                if (ui.focus().startsWith("layer ")) return false;
-                if (free) map.view.pan(0, key == Key.UP ? -STEP : STEP, now);
-                else if (ui.focus().startsWith("result ")) return false;
+                int way = key == Key.UP ? -1 : 1;
+                if (!ui.focus().isEmpty() && !ui.focus().equals("query")) return false;
+                if (free) map.view.pan(0, way * STEP, now);
                 else {
-                    picked = Math.clamp(picked() + (key == Key.UP ? -1 : 1), 0, Math.max(0, fitting() - 1));
+                    picked = Math.clamp(picked() + way, 0, Math.max(0, fitting() - 1));
                     ui.park();
                 }
             }
-            case LEFT, RIGHT -> {
-                if (!free) return false;
-                map.view.pan(key == Key.LEFT ? -STEP : STEP, 0, now);
-            }
-            case PAGE_UP, PAGE_DOWN -> map.view.zoom(key == Key.PAGE_UP ? 1 : -1, now);
-            case HOME -> {
-                if (!free) return false;
-                map.view.fly((map.world().minX + map.world().maxX) / 2.0, (map.world().minZ + map.world().maxZ) / 2.0, -9, now);
-            }
             case ENTER -> {
-                if (free || found.isEmpty()) return !free;
-                go(found.get(picked()));
+                if (!found.isEmpty()) go(found.get(picked()));
+                return !free;
             }
             default -> {
-                return false;
+                if (!free) return false;
+                if (key == Key.HOME) map.view.home(now);
+                else if (key == Key.LEFT || key == Key.RIGHT) map.view.pan(key == Key.LEFT ? -STEP : STEP, 0, now);
+                else return false;
             }
         }
         return true;
     }
 
-    private int picked() {
-        String held = ui.focus();
-        boolean row = held.startsWith("result ");
-        if (row || picked >= 0) for (int i = 0; i < fitting(); i++) if (ui.on("result " + i)) return i;
-        return Math.min(fitting() - 1, row ? Integer.parseInt(held.substring(7)) : Math.max(0, picked));
-    }
-
     private void click() {
         double x = ui.pointerX() - area.left(), y = ui.pointerY() - area.top();
         float now = ui.now();
-        if (now - clicked < TWICE) {
-            clicked = -1;
+        boolean twice = now - clicked < TWICE;
+        clicked = twice ? -1 : now;
+        if (twice) {
             map.view.zoom(1, x, y, now);
             return;
         }
-        clicked = now;
         Object under = map.under(x, y);
-        if (under instanceof Layout.Mark mark && mark.spots().size() > ROOM && map.view.far() < View.CLOSEST - .1) map.closer(under, now);
-        else map.choose(under == null ? new Point((int) Math.floor(map.view.worldX(x)), (int) Math.floor(map.view.worldZ(y))) : under);
-        if (map.chosen() != null) ui.focusNext("button Close");
-    }
-
-    private void shut() {
-        map.choose(null);
-        ui.focusNext("query");
+        if (under instanceof Layout.Mark mark && mark.count() > ROOM && map.view.far() < View.CLOSEST - .1) {
+            map.view.fly(mark.x(), mark.z(), map.view.far() + 1.5, now);
+            return;
+        }
+        map.choose(under != null ? under : new Point((int) Math.floor(map.view.worldX(x)), (int) Math.floor(map.view.worldZ(y))));
+        ui.focusNext("button Close");
     }
 
     @Override
@@ -221,250 +228,261 @@ public final class MapView implements Ui.View {
             ui.focusNext("query");
         }
         this.ui = ui;
+        t = ui.theme();
+        clear();
         Parts parts = new Parts(ui);
-        Theme t = ui.theme();
-        int across = ui.pageWide(), down = ui.pageHigh();
-        area = Node.stack().at(1, 2).size(across - 2, down - 3).key("map").says("World map", "Map", "", "Drag to move, scroll to zoom").grip(map.view).act(this::click);
-        List<Node> plates = new ArrayList<>();
+        int rim = Kit.MARGIN + 1, wide = ui.wide() - 2 * rim, tall = ui.high() - 2 * rim, first = Kit.HEAD + GAP;
+        area = Node.stack().at(rim, rim).size(wide, tall).key("map").says("World map", "Map", "", "Drag to move, scroll to zoom").grip(map.view).act(this::click);
+        List<Node> over = new ArrayList<>();
         area.paint(p -> {
-            map.paint(p, 0, 0, across - 2, down - 3, 5);
-            for (int i = 0; i < plates.size(); i++) map.cover(i, plates.get(i).left(), plates.get(i).top(), plates.get(i).width(), plates.get(i).height());
+            map.paint(p, 0, 0, wide, tall);
+            for (int i = 0; i < over.size(); i++) map.cover(i, over.get(i).left(), over.get(i).top(), over.get(i).width(), over.get(i).height());
         });
-        if (ui.plain()) return parts.window(across, down, area, parts.tabs().at(EDGE + 2, TOP + 2));
-        Node tabs = parts.tabs();
-        int room = across - 2 * EDGE - Parts.span(tabs) - 8, lower = room < ui.type().width("Search", false) + 48 ? 25 : 0, wide = lower > 0 ? FIELD : Math.min(FIELD, room), list = Math.max(wide, FIELD), beside = open ? list + 4 : 0;
-        Node window = parts.window(across, down, area, plate(t, tabs, 2).at(EDGE, TOP), panel(parts, t, wide).at(across - EDGE - wide, TOP + 1 + lower));
-        if (list > wide && (open || !found.isEmpty())) {
-            Node below = rows(t, list);
-            window.with(below.paint(p -> plate(p, t, list, below.height())).at(across - EDGE - list, TOP + 26));
-        }
-        Node aim = WorldMap.player() == null ? null : parts.key(Icon.AIM, "Where I am", false, () -> map.view.fly(WorldMap.player().x(), WorldMap.player().z(), -.375, ui.now()));
-        Node tower = parts.tower(parts.key(Icon.PLUS, "Closer", false, () -> map.view.zoom(1, ui.now())), parts.key(Icon.MINUS, "Further away", false, () -> map.view.zoom(-1, ui.now())), aim);
-        window.with(tower.at(EDGE, down - TOP - 2 - (aim == null ? 41 : 61)));
-        if (map.chosen() != null && found.isEmpty()) window.with((map.chosen() instanceof Layout.Mark mark ? group(parts, t, mark) : card(parts, t)).at(across - EDGE - CARD - beside, 32 + lower));
-        else if (map.hovered() instanceof Spot spot) window.with(names(t, List.of(spot)));
-        else if (map.hovered() instanceof Layout.Mark mark) window.with(names(t, mark.spots()));
-        if (map.lands() && map.hovered() instanceof Land land && map.owners().owner(land.name()) != null) window.with(owner(land, t));
-        for (Node kid : window.kids()) if (kid != area) plates.add(kid);
+        Node bar = Node.column(Kit.top(ui)).size(ui.wide() - 2 * Kit.MARGIN, Kit.STRIP).at(Kit.MARGIN, Kit.MARGIN);
+        bar.under(p -> p.box(1, 1, wide, Kit.STRIP - 1).fill(alpha(t.dusk, t.contrast ? 1 : .92)));
+        if (ui.plain()) return parts.window(area, bar);
+        Node window = parts.window(area, bar, panel(parts).at(ui.wide() - rim - GAP - PANEL, first));
+        WorldMap.Player me = WorldMap.player();
+        Node aim = me == null ? null : parts.key(Icon.AIM, "Where I am", false, () -> map.view.show(me.x(), me.z(), -.375, ui.now()));
+        Node closer = parts.key(Icon.PLUS, "Closer", false, () -> map.view.zoom(1, ui.now())), away = parts.key(Icon.MINUS, "Further away", false, () -> map.view.zoom(-1, ui.now()));
+        window.with(parts.tower(closer, away, aim).at(EDGE, ui.high() - 7 - (me == null ? 41 : 61)));
+        if (map.chosen() != null && query.text().isEmpty()) window.with(card(parts).at(ui.wide() - beside() - CARD, panel == Panel.SHUT ? first + 29 : first));
+        Node hint = hint(parts);
+        if (hint != null) window.with(hint.at(EDGE + 25, ui.high() - 7 - hint.high()));
+        for (Node kid : window.kids()) if (kid != area) over.add(kid);
         return window;
     }
 
-    private static void plate(Paint p, Theme t, int w, int h) { p.box(0, 0, w, h).cut(4).fill(mix(t.panel, t.ink, .4)).ring(alpha(t.trim, .9)); }
-
-    private static Node plate(Theme t, Node inside, int pad) {
-        Node out = Node.stack(inside).pad(pad, pad);
-        return out.paint(p -> plate(p, t, out.width(), out.height()));
+    private static Node plate(int wide, List<Node> kids) {
+        kids.removeIf(Objects::isNull);
+        int tall = 6 + kids.stream().mapToInt(Node::high).sum();
+        return Node.column(kids.toArray(Node[]::new)).pad(3, 3).size(wide, tall).under(p -> Kit.plate(p, wide, tall));
     }
 
-    private Node panel(Parts parts, Theme t, int w) {
-        Node panel = Node.column().width(w);
-        Runnable turn = () -> {
-            open = !open;
-            numbered = null;
-            keep();
-        };
-        int word = ui.type().width("Layers", false) + 11;
-        boolean room = w - word - 4 >= 84;
-        int field = w - (room ? word : 17) - 4;
-        panel.with(Node.row(parts.field("query", "Search", Icon.SEARCH, field, query, ""), room ? layers(t, word, turn) : parts.bar(parts.key(Icon.LINES, "Layers", open, turn).key("layers"))).pad(2, 1));
-        if (w >= FIELD) panel.with(rows(t, w));
-        return panel.paint(p -> plate(p, t, w, panel.height()));
-    }
-
-    private Node rows(Theme t, int w) {
-        if (!found.isEmpty()) return results(t, w);
-        Node rows = Node.column().width(w);
-        if (!open) return rows;
-        rows.with(layer(t, w, Thing.GUILD, "Guilds", map.lands(), null, () -> map.lands(!map.lands())));
-        for (Layer layer : Layer.values()) rows.with(layer(t, w, layer.thing, layer.label, map.shows(layer), layer, () -> map.show(layer, !map.shows(layer))));
-        return rows.with(Node.stack().size(w, 3));
-    }
-
-    private Node layers(Theme t, int w, Runnable turn) {
-        Node node = Node.stack().size(w, 18).key("layers").says("Layers", "Button", open ? "open" : "", "").act(turn);
-        return node.paint(p -> {
-            p.text("Layers", 6, 5, w, open || ui.within(node) ? Theme.WHITE : t.quiet);
-            if (open) p.line(6, 15, w - 12, 1);
-            if (ui.focused(node)) p.focus(2, 0, w - 4, 17);
-        });
-    }
-
-    private Node layer(Theme t, int w, Thing icon, String label, boolean on, Layer layer, Runnable turn) {
-        int here = counts[layer == null ? 0 : layer.ordinal() + 1];
-        String many = !on ? "off" : here == 0 ? "" : Integer.toString(here);
-        Node row = Node.stack().size(w, 18).key("layer " + label).says(label, "Layer", on ? "on, " + here + " in view" : "off", "").hue(icon.mark.hue).act(() -> {
-            turn.run();
-            keep();
-        });
+    private Node row(String key, String role, String state, Object mark, String text, String end, boolean on, boolean lit, Runnable act) {
+        Node row = Node.stack().height(ROW).fill().key(key).act(act);
+        if (act != null) row.says(text, role, state, "");
         return row.paint(p -> {
-            boolean lit = ui.within(row);
-            if (lit) new Parts(ui).ground(p, 3, 0, w - 6, 17, false);
-            p.thing(icon, 13 - icon.wide / 2, 9 - icon.tall / 2, on ? 1 : .3);
-            p.text(label, 24, 5, w - 60, !on ? t.trimLit : lit ? Theme.WHITE : t.soft);
-            p.text(many, w - 9 - p.width(many), 5, 40, on ? t.quiet : t.trimLit);
-            if (ui.focused(row)) p.focus(3, 0, w - 6, 17);
+            boolean hot = lit || act != null && (ui.on(key) || ui.focused(row));
+            int w = row.width(), color = !on ? t.faint : hot ? Theme.WHITE : t.soft;
+            if (lit || hot && query.text().isBlank()) Kit.ground(p, 0, 0, w, ROW, lit);
+            Kit.nook(p, 3, 1, 14, !on ? t.key : mark instanceof Thing thing ? thing.glow : (Integer) mark);
+            if (mark instanceof Thing thing) p.thing(thing, 10 - thing.wide / 2, 8 - thing.tall / 2, on ? 1 : .3);
+            else p.box(6, 4, 8, 8).fill((Integer) mark);
+            p.text(text, 21, 4, w - 28 - p.width(end), color);
+            p.text(end, w - 5 - p.width(end), 4, w, on ? t.quiet : t.faint);
+            if (ui.focused(row)) p.focus(3, 3, w - 6, ROW - 6);
         });
+    }
+
+    private Node row(String key, Object what, boolean lit, Runnable act) {
+        return switch (what) {
+            case Guild guild -> row(key, "Guild", "", guild.shown(), guild.name(), Integer.toString(map.owners().count(guild)), true, lit, act);
+            case Land land -> {
+                Guild owner = map.owners().owner(land.name());
+                yield row(key, "Territory", "", owner == null ? t.faint : owner.shown(), land.name(), owner == null ? "" : owner.prefix(), true, lit, act);
+            }
+            case Spot spot -> row(key, "Place", spot.x() + ", " + spot.z(), map.world().thing(spot), spot.name(), "", true, lit, act);
+            default -> throw new IllegalStateException(what.toString());
+        };
+    }
+
+    private Node panel(Parts parts) {
+        Node layers = word("layers", "Layers", Panel.LAYERS), guilds = word("guilds", "Guilds", Panel.GUILDS);
+        Node field = parts.field("query", "Search", Icon.SEARCH, PANEL - 12 - layers.wide() - guilds.wide(), query, "");
+        List<Node> rows = new ArrayList<>(List.of(Node.row(field, layers, guilds).gap(3).height(18)));
+        if (!query.text().isBlank()) for (int i = 0; i < fitting(); i++) {
+            Object at = found.get(i);
+            rows.add(row("result " + i, at, i == picked(), () -> go(at)));
+        }
+        else if (panel == Panel.LAYERS) {
+            for (Layer layer : Layer.values()) {
+                boolean on = map.shows(layer);
+                int here = map.count(layer);
+                String end = !on ? "off" : here == 0 ? "" : Integer.toString(here);
+                rows.add(row(layer.key, "Layer", on ? "on, " + here + " in view" : "off", layer.thing, layer.label, end, on, false, () -> {
+                    map.show(layer, !on);
+                    keep();
+                }));
+            }
+            rows.add(tints(parts));
+        } else if (panel == Panel.GUILDS) rows.add(guilds());
+        return plate(PANEL, rows);
+    }
+
+    private Node word(String key, String label, Panel opens) {
+        Node node = Node.stack().size(ui.type().width(label, false) + 11, 17).key(key).says(label, "Button", panel == opens ? "open" : "", "").act(() -> {
+            panel = panel == opens ? Panel.SHUT : opens;
+            keep();
+        });
+        return node.paint(p -> {
+            boolean on = panel == opens;
+            if (on || ui.within(node)) Kit.ground(p, 1, 0, node.width() - 1, 17, on);
+            p.text(label, 6, 5, node.width() - 6, on || ui.within(node) ? Theme.WHITE : t.quiet);
+            if (ui.focused(node)) p.focus(4, 3, node.width() - 7, 11);
+        });
+    }
+
+    private Node tints(Parts parts) {
+        List<Node> keys = new ArrayList<>();
+        for (WorldMap.Tint tint : WorldMap.Tint.values()) keys.add(parts.key(tint.icon, tint.label, map.tint() == tint, () -> {
+            map.tint(tint);
+            keep();
+        }));
+        return Node.row(Node.text("Colour by", t.soft), Node.space(), parts.bar(keys.toArray(Node[]::new))).center().pad(6, 0).height(25).fill();
+    }
+
+    private Node guilds() {
+        Owners owners = map.owners();
+        List<Guild> all = owners.guilds().stream().filter(guild -> owners.count(guild) > 0).sorted(Comparator.comparingInt(guild -> -owners.count(guild))).toList();
+        int shown = Math.min(all.size(), rows());
+        boolean scrolls = shown < all.size() && (map.chosen() == null || map.chosen() instanceof Guild);
+        Node rows = Node.column().fill().height(shown * ROW).key("list");
+        for (Guild guild : scrolls ? all : all.subList(0, shown)) rows.with(row("guild " + guild.prefix(), guild, guild.equals(map.chosen()), () -> {
+            if (guild.equals(map.chosen())) shut();
+            else go(guild);
+        }));
+        return scrolls ? rows.scroll() : rows;
     }
 
     private void keep() {
-        StringBuilder out = new StringBuilder(open ? "open" : "shut");
-        if (!map.lands()) out.append(",guilds");
-        for (Layer layer : Layer.values()) if (!map.shows(layer)) out.append(',').append(layer.label.toLowerCase(java.util.Locale.ROOT));
-        Settings.MAP_LIST.set(out.toString());
+        StringBuilder out = new StringBuilder(panel == Panel.LAYERS ? "open" : "shut");
+        for (Layer layer : Layer.values()) if (!map.shows(layer)) out.append(',').append(layer.label.toLowerCase(Locale.ROOT));
+        Settings.MAP_LIST.set(out.append(",by").append(map.tint().label.toLowerCase(Locale.ROOT)).toString());
     }
 
     private void recall() {
-        List<String> off = List.of(Settings.MAP_LIST.get().split(","));
-        open = off.getFirst().equals("open");
-        if (map.lands() == off.contains("guilds")) map.lands(!off.contains("guilds"));
-        for (Layer layer : Layer.values()) if (map.shows(layer) == off.contains(layer.label.toLowerCase(java.util.Locale.ROOT))) map.show(layer, !map.shows(layer));
+        List<String> kept = List.of(Settings.MAP_LIST.get().split(","));
+        panel = kept.getFirst().equals("open") ? Panel.LAYERS : Panel.SHUT;
+        for (Layer layer : Layer.values()) map.show(layer, !kept.contains(layer.label.toLowerCase(Locale.ROOT)));
+        for (WorldMap.Tint tint : WorldMap.Tint.values()) if (kept.contains("by" + tint.label.toLowerCase(Locale.ROOT))) map.tint(tint);
     }
 
-    private boolean recount() {
-        if (!open || numbered == map.world() && System.nanoTime() - counted < 250_000_000L) return false;
-        numbered = map.world();
-        counted = System.nanoTime();
-        boolean changed = false;
-        for (int i = 0; i < counts.length; i++) {
-            int now = map.count(i == 0 ? null : Layer.values()[i - 1]);
-            changed |= now != counts[i];
-            counts[i] = now;
-        }
-        return changed;
+    private Node line(String label, String value, int left, int right) { return Node.row(Node.text(label, left), Node.space(), Node.text(value, right)).pad(5, 0).height(FACT).fill(); }
+
+    private Node head(String title, Thing thing, int hue, Runnable shut, Parts parts, Node... lines) {
+        boolean bold = ui.type().width(title, true) < CARD - 34 - (thing == null ? 0 : 15);
+        Node name = Node.text(title, Theme.WHITE);
+        Node top = Node.row(thing == null ? null : parts.thing(thing, 1, 1), bold ? name.bold() : name, Node.space(), shut == null ? null : parts.key(Icon.CLOSE, "Close", false, shut)).gap(3).center().pad(5, 0).height(shut == null ? 15 : 21).fill();
+        int tall = top.high() + Arrays.stream(lines).filter(Objects::nonNull).mapToInt(Node::high).sum() + 3;
+        return Node.column(top).with(lines).height(tall).fill().under(p -> Kit.nook(p, 0, 0, CARD - 6, tall, hue));
     }
 
-    private Layer pointed() {
-        if (open && found.isEmpty()) for (Layer layer : Layer.values()) if (ui.on("layer " + layer.label)) return layer;
-        return null;
+    private Node head(Land land, Runnable shut, Parts parts) {
+        Hold hold = map.owners().of(land.name());
+        Guild guild = map.owners().owner(land.name());
+        if (guild == null) return head(land.name(), null, 0, shut, parts);
+        long now = WorldMap.now(), safe = hold.safe(now);
+        String held = hold.since() == 0 ? "" : "Held " + Owners.ago(hold.since(), now);
+        return head(land.name(), hold.hq() ? Thing.GUILD : null, guild.shown(), shut, parts, line(guild.name(), guild.prefix(), guild.shown(), guild.shown()),
+            hold.since() == 0 ? null : line(held, safe > 0 ? "Safe " + Owners.time(safe) : "", t.quiet, t.b));
     }
 
-    private Node owner(Land land, Theme t) {
-        Owners.Guild guild = map.owners().owner(land.name());
-        Owners.Hold hold = map.owners().of(land.name());
-        String who = guild.name() + " [" + guild.prefix() + "]", how = (hold.hq() ? "Headquarters" : "") + (hold.hq() && hold.since() > 0 ? ", " : "") + (hold.since() > 0 ? "for " + Owners.ago(hold.since(), System.currentTimeMillis() / 1000) : "");
-        int w = 16 + Math.max(ui.type().width(land.name(), false), Math.max(ui.type().width(who, false), ui.type().width(how, false))), h = how.isEmpty() ? 31 : 42;
-        return Node.stack().at(EDGE + 25, ui.pageHigh() - TOP - 2 - h).size(w, h).key("owner").paint(p -> {
-            plate(p, t, w, h);
-            p.text(land.name(), 8, 7, w - 16, Theme.WHITE);
-            p.text(who, 8, 18, w - 16, Theme.readable(0xFF000000 | guild.color(), t.ink));
-            if (!how.isEmpty()) p.text(how, 8, 29, w - 16, t.soft);
-        });
+    private Node levels(Hold hold) {
+        if (hold.treasury() < 0 && hold.defences() < 0) return null;
+        return Node.row(level("Treasury", hold.treasury()), Node.space(), level("Defences", hold.defences())).pad(5, 5).height(27).fill();
     }
 
-    private Node results(Theme t, int w) {
-        Catalogue all = data.catalogue();
-        Node list = Node.column().pad(3, 3).width(w).key("results");
-        int first = picked();
-        for (int i = 0; i < fitting(); i++) {
-            int at = i, id = found.get(i);
-            Spot spot = spot(all, id);
-            Node row = Node.stack().size(w - 6, 16).key("result " + i).says(spot.name(), "Place", spot.sub(), "").act(() -> go(id));
-            list.with(row.paint(p -> {
-                if (at == first) p.box(0, 0, w - 6, 16).cut(2).fill(alpha(t.lit, .85));
-                Thing mark = all.kind(id) == Kind.TERRITORY ? Thing.GUILD : map.world().thing(spot);
-                p.thing(mark, 10 - mark.wide / 2, 8 - mark.tall / 2);
-                p.text(spot.name(), 21, 4, w - 30, at == first || ui.on("result " + at) ? Theme.WHITE : t.soft);
-            }));
-        }
-        return list;
-    }
-
-    private Node names(Theme t, List<Spot> spots) {
-        int rows = Math.min(spots.size(), ROOM), more = spots.size() - rows, w = 0;
-        String rest = more == 0 ? "" : "and " + more + " more";
-        for (int i = 0; i < rows; i++) w = Math.max(w, ui.type().width(spots.get(i).name(), false) + 32);
-        int wide = Math.max(w, ui.type().width(rest, false) + 16), h = 6 + rows * 15 + (more == 0 ? 0 : 13);
-        return Node.stack().at(EDGE + 25, ui.pageHigh() - TOP - 2 - h).size(wide, h).key("names").paint(p -> {
-            plate(p, t, wide, h);
-            for (int i = 0; i < rows; i++) {
-                Thing thing = map.world().thing(spots.get(i));
-                p.thing(thing, 13 - thing.wide / 2, 10 + i * 15 - thing.tall / 2);
-                p.text(spots.get(i).name(), 24, 6 + i * 15, wide - 30, Theme.WHITE);
+    private Node level(String label, int level) {
+        return Node.stack().size(STEPS * 15 - 2, 17).paint(p -> {
+            p.text(label, 0, 0, STEPS * 15, t.quiet);
+            for (int i = 0; i < STEPS; i++) {
+                p.box(i * 15, 11, 13, 5).fill(i <= level ? Owners.HEAT[level] : t.track);
+                if (i <= level && !t.contrast) p.box(i * 15, 11, 13, 1).fill(alpha(Theme.WHITE, .3));
             }
-            if (more > 0) p.text(rest, 8, 6 + rows * 15, wide - 12, t.quiet);
         });
     }
 
-    private Node group(Parts parts, Theme t, Layout.Mark mark) {
-        List<Spot> spots = mark.spots();
-        Node rows = Node.column().width(CARD - 6).key("group");
-        int shown = Math.min(spots.size(), ROOM);
-        for (int i = 0; i < spots.size(); i++) {
-            Spot spot = spots.get(i);
-            Node row = Node.stack().size(CARD - 6, 17).key("spot " + i).says(spot.name(), "Place", spot.x() + ", " + spot.z(), "").act(() -> {
-                map.choose(spot);
-                ui.focusNext("button Close");
-                map.view.fly(spot.x(), spot.z(), Math.max(map.view.far(), -.625), ui.now());
-            });
-            rows.with(row.paint(p -> {
-                Thing thing = map.world().thing(spot);
-                if (ui.within(row)) parts.ground(p, 0, 0, CARD - 6, 17, false);
-                p.thing(thing, 11 - thing.wide / 2, 9 - thing.tall / 2);
-                p.text(spot.name(), 22, 5, CARD - 34, ui.within(row) ? Theme.WHITE : t.soft);
-                if (ui.focused(row)) p.focus(0, 0, CARD - 6, 17);
-            }));
+    private Node stock(Resource one, Hold hold) {
+        int made = hold.made(one), stored = hold.stored(one), limit = hold.limit(one);
+        Node row = Node.stack().height(19).fill();
+        return row.paint(p -> {
+            int wide = row.width() - 26;
+            String kept = Owners.amount(stored) + " / " + Owners.amount(limit);
+            Kit.nook(p, 3, 2, 14, one.thing.glow);
+            p.thing(one.thing, 10 - one.thing.wide / 2, 9 - one.thing.tall / 2);
+            if (made > 0) p.text("%,d/h".formatted(made), 21, 3, wide, t.soft);
+            p.text(kept, 21 + wide - p.width(kept), 3, wide, t.quiet);
+            p.box(21, 13, wide, 2).fill(t.track);
+            if (stored > 0) p.box(21, 13, Math.clamp((long) wide * stored / limit, 1, wide), 2).fill(one.color);
+        });
+    }
+
+    private Node hint(Parts parts) {
+        List<Node> rows = new ArrayList<>();
+        List<Spot> spots = map.hovered() instanceof Layout.Mark mark ? mark.spots() : map.hovered() instanceof Spot spot ? List.of(spot) : List.of();
+        for (Spot spot : spots.subList(0, Math.min(ROOM, spots.size()))) rows.add(row("", spot, false, null));
+        if (spots.size() > ROOM) rows.add(line("and " + (spots.size() - ROOM) + " more", "", t.quiet, t.quiet));
+        if (map.hovered() instanceof Land land && land != map.chosen()) {
+            Hold hold = map.owners().of(land.name());
+            rows.add(head(land, null, parts));
+            rows.add(levels(hold));
+            for (Resource one : Resource.values()) if (hold.made(one) > 0) rows.add(row("", "", "", one.thing, "%,d/h".formatted(hold.made(one)), "", true, false, null));
         }
-        int h = shown * 17;
-        if (spots.size() > ROOM) rows.size(CARD - 6, h).scroll();
-        Node out = Node.stack().size(CARD, h + 27).key("card");
-        out.paint(p -> {
-            plate(p, t, CARD, h + 27);
-            p.text(spots.size() + " places", 8, 8, CARD - 33, t.quiet);
-        });
-        return out.with(parts.key(Icon.CLOSE, "Close", false, this::shut).at(CARD - 21, 4), rows.at(3, 23));
+        int wide = spots.stream().mapToInt(spot -> ui.type().width(spot.name(), false) + 34).max().orElse(CARD);
+        return rows.isEmpty() ? null : plate(wide, rows);
     }
 
-    private Node card(Parts parts, Theme t) {
+    private Node card(Parts parts) {
         Object chosen = map.chosen();
-        String name, kind;
-        int x, y = 0, z;
-        switch (chosen) {
+        List<Node> out = new ArrayList<>(), rows = new ArrayList<>();
+        Pins.Pin pin = switch (chosen) {
             case Land land -> {
-                name = land.name();
-                Owners.Guild owner = map.owners().owner(land.name());
-                kind = owner == null ? "Territory" : owner.name();
-                x = land.x();
-                z = land.z();
+                Hold hold = map.owners().of(land.name());
+                out.add(head(land, this::shut, parts));
+                out.add(levels(hold));
+                for (Resource one : Resource.values()) if (hold.limit(one) > 0 && (hold.made(one) > 0 || hold.stored(one) * 10 >= hold.limit(one))) rows.add(stock(one, hold));
+                if (!rows.isEmpty()) rows.add(Node.stack().height(5));
+                List<Land> way = map.world().route(land, map.owners());
+                Land seat = way.size() > 1 ? way.getLast() : null;
+                if (seat != null) rows.add(row("land " + seat.name(), "Headquarters", "", Thing.GUILD, seat.name(), way.size() - 1 + " away", true, false, () -> go(seat)));
+                for (String link : land.links()) {
+                    Land next = map.world().named.get(link);
+                    if (next != null && next != seat) rows.add(row("land " + link, next, false, () -> go(next)));
+                }
+                yield new Pins.Pin(land.name(), land.x(), 0, land.z(), t.b);
+            }
+            case Guild guild -> {
+                int count = map.owners().count(guild);
+                out.add(head(guild.name(), null, guild.shown(), this::shut, parts, line(guild.prefix(), count + (count == 1 ? " territory" : " territories"), guild.shown(), t.quiet)));
+                for (Land land : map.world().lands) {
+                    if (map.owners().of(land.name()).hq() && guild.equals(map.owners().owner(land.name()))) rows.add(row("land " + land.name(), "Headquarters", "", Thing.GUILD, land.name(), "", true, false, () -> go(land)));
+                }
+                yield null;
+            }
+            case Layout.Mark mark -> {
+                out.add(head(mark.count() + " places", null, 0, this::shut, parts));
+                for (int i = 0; i < mark.count(); i++) {
+                    Spot spot = mark.spots().get(i);
+                    rows.add(row("spot " + i, spot, false, () -> go(spot)));
+                }
+                yield null;
             }
             case Spot spot -> {
-                name = spot.name();
-                kind = spot.sub().replaceFirst("^(Content|Special|Npc) | other$", "");
-                x = spot.x();
-                y = spot.y();
-                z = spot.z();
+                String kind = spot.sub().replaceFirst("^(Content|Special|Npc) | other$", "");
+                Thing thing = map.world().thing(spot);
+                out.add(head(spot.name(), thing, thing.glow, this::shut, parts, line(kind.isEmpty() ? "Place" : Character.toUpperCase(kind.charAt(0)) + kind.substring(1), "", t.quiet, t.quiet)));
+                yield new Pins.Pin(spot.name(), spot.x(), spot.y(), spot.z(), t.b);
             }
-            case Pins.Pin pin -> {
-                name = pin.name();
-                kind = "Pin";
-                x = pin.x();
-                y = pin.y();
-                z = pin.z();
-            }
-            case Point point -> {
-                name = "Near " + map.world().near(point.x, point.z);
-                kind = "Place";
-                x = point.x;
-                z = point.z;
-            }
+            case Pins.Pin own -> own;
+            case Point point -> new Pins.Pin("Near " + map.world().near(point.x, point.z), point.x, 0, point.z, t.b);
             default -> throw new IllegalStateException(chosen.toString());
-        }
-        String title = Character.toUpperCase(name.charAt(0)) + name.substring(1), about = kind.isEmpty() ? "Place" : Character.toUpperCase(kind.charAt(0)) + kind.substring(1), where = x + ", " + z;
-        Pins.Pin pin = chosen instanceof Pins.Pin own ? own : new Pins.Pin(title, x, y, z, t.b);
+        };
+        if (out.isEmpty()) out.add(head(pin.name(), Thing.PIN, Thing.PIN.glow, this::shut, parts));
+        int all = rows.stream().mapToInt(Node::high).sum(), left = ui.high() - Kit.HEAD - 72 - out.stream().filter(Objects::nonNull).mapToInt(Node::high).sum();
+        Node list = Node.column(rows.toArray(Node[]::new)).fill().height(Math.min(all, Math.max(2 * ROW, left))).key("card");
+        if (all > 0) out.add(all > list.high() ? list.scroll() : list);
+        if (pin != null) out.add(buttons(parts, pin));
+        return plate(CARD, out);
+    }
+
+    private Node buttons(Parts parts, Pins.Pin pin) {
         boolean pinned = Pins.all().contains(pin);
-        String copied = y == 0 ? x + " " + z : x + " " + y + " " + z;
-        Node out = Node.stack().size(CARD, 57).key("card").says(title, "Place", where, "");
-        out.paint(p -> {
-            plate(p, t, CARD, 57);
-            p.text(title, 8, 8, CARD - 33, Theme.WHITE);
-            p.text(about, 8, 19, CARD - 41 - p.width(where), t.quiet);
-            p.text(where, CARD - 27 - p.width(where), 19, 90, t.soft);
-        });
-        return out.with(parts.key(Icon.CLOSE, "Close", false, this::shut).at(CARD - 21, 4), Node.row(parts.button(pinned ? "Remove pin" : "Pin", Icon.PIN, Parts.Kind.MAIN, () -> {
+        String at = pin.y() == 0 ? pin.x() + " " + pin.z() : pin.x() + " " + pin.y() + " " + pin.z();
+        return Node.row(parts.button(pinned ? "Unpin" : "Pin", Icon.PIN, Parts.Kind.MAIN, () -> {
             if (!pinned) Pins.add(pin);
-            else {
-                Pins.remove(pin);
-                if (chosen == pin) map.choose(null);
-            }
-        }), parts.button("Copy", null, Parts.Kind.PLAIN, () -> ui.copy(copied))).gap(4).at(8, 32));
+            else Pins.remove(pin);
+            if (pinned && map.chosen() == pin) map.choose(null);
+        }), parts.button(pin.x() + ", " + pin.z(), Icon.COPY, Parts.Kind.PLAIN, () -> ui.copy(at)).tip("Copy")).gap(4).pad(3, 3).height(25).fill();
     }
 }

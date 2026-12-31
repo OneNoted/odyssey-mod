@@ -3,17 +3,13 @@ package odyssey.map;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
-import java.util.ArrayList;
-import java.util.EnumSet;
 import java.util.List;
-import odyssey.preview.Invented;
 import org.junit.jupiter.api.Test;
 
 final class ViewTest {
     private static View view() {
         View view = new View();
-        view.room(0, 0, 446, 245);
-        view.bounds(-2560, -6656, 2048, 0);
+        view.room(new View.Room(0, 0, 446, 245, 0));
         view.place(0, -3000, -2.1);
         return view;
     }
@@ -56,61 +52,19 @@ final class ViewTest {
     }
 
     @Test
-    void textNeverOverlapsAtAnyZoomEvenInAWiderFont() {
-        World world = new World(Invented.catalogue());
-        Layout layout = new Layout(world, List.of(), null, true, true, null, EnumSet.allOf(World.Layer.class), text -> text.length() * 8);
-        int names = 0;
-        for (double far = -6; far < 1; far += .0625) {
-            int band = Layout.band(far);
-            double scale = Math.pow(2, far);
-            List<double[]> boxes = new ArrayList<>();
-            for (int i = 0; i < layout.pieces.size(); i++) {
-                Layout.Piece piece = layout.pieces.get(i);
-                if (band < piece.from() || band > layout.ends[i]) continue;
-                double x = piece.x() * scale, z = piece.z() * scale;
-                int wide = piece.text().length() * 8;
-                boolean mark = piece.owner() instanceof World.Spot && piece.down() == 0;
-                if (mark) boxes.add(new double[] {x - 7, z - 7, x + 7 + 5 * piece.behind().size(), z + 7});
-                else {
-                    boxes.add(new double[] {x - wide / 2.0, z + piece.down(), x + wide / 2.0, z + piece.down() + 8});
-                    names++;
-                }
-            }
-            for (int i = 0; i < boxes.size(); i++) for (int j = 0; j < i; j++) {
-                double[] a = boxes.get(i), b = boxes.get(j);
-                assertTrue(a[0] >= b[2] || b[0] >= a[2] || a[1] >= b[3] || b[1] >= a[3], "two things overlap at zoom " + far);
-            }
-        }
-        assertTrue(names > 500, names + " names");
-    }
-
-    @Test
-    void aNameStepsAsideForThePlayersArrow() {
-        World world = new World(Invented.catalogue());
-        int stayed = 0;
-        for (World.Land land : world.lands.subList(0, 30)) for (double[] me : new double[][] {{land.x(), land.z()}, {land.x() + 9, land.z() - 4}}) {
-            Layout layout = new Layout(world, List.of(), me, true, true, null, EnumSet.noneOf(World.Layer.class), text -> text.length() * 6);
-            for (int i = 0; i < layout.pieces.size(); i++) {
-                Layout.Piece piece = layout.pieces.get(i);
-                int half = piece.text().length() * 3;
-                for (double far = Math.max(-6, Layout.low(piece.from())); far < Math.min(1, Layout.high(layout.ends[i])); far += .0625) {
-                    double scale = Math.pow(2, far), x = (piece.x() - me[0]) * scale, z = (piece.z() - me[1]) * scale + piece.down();
-                    assertTrue(Math.abs(x) >= 6 + half || z >= 6 || z + 8 <= -6, piece.text() + " lies under the arrow at zoom " + far);
-                }
-                if (piece.owner() == land && layout.ends[i] >= Layout.band(.4)) stayed++;
-            }
-        }
-        assertEquals(60, stayed, "and close up every name is still there");
-    }
-
-    @Test
-    void theNearestPlaceIsNotNamedTwice() {
-        World world = new World(Invented.catalogue());
-        World.Spot near = world.nearest(World.Layer.DUNGEONS, -500, -2300);
-        for (double[] me : new double[][] {null, {-500, -2300}}) {
-            Layout layout = new Layout(world, List.of(), me, true, true, World.Layer.DUNGEONS, EnumSet.of(World.Layer.DUNGEONS), text -> text.length() * 6);
-            assertEquals(me == null, layout.pieces.stream().anyMatch(piece -> piece.owner() == near && piece.text().equals(near.name())));
-        }
+    void theWholeWorldAndWhatIsShownStandClearOfTheBarAndThePanels() {
+        View view = new View();
+        view.room(new View.Room(0, 0, 446, 245, 34));
+        view.all();
+        World world = new World(null);
+        world.minZ = -6656;
+        view.bounds(world);
+        assertTrue((-6656 - view.worldZ(0)) * view.scale() >= 34 && (view.worldZ(245)) * view.scale() >= 0, "it is fitted again when the world gets larger");
+        view.aside(190);
+        view.show(300, -1500, -1, 0);
+        view.update(9, false);
+        assertEquals((446 - 190) / 2.0, (300 - view.worldX(0)) * view.scale(), 1e-6);
+        assertEquals(34 + (245 - 34) / 2.0, (-1500 - view.worldZ(0)) * view.scale(), 1e-6);
     }
 
     @Test

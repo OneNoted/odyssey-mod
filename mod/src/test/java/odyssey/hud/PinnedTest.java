@@ -8,9 +8,10 @@ import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.List;
+import odyssey.Screen;
 import odyssey.net.Model;
 import odyssey.preview.Errands;
-import odyssey.preview.Letters;
+import odyssey.preview.Yard;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -39,7 +40,7 @@ final class PinnedTest {
         if (element.empty()) return "";
         StringBuilder out = new StringBuilder();
         element.size(new odyssey.ui.Type() {
-            private final odyssey.ui.Type letters = Letters.own();
+            private final odyssey.ui.Type letters = Screen.letters();
 
             @Override
             public int width(String text, boolean bold) {
@@ -76,7 +77,7 @@ final class PinnedTest {
         send(Errands.guild(9, "open"), Errands.week(3, 1, "open"), Errands.raids(2, "finished"));
         assertEquals("Complete 2 guild raids|2 / 2|", shown());
         now.seconds += Pinned.STAY;
-        assertEquals("Finish 8 lootruns|3 / 8|", shown());
+        assertEquals("Finish 8 world events|3 / 8|", shown());
         send(Errands.guild(9, "open"));
         assertEquals("Fight 100 wars together|9 / 100|", shown(), "one that left the list doesn't stay");
         send(Errands.guild(100, "paid"));
@@ -117,7 +118,7 @@ final class PinnedTest {
     void theWayThatIsFurtherAlongShows() throws IOException {
         Tracked.keep("w1");
         send(Errands.week(3, 1, "open"));
-        assertEquals("Finish 8 lootruns|3 / 8|", shown());
+        assertEquals("Finish 8 world events|3 / 8|", shown());
         send(Errands.week(3, 3, "open"));
         assertEquals("Be around on 4 days|3 / 4|", shown());
     }
@@ -169,22 +170,10 @@ final class PinnedTest {
         private final odyssey.preview.Preview.Stage stage;
         private final Hud hud = new Hud(null);
 
-        Drawn() throws IOException {
-            stage = new odyssey.preview.Preview.Stage(Letters.own(), 2, 0xFF4F7DF3, 0xFFC4D7FF, false);
+        Drawn(){
+            stage = Screen.stage(2, false);
             stage.ui.calm();
-            stage.ui.open(new HudView(hud, new HudView.Outside() {
-                @Override
-                public List<Box> taken() { return List.of(); }
-
-                @Override
-                public int scale() { return 2; }
-
-                @Override
-                public void done() {}
-
-                @Override
-                public void settings(String about) {}
-            }), 0);
+            stage.ui.open(new HudView(hud, new Yard()), 0);
         }
 
         void to(double seconds) {
@@ -227,6 +216,6 @@ final class PinnedTest {
             drawn.to(t);
             assertEquals(0, drawn.moving(t), "the next one takes nothing over from it");
         }
-        assertEquals("Finish 8 lootruns|3 / 8|", shown());
+        assertEquals("Finish 8 world events|3 / 8|", shown());
     }
 }

@@ -30,6 +30,7 @@ public final class Ui {
 
     private record Spot(Node node, int left, int top, int right, int bottom, boolean scrolls) {}
 
+    private static final int AHEAD = 400;
     private static final float NEVER = 1e9f;
     private static final int LEAVING = 100, ROW = 24;
     private static final String CRAMPED = "Make the window larger";
@@ -43,15 +44,16 @@ public final class Ui {
     private Theme theme;
     private View view;
     private Paint paint;
+    private final Stars sky = new Stars();
     private Node scroller, held, window, trail;
     private int width, height, dot;
     private double pointerX = -1, pointerY = -1, pulled;
     private boolean parked;
-    private long hover, focus, press, told;
+    private long hover, focus, press;
     private String[] wanted = {};
     private double grabX, grabY;
-    private boolean living, dirty, fresh, keyboard, still, plain, closing, turning, calm, shift, cramped, turned, covered, shaded;
-    private float now, opened, closed, changed, risen, fallen, scrollFrom, scrollSpeed, scrollStart;
+    private boolean living, dirty, fresh, keyboard, still, plain, closing, turning, calm, shift, cramped, turned, covered;
+    private float now, opened, closed, risen, fallen, scrollFrom, scrollSpeed, scrollStart;
     private int scroll, reach, base, near, far;
     private double rolled;
 
@@ -70,7 +72,6 @@ public final class Ui {
         fallen = back ? (now - closed) * 1000 : NEVER;
         this.view = view;
         this.now = opened = now;
-        shaded = covered;
         closing = turning = false;
         dirty = fresh = true;
         hover = focus = press = 0;
@@ -81,9 +82,7 @@ public final class Ui {
     }
 
     public void covered(boolean covered) { this.covered = covered; }
-    boolean shaded() { return shaded; }
     public void calm() { calm = true; }
-    boolean calmly() { return calm; }
     public int dot() { return dot; }
     public boolean plain() { return plain; }
     public int width() { return width; }
@@ -97,9 +96,7 @@ public final class Ui {
     }
     public int wide() { return width / dot; }
     public int high() { return height / dot; }
-    public int pageWide() { return Math.clamp(wide() - 32, 432, 640); }
-    public int pageHigh() { return Math.clamp(high() - 22, 240, 400); }
-    public boolean roomy() { return pageWide() >= 560 && pageHigh() >= 330; }
+    public boolean roomy() { return wide() >= 560 && high() >= 330; }
     public void tabs(Map<String, Supplier<View>> tabs) { this.tabs = tabs; }
     public Map<String, Supplier<View>> tabs() { return tabs; }
     public View view() { return view; }
@@ -215,7 +212,7 @@ public final class Ui {
         boolean changed = dirty |= view.stale();
         for (int i = 0; dirty && i < 4; i++) repaint();
         float rise = closing ? risen : still || calm ? NEVER : (now - opened) * 1000, fall = closing ? still ? NEVER : (now - closed) * 1000 : -fallen;
-        frame.putFloat(0, now).putInt(4, since(rise, fall)).putInt(8, width | height << 14 | dot << 28).putInt(12, (turning ? 1 : 0) | (covered ? 2 : 0));
+        frame.putFloat(0, now).putInt(4, since(rise, fall)).putInt(8, width | height << 14 | dot << 28).putInt(12, (turning ? 1 : 0) | (covered ? 2 : 0) | (still ? 4 : 0));
         frame.putFloat(16, (scroll() - base) * dot);
         Chart chart = paint.chart;
         if (chart != null) {
@@ -233,15 +230,20 @@ public final class Ui {
     public Chart chart() { return paint == null ? null : paint.chart; }
     public List<Paint.Label> labels() { return paint.labels; }
     public List<Paint.Item> items() { return paint.items; }
+    private Supplier<Integer> coins;
+    public void coins(Supplier<Integer> coins) { this.coins = coins; }
+    Integer coins() { return coins == null ? null : coins.get(); }
     public List<Paint.Body> bodies() { return paint == null ? List.of() : paint.bodies; }
     public Theme theme() { return theme; }
     Node window() { return window; }
+    public boolean clouded() { return paint != null && paint.clouded; }
     public Type type() { return host.type(); }
     public Tray tray() { return host.tray(); }
     public boolean sprites() { return paint != null && paint.sprites; }
     void tick() { host.tick(); }
     boolean dragged(Node node) { return held != null && held.id == node.id; }
     public float scrolled() { return (scroll - base) * dot; }
+    public int scrolled(float factor) { return Math.abs(factor) == 1 ? Math.round(scrolled() * factor) : Math.round((scroll - base) * factor) * dot; }
     public String title() { return view.title(); }
 
     private float scroll() { return scroll + Motion.offset(Motion.GLIDE, Math.max(0, now - scrollStart), Motion.length(Motion.GLIDE), scrollFrom, scrollSpeed); }
@@ -270,7 +272,8 @@ public final class Ui {
         paint.clip(0, 0, width / dot + 1, height / dot + 1);
         quads.begin();
         root.id = 1;
-        draw(root, 0, 0, width / dot + 1, height / dot + 1, false, true, 0);
+        draw(root, 0, 0, width / dot + 1, height / dot + 1, false, true);
+        if (clouded()) sky.stars(paint, window, scroller);
         if (held == null) for (Spot spot : spots) if (spot.node.id == (keyboard ? focus : hover) && spot.node.tip != null) tip(spot.node, spot.scrolls);
         reach = scroller == null ? 0 : Math.max(0, scroller.lines - scroller.size[1]);
         if (scroll > reach) glide(reach);
@@ -289,7 +292,7 @@ public final class Ui {
         if (held == null) point(pointerX, pointerY);
     }
 
-    private void draw(Node node, int left, int top, int right, int bottom, boolean scrolls, boolean shown, long other) {
+    private void draw(Node node, int left, int top, int right, int bottom, boolean scrolls, boolean shown) {
         if (node.modal) {
             spots.clear();
             window = node;
@@ -303,15 +306,7 @@ public final class Ui {
         }
         if (scrolls && (node.at[1] + node.size[1] <= near || node.at[1] >= far)) shown = false;
         if (shown) {
-            if (node.fades) {
-                long said = Paint.number(node.told());
-                if (said != told) changed = now;
-                told = said;
-                other = now - changed < Motion.length(Motion.GLIDE) ? said : 0;
-            }
-            if (node.act != null || node.pace >= 0) other = 0;
-            paint.enter(node.id + other, node.at[0], node.at[1], node.size[0], node.size[1]);
-            if (other != 0) paint.pace(Motion.GLIDE, false, 0, 0);
+            paint.enter(node.id, node.at[0], node.at[1], node.size[0], node.size[1]);
             if (node.unit > 0) paint.pixels(node.left, node.top, node.unit);
             if (node.pace >= 0) paint.pace(node.pace, node.known, node.pushX, node.pushY);
             if (node.text() != null) words(node);
@@ -324,15 +319,16 @@ public final class Ui {
             top = node.at[1];
             right = left + node.size[0];
             bottom = top + node.size[1];
-            near = top + (int) Math.min(scroll(), scroll) - node.size[1];
-            far = bottom + (int) Math.max(scroll(), scroll) + node.size[1];
+            int spare = Math.min(node.size[1], AHEAD);
+            near = top + (int) Math.min(scroll(), scroll) - spare;
+            far = bottom + (int) Math.max(scroll(), scroll) + spare;
             scrolls = true;
             paint.clip(left, top, right, bottom);
             paint.flow(-1, base);
         }
         if (shown && node.under != null) node.under.accept(paint);
         marked |= paint.marked();
-        for (Node kid : node.kids) draw(kid, left, top, right, bottom, scrolls, shown, other);
+        for (Node kid : node.kids) draw(kid, left, top, right, bottom, scrolls, shown);
         if (!node.scrolls) {
             if (!marked && shown) mark(node);
             return;
@@ -345,7 +341,7 @@ public final class Ui {
         paint.enter(node.id, node.at[0], node.at[1], node.size[0], node.size[1]);
         paint.flow((float) (track - thumb) / more, base);
         int wide = node.rail % 2 == 0 ? 4 : 3;
-        paint.box(node.size[0] - (node.rail + wide) / 2, 0, wide, thumb).cut(1).fill(theme.bar);
+        paint.box(node.size[0] - (node.rail + wide) / 2, 0, wide, thumb).fill(theme.line);
         paint.flow(0, 0);
     }
 
@@ -369,8 +365,7 @@ public final class Ui {
         paint.enter(Paint.number("tip"), Math.clamp(x, 2, Math.max(2, wide() - w - 2)), y, w, 15);
         if (scrolls) paint.flow(-1, base);
         paint.cover(0, 0, w, 15);
-        paint.box(0, 2, w, 14).cut(2).fill(theme.contrast ? 0 : Parts.SHADE);
-        paint.box(0, 0, w, 15).cut(2).fill(theme.raised, theme.panel).ring(theme.trimLit);
+        Kit.plate(paint, w, 15);
         paint.text(name, 7, 4, w, Theme.TEXT);
         paint.flow(0, 0);
     }
@@ -378,7 +373,7 @@ public final class Ui {
     private Node cramped() {
         int wide = host.type().width(CRAMPED, false) + 19;
         return Node.stack().size(wide, 23).key("cramped").paint(p -> {
-            p.box(0, 0, wide, 23).cut(3).fill(theme.panel, theme.deep).ring(theme.trim);
+            Kit.plate(p, wide, 23);
             p.text(CRAMPED, 10, 8, wide, Theme.TEXT);
         });
     }
@@ -407,11 +402,6 @@ public final class Ui {
     public boolean within(Node node) {
         for (Node at = trail; at != null && !closing; at = at.parent) if (at.id == node.id) return true;
         return false;
-    }
-    public String hint() {
-        Node node = find(keyboard ? focus : hover);
-        if (node != null && node.twin != null) node = node.twin;
-        return node == null ? "" : node.lock != null ? node.lock : node.help;
     }
     public void focusNext(String... keys) { wanted = keys; }
     private Node active() {

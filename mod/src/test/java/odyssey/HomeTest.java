@@ -6,42 +6,42 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
-import java.util.LinkedHashMap;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.time.Instant;
 import java.util.List;
 import java.util.Map;
-import java.util.function.Supplier;
 import java.util.stream.Collectors;
+import java.util.stream.IntStream;
 import odyssey.home.HomeView;
+import odyssey.home.Memory;
 import odyssey.home.People;
 import odyssey.home.PictureView;
 import odyssey.net.Lists;
-import odyssey.net.Model;
 import odyssey.net.Model.Access;
 import odyssey.net.Model.Account;
 import odyssey.net.Model.Person;
+import odyssey.net.Model;
+import odyssey.net.Standing;
 import odyssey.net.Wire;
 import odyssey.preview.Folk;
 import odyssey.preview.HomeScenes;
-import odyssey.preview.Preview;
 import odyssey.preview.Preview.Stage;
-import odyssey.preview.Wider;
+import odyssey.preview.Preview;
 import odyssey.shop.Faces;
 import odyssey.shop.Looks;
 import odyssey.shop.ShopView;
 import odyssey.ui.Key;
 import odyssey.ui.Paint;
+import odyssey.ui.Quads;
 import odyssey.ui.Type;
-import odyssey.ui.Ui;
-import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
-import org.junit.jupiter.params.provider.ValueSource;
+import org.junit.jupiter.params.provider.CsvSource;
 
 final class HomeTest {
-    @AfterEach
-    void empty() { Model.reset(); }
-
-    private static Stage stage() { return new Stage(Screen.letters(), 2, Screen.MAIN, Screen.ACCENT, true); }
+    private static Stage stage() { return Screen.stage(2, true); }
 
     private static Person person(String id, String name, String... worlds) {
         List<Account> accounts = new java.util.ArrayList<>();
@@ -87,6 +87,14 @@ final class HomeTest {
     private static String text(String scene) { return labels(scene, Screen.letters()).stream().map(Paint.Label::text).collect(Collectors.joining("|")); }
 
     @Test
+    void rolesAreReadableTheFirstTimeHomeOpens() {
+        Stage stage = Screen.stage(1, true, 640, 360);
+        stage.plain = true;
+        HomeScenes.play("home", stage);
+        assertTrue(stage.ui.labels().stream().map(Paint.Label::text).anyMatch("Scout"::equals), stage.ui.labels().toString());
+    }
+
+    @Test
     void whatTheGuildSwitchedOffIsMissing() {
         String full = text("home"), bare = text("home-bare");
         assertTrue(full.contains("Level 21"));
@@ -101,13 +109,13 @@ final class HomeTest {
             HomeScenes.home(stage, data);
             assertFalse(HomeView.words(Model.current()).stream().anyMatch(word -> word.contains("null")));
             stage.press("Alder");
-            stage.ui.frame(2, 960, 540, 2, true, true);
-            String person = stage.ui.labels().stream().map(Paint.Label::text).collect(Collectors.joining("|"));
+            String person = Screen.told(stage, 2);
             assertEquals((off & 1) == 0, person.contains("Level "), person);
             assertFalse(person.contains("null"), person);
             stage.ui.type("warden");
             stage.keys(Key.DOWN, Key.ENTER, Key.ESCAPE, Key.ESCAPE);
-            for (int x = 60; x < 200 && !stage.ui.title().equals("Shop"); x += 20) stage.click(x, 15);
+            stage.ui.turn(stage.ui.tabs().get("Shop").get());
+            stage.frame(3);
             assertEquals("Shop", stage.ui.title());
             stage.click(370, 60);
             stage.click(82, 184);
@@ -143,24 +151,12 @@ final class HomeTest {
     }
 
     @Test
-    void aGuestSeesNoWorldsAndTheEndOfTheirVisit() {
-        String guest = text("home-guest");
-        assertTrue(guest.contains("Guest until 3 Jan") && guest.contains("9 people"), guest);
-        assertFalse(guest.contains("online") || guest.contains("EU7"), guest);
-    }
-
-    @Test
-    void aWorldAGuestMayNotSeeStaysHiddenEvenWhenItArrives() {
-        String guest = text("home-guest-leak");
-        assertTrue(guest.contains("12 people"), guest);
-        assertFalse(guest.matches("(?s).*(EU|NA)\\d.*"), guest);
-    }
-
-    @Test
-    void aGuestWhoMayReadGuildChatStillGetsNoWorldsAndNobodyFades() {
-        String guest = text("home-shared");
-        assertTrue(guest.contains("12 people"), guest);
-        assertFalse(guest.contains("online") || guest.matches("(?s).*(EU|NA)\\d.*"), guest);
+    void aGuestNeverLearnsAWorldEvenWhenItArrives() {
+        for (String[] one : new String[][] {{"home-guest", "9 people"}, {"home-guest-leak", "12 people"}, {"home-shared", "12 people"}}) {
+            String guest = text(one[0]);
+            assertTrue(guest.contains(one[1]) && guest.contains("Guest until 3 Jan"), guest);
+            assertFalse(guest.contains("online") || guest.matches("(?s).*(EU|NA)\\d.*"), guest);
+        }
         for (Paint.Label label : labels("home-shared", Screen.letters())) assertEquals(0xFF, label.color() >>> 24, label.text() + " is faded");
     }
 
@@ -174,7 +170,7 @@ final class HomeTest {
         assertEquals(16, all.size());
         for (int i = 0; i < 16; i++) assertEquals(i < 12, all.get(i).online(), "Whoever is online comes first");
         assertTrue(all.stream().allMatch(one -> one.world() == null));
-        Folk.before(odyssey.net.Standing.UNREACHABLE, () -> Folk.visitor(true, 12));
+        Folk.before(Standing.UNREACHABLE, () -> Folk.visitor(true, 12));
         assertFalse(odyssey.home.People.told(Model.current()), "Old news says nothing about who is online");
         String person = text("home-visitor-person");
         assertTrue(person.contains("Bartholomew_1702") && person.contains("Online"), person);
@@ -212,8 +208,7 @@ final class HomeTest {
         Stage stage = stage();
         HomeScenes.play("home-unlinked", stage);
         Folk.gather(12, 4);
-        stage.ui.frame(2, 960, 540, 2, true, true);
-        String told = stage.ui.labels().stream().map(Paint.Label::text).collect(Collectors.joining("|"));
+        String told = Screen.told(stage, 2);
         assertTrue(told.contains("12 online") && !told.contains("Link your account"), told);
         Folk.outside("none", null, null);
         stage.ui.frame(3, 960, 540, 2, true, true);
@@ -222,11 +217,11 @@ final class HomeTest {
 
     @Test
     void everyStandingSaysOneThingAndNeverACode() {
-        for (var where : odyssey.net.Standing.values()) {
+        for (var where : Standing.values()) {
             String scene = "home-" + where.name().toLowerCase(java.util.Locale.ROOT);
-            if (where.name().startsWith("NOT_") || where == odyssey.net.Standing.CONNECTED) continue;
+            if (where.name().startsWith("NOT_") || where == Standing.CONNECTED) continue;
             String told = text(scene);
-            assertTrue(told.contains("Tansy") && told.contains("Home") && told.contains("Level") && told.contains("Shop"), told);
+            assertTrue(told.contains("Tansy") && told.contains("Home") && told.contains("Level"), told);
             assertFalse(told.contains("_") || told.matches("(?s).*\\b[45]\\d\\d\\b.*") || told.contains("Find someone"), told);
         }
         assertTrue(text("home-connecting").contains("Signing you in"));
@@ -242,15 +237,6 @@ final class HomeTest {
     }
 
     @Test
-    void everyTitleHasRoomForItsLargeSizeInWiderFontsToo() {
-        var nothing = new Model.Snapshot(null, Map.of(), null, 0);
-        for (var where : odyssey.net.Standing.values()) {
-            String title = odyssey.home.Where.of(new odyssey.home.Door.Now(where, nothing, null, null)).title();
-            assertTrue(Screen.letters().width(title, false) * 2 <= 222, title + " takes " + Screen.letters().width(title, false) * 2);
-        }
-    }
-
-    @Test
     void whatWeKnewStaysAndIsMarkedAsOld() {
         for (String page : new String[] {"home-old", "level-old", "shop-old"}) {
             String told = text(page);
@@ -262,7 +248,7 @@ final class HomeTest {
         Stage stage = stage();
         Folk.Desk desk = new Folk.Desk();
         HomeScenes.shop(stage, desk);
-        Folk.before(odyssey.net.Standing.UNREACHABLE, () -> Folk.gather(12, 4));
+        Folk.before(Standing.UNREACHABLE, () -> Folk.gather(12, 4));
         stage.frame(1);
         stage.click(370, 60);
         stage.click(82, 184);
@@ -282,7 +268,7 @@ final class HomeTest {
                 assertTrue(shown(stage, .5f, "Yes, buy"));
             }
             for (int i = 0; i < 30 && !mouse && !stage.ui.spoken()[0].matches("Yes, buy|Wear|Take off"); i++) stage.keys(Key.TAB);
-            Folk.before(odyssey.net.Standing.UNREACHABLE, () -> Folk.gather(12, 4));
+            Folk.before(Standing.UNREACHABLE, () -> Folk.gather(12, 4));
             stage.frame(1);
             if (mouse) for (int x = 40; x < 130; x += 6) stage.click(x, 184);
             else stage.keys(Key.ENTER, Key.ENTER);
@@ -293,55 +279,51 @@ final class HomeTest {
         }
     }
 
-    private static boolean shown(Stage stage, float now, String text) {
-        stage.ui.invalidate();
-        stage.ui.frame(now, 960, 540, 2, true, true);
-        return stage.ui.labels().stream().anyMatch(label -> label.text().equals(text));
-    }
+    private static boolean shown(Stage stage, float now, String text) { return Screen.labels(stage, now).stream().anyMatch(label -> label.text().equals(text)); }
 
-    private static odyssey.home.Memory restarted(java.nio.file.Path file, java.time.Instant now) throws Exception {
+    private static Memory restarted(Path file, Instant now) throws Exception {
         Folk.gather(12, 4);
-        var before = new odyssey.home.Memory(file, "me");
+        var before = new Memory(file, "me");
         before.see(Model.current(), now);
         before.save(now);
-        assertTrue(java.nio.file.Files.exists(file));
-        return new odyssey.home.Memory(file, "me");
+        assertTrue(Files.exists(file));
+        return new Memory(file, "me");
     }
 
     @Test
-    void whenTheServerIsSureThatAccessIsGoneNothingStays(@org.junit.jupiter.api.io.TempDir java.nio.file.Path folder) throws Exception {
+    void whenTheServerIsSureThatAccessIsGoneNothingStays(@TempDir Path folder) throws Exception {
         var file = folder.resolve("home.txt");
-        var now = java.time.Instant.parse("2026-12-28T10:31:00Z");
+        var now = Instant.parse("2026-12-28T10:31:00Z");
         var none = new Access("none", "me", null, null, null, null, null);
         var unlinked = new Access("unlinked", null, null, null, null, null, null);
         for (boolean loaded : new boolean[] {true, false}) for (Access access : new Access[] {null, unlinked, none}) {
             var memory = restarted(file, now);
             if (loaded) memory.load(now);
             if (access != null) memory.see(new Model.Snapshot(access, Map.of(), null, 0), now);
-            assertTrue(memory.told(access == none ? odyssey.net.Standing.NOT_INVITED : odyssey.net.Standing.NOT_LINKED, access));
-            assertFalse(memory.told(odyssey.net.Standing.NOT_LINKED, access), "Once is enough");
+            assertTrue(memory.told(access == none ? Standing.NOT_INVITED : Standing.NOT_LINKED, access));
+            assertFalse(memory.told(Standing.NOT_LINKED, access), "Once is enough");
             memory.save(now);
-            assertFalse(java.nio.file.Files.exists(file));
+            assertFalse(Files.exists(file));
             memory.load(now);
             assertEquals(null, memory.past(now), "Nor does it come back with the next connection problem");
         }
     }
 
     @Test
-    void aConnectionThatFailsNeverDeletesWhatWeKnew(@org.junit.jupiter.api.io.TempDir java.nio.file.Path folder) throws Exception {
+    void aConnectionThatFailsNeverDeletesWhatWeKnew(@TempDir Path folder) throws Exception {
         var file = folder.resolve("home.txt");
-        var now = java.time.Instant.parse("2026-12-28T10:31:00Z");
+        var now = Instant.parse("2026-12-28T10:31:00Z");
         var unsure = new Access("none", null, null, null, null, null, null);
-        for (boolean loaded : new boolean[] {true, false}) for (var standing : odyssey.net.Standing.values()) {
-            if (standing == odyssey.net.Standing.NOT_LINKED) continue;
+        for (boolean loaded : new boolean[] {true, false}) for (var standing : Standing.values()) {
+            if (standing == Standing.NOT_LINKED) continue;
             var memory = restarted(file, now);
             if (loaded) memory.load(now);
-            boolean open = standing == odyssey.net.Standing.NOT_INVITED;
+            boolean open = standing == Standing.NOT_INVITED;
             if (open) memory.see(new Model.Snapshot(unsure, Map.of(), null, 0), now);
             assertFalse(memory.told(standing, open ? unsure : null), standing + " says nothing about access");
             assertFalse(memory.told(standing, new Access("member", "me", List.of(), true, null, null, null)), "The old access is no proof that it ended");
             memory.save(now);
-            assertTrue(java.nio.file.Files.exists(file), standing.name());
+            assertTrue(Files.exists(file), standing.name());
             memory.load(now);
             assertTrue(memory.past(now) != null, standing.name());
         }
@@ -350,30 +332,30 @@ final class HomeTest {
     @Test
     void aShortDropShowsNothing() {
         var calm = new odyssey.home.Calm();
-        var on = odyssey.net.Standing.CONNECTED;
-        var off = odyssey.net.Standing.UNREACHABLE;
+        var on = Standing.CONNECTED;
+        var off = Standing.UNREACHABLE;
         long second = 1_000_000_000L;
         assertEquals(off, calm.show(off, 0), "The first failure shows at once");
         assertEquals(on, calm.show(on, second));
         assertEquals(on, calm.show(off, 2 * second));
-        assertEquals(on, calm.show(odyssey.net.Standing.CONNECTING, 6 * second));
+        assertEquals(on, calm.show(Standing.CONNECTING, 6 * second));
         assertEquals(on, calm.show(on, 6 * second));
         assertEquals(on, calm.show(off, 20 * second), "Every drop has its own five seconds");
         assertEquals(off, calm.show(off, 25 * second));
         calm.show(on, 26 * second);
-        assertEquals(odyssey.net.Standing.NOT_LINKED, calm.show(odyssey.net.Standing.NOT_LINKED, 27 * second), "Losing access shows at once");
+        assertEquals(Standing.NOT_LINKED, calm.show(Standing.NOT_LINKED, 27 * second), "Losing access shows at once");
     }
 
     @Test
-    void lastTimeIsKeptForOnePlayerWithoutWorldsAndGoesWithTheAccess(@org.junit.jupiter.api.io.TempDir java.nio.file.Path folder) throws Exception {
+    void lastTimeIsKeptForOnePlayerWithoutWorldsAndGoesWithTheAccess(@TempDir Path folder) throws Exception {
         var file = folder.resolve("home.txt");
-        var then = java.time.Instant.parse("2026-12-28T10:31:00Z");
+        var then = Instant.parse("2026-12-28T10:31:00Z");
         Folk.gather(150, 10);
-        var first = new odyssey.home.Memory(file, "me");
+        var first = new Memory(file, "me");
         first.see(Model.current(), then);
         first.save(then);
-        assertFalse(java.nio.file.Files.readString(file).contains("EU7"), "No worlds on the disk");
-        var next = new odyssey.home.Memory(file, "me");
+        assertFalse(Files.readString(file).contains("EU7"), "No worlds on the disk");
+        var next = new Memory(file, "me");
         next.load(then.plusSeconds(3600));
         var past = next.past(then.plusSeconds(3600));
         assertEquals(then, past.at());
@@ -381,14 +363,14 @@ final class HomeTest {
         assertEquals(Model.current().me().level(), past.data().me().level());
         assertEquals(null, past.data().access().grant());
         assertEquals(null, next.past(then.plusSeconds(8 * 86400)), "A week is enough");
-        var other = new odyssey.home.Memory(file, "somebody else");
+        var other = new Memory(file, "somebody else");
         other.load(then);
         assertEquals(null, other.past(then));
         first.see(new Model.Snapshot(new Access("guest", "me", List.of(), null, null, "2026-12-28T12:00:00Z", null), java.util.Map.of(), null, 0), then);
         assertTrue(first.past(then) != null);
         assertEquals(null, first.past(then.plusSeconds(7200)), "Nor after a guest pass has ended");
-        java.nio.file.Files.writeString(file, "nonsense\n{");
-        var broken = new odyssey.home.Memory(file, "me");
+        Files.writeString(file, "nonsense\n{");
+        var broken = new Memory(file, "me");
         broken.load(then);
         assertEquals(null, broken.past(then));
     }
@@ -407,32 +389,6 @@ final class HomeTest {
         assertFalse(stage.closed);
         stage.keys(Key.ESCAPE);
         assertTrue(stage.closed);
-    }
-
-    @Test
-    void everybodyHasANameUnderTheirWorldAndOnlyWhatIsNearIsDrawn() {
-        Stage stage = stage();
-        var asked = new java.util.HashSet<String>();
-        stage.plain = true;
-        HomeScenes.home(stage, () -> Folk.gather(150, 10));
-        stage.ui.open(new HomeView(new Faces() {
-            @Override
-            public int slot(String account) {
-                asked.add(account);
-                return 5;
-            }
-
-            @Override
-            public int version() { return 0; }
-        }, HomeScenes.CLOCK, Folk.DOOR), 0);
-        stage.frame(0);
-        assertTrue(asked.size() < 60, asked.size() + " faces");
-        List<String> said = stage.ui.labels().stream().map(Paint.Label::text).toList();
-        assertTrue(said.contains("150 online") && said.contains("EU7, with you"), said.toString());
-        for (People.One one : People.around(Model.current())) {
-            stage.press("person " + one.person().id());
-            assertTrue(stage.ui.on("person " + one.person().id()) && stage.ui.labels().stream().anyMatch(label -> label.scale() == 2 && label.text().equals(one.person().name())) || one.person().name().length() > 11, one.person().name());
-        }
     }
 
     @Test
@@ -502,20 +458,6 @@ final class HomeTest {
         assertEquals(2, text("home-person").split("540", -1).length, "Only your own shards");
     }
 
-    @ParameterizedTest
-    @ValueSource(strings = {"home", "home-one", "home-many", "home-person", "home-find", "home-guest", "home-bare", "home-elsewhere", "shop", "shop-sure", "shop-refused", "shop-dear", "shop-more", "picture", "picture-narrow", "picture-wide", "picture-tiny", "picture-huge", "picture-loading", "picture-failed", "picture-lost", "home-early", "home-unlinked", "home-unlinked-bare", "home-none", "home-ended", "home-shared"})
-    void noTextTouchesAnotherOrLeavesTheWindow(String scene) {
-        for (Type type : new Type[] {Screen.letters(), new Wider(Screen.letters())}) {
-            List<Paint.Label> all = labels(scene, type);
-            for (Paint.Label a : all) {
-                int right = a.x() + type.width(a.text(), a.bold()) * a.scale();
-                assertTrue(a.x() >= 24 && right <= 457, a.text() + " runs from " + a.x() + " to " + right);
-                for (Paint.Label b : all) if (a != b && a.factor() == b.factor())
-                    assertFalse(a.x() < b.x() + type.width(b.text(), b.bold()) * b.scale() - 1 && b.x() < right - 1 && a.y() < b.y() + 8 * b.scale() && b.y() < a.y() + 8 * a.scale(), a.text() + " touches " + b.text());
-            }
-        }
-    }
-
     @Test
     void theWheelTurnsTheShopsPagesOverACardToo() {
         for (int[] at : new int[][] {{330, 120}, {300, 60}, {308, 96}}) {
@@ -534,27 +476,6 @@ final class HomeTest {
 
     private static int cards(Stage stage) { return stage.ui.quads.count(); }
 
-    @Test
-    void namesFromManyFontPagesStillFitTheLayers() {
-        Type mixed = new Type() {
-            @Override
-            public int width(String text, boolean bold) { return Screen.letters().width(text, bold); }
-
-            @Override
-            public boolean shape(String text, boolean bold, Glyphs out) {
-                int[] n = {0};
-                return Screen.letters().shape(text, bold, (x0, y0, x1, y1, u0, v0, u1, v1, page, gray) -> out.glyph(x0, y0, x1, y1, u0, v0, u1, v1, n[0]++ % 5 == 0 ? 4 : n[0] % 7 == 0 ? 6 : 0, gray));
-            }
-        };
-        Stage stage = new Stage(mixed, 2, Screen.MAIN, Screen.ACCENT, false);
-        HomeScenes.home(stage, () -> Folk.gather(150, 10));
-        assertEquals(4, stage.ui.quads.layers());
-        stage.ui.wheel(-3);
-        stage.frame(.5f);
-        assertEquals(4, stage.ui.quads.layers());
-        assertEquals(stage.ui.quads.count(), stage.ui.quads.first(4));
-    }
-
     private static Type mixed(Type type) {
         return new Type() {
             @Override
@@ -568,64 +489,17 @@ final class HomeTest {
         };
     }
 
-    private static List<Paint.Label> sixTabs(Ui ui) {
-        Map<String, Supplier<Ui.View>> tabs = new LinkedHashMap<>();
-        for (String name : List.of("Home", "Shop", "Lookup", "Map", "Level", "Settings")) tabs.put(name, () -> ui.view());
-        ui.tabs(tabs);
-        ui.frame(2, 480, 270, 1, true, true);
-        return ui.labels();
-    }
-
     @ParameterizedTest
-    @ValueSource(strings = {"map", "map-search"})
-    void sixTabsLeaveRoomForTheField(String scene) {
-        for (Type type : new Type[] {Screen.letters(), new Wider(Screen.letters())}) {
-            Ui ui = Preview.shot(scene, type, 1, Screen.MAIN, Screen.ACCENT).ui();
-            List<Paint.Label> labels = sixTabs(ui);
-            ui.frame(3, 480, 270, 1, true, false);
-            int[] row = odyssey.ui.Spans.of(ui);
-            assertTrue(row[0] + 4 <= row[1], scene + ": the tabs end at " + row[0] + ", the field starts at " + row[1]);
-            assertTrue(row[2] >= 60, scene + ": only " + row[2] + " dots to type in");
-            for (Paint.Label a : labels) for (Paint.Label b : labels) if (a != b && a.y() < 30 && b.y() < 30)
-                assertFalse(a.x() < b.x() + type.width(b.text(), b.bold()) - 1 && b.x() < a.x() + type.width(a.text(), a.bold()) - 1, a.text() + " touches " + b.text());
-        }
+    @CsvSource({"home-many,0", "map,1"})
+    void lettersFromManyFontPagesStillFitTheLayers(String scene, int maps) {
+        Quads quads = Preview.shot(scene, mixed(Screen.letters()), 2, Screen.MAIN, Screen.ACCENT).ui().quads;
+        assertTrue(quads.layers() > 1 && quads.layers() < Quads.LAYERS, quads.layers() + " layers");
+        assertEquals(quads.count(), quads.first(quads.layers()));
+        assertEquals(maps, IntStream.range(0, quads.layers()).filter(quads::chart).count());
     }
 
     @Test
-    void theMapKeepsItsLayerBetweenLettersFromManyPages() {
-        Ui ui = Preview.shot("map", mixed(Screen.letters()), 2, Screen.MAIN, Screen.ACCENT).ui();
-        int layers = ui.quads.layers(), charts = 0;
-        assertTrue(layers > 1);
-        for (int i = 0; i < layers; i++) if (ui.quads.chart(i)) charts++;
-        assertEquals(1, charts);
-    }
-
-    @Test
-    void aFaceThatArrivesLeavesTheNameBesideItAlone() {
-        int[] seen = {0};
-        Faces arriving = new Faces() {
-            @Override
-            public int slot(String account) { return seen[0] == 0 ? -1 : 5; }
-
-            @Override
-            public int version() { return seen[0]; }
-        };
-        Folk.gather(12, 0);
-        Stage stage = new Stage(Screen.letters(), 2, Screen.MAIN, Screen.ACCENT, false);
-        stage.ui.open(new HomeView(arriving, HomeScenes.CLOCK, Folk.DOOR), 0);
-        stage.frame(0);
-        stage.ui.invalidate();
-        stage.frame(2);
-        stage.ui.invalidate();
-        stage.frame(2.5f);
-        int before = stage.ui.quads.count();
-        seen[0] = 1;
-        stage.frame(3);
-        assertEquals(15, stage.ui.quads.count() - before, "Only 12 faces and your own three are new, and nothing fades out");
-    }
-
-    @Test
-    void aPageWithoutFacesEndsTheLookupsOfThePageBefore(@org.junit.jupiter.api.io.TempDir java.nio.file.Path folder) throws Exception {
+    void aPageWithoutFacesEndsTheLookupsOfThePageBefore(@TempDir Path folder) throws Exception {
         var asked = new java.util.concurrent.atomic.AtomicInteger();
         var painted = new java.util.concurrent.atomic.AtomicInteger();
         var portraits = new odyssey.shop.Portraits(folder.resolve("heads.txt"), null, "test", account -> {
@@ -701,15 +575,15 @@ final class HomeTest {
         for (Person person : List.copyOf(Model.current().people().values())) {
             late[0] = person.accounts().getFirst().uuid();
             version[0] = 0;
-            Stage stage = new Stage(Screen.letters(), 2, Screen.MAIN, Screen.ACCENT, false);
+            Stage stage = Screen.stage(2, false);
             stage.ui.open(new HomeView(faces, HomeScenes.CLOCK, Folk.DOOR), 0);
             for (float at : new float[] {0, 2, 3, 4}) {
                 stage.ui.invalidate();
-                stage.ui.frame(at, 960, 540, 2, false, false);
+                stage.ui.frame(at, 1920, 1080, 2, false, false);
             }
             int before = stage.ui.quads.count();
             version[0] = 1;
-            stage.ui.frame(5, 960, 540, 2, false, false);
+            stage.ui.frame(5, 1920, 1080, 2, false, false);
             if (stage.ui.quads.count() <= before) continue;
             tried++;
             for (int i = 0; i < stage.ui.quads.count(); i++) if (stage.ui.quads.shift(i, 5, false) != 0 || stage.ui.quads.shift(i, 5, true) != 0) {

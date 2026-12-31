@@ -1,8 +1,5 @@
 package odyssey.level;
 
-import static odyssey.ui.Color.alpha;
-import static odyssey.ui.Color.mix;
-
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.List;
@@ -10,6 +7,7 @@ import java.util.function.ToIntFunction;
 import odyssey.Brand;
 import odyssey.hud.Box;
 import odyssey.hud.Spot;
+import odyssey.ui.Art;
 import odyssey.ui.Theme;
 import odyssey.ui.Thing;
 
@@ -17,48 +15,54 @@ public final class Corner {
     public interface Letters {
         int width(String text);
         void text(String text, int x, int y, int color, float seen);
+        void large(String text, int x, int y, int color, float seen);
     }
 
-    public interface Heard { void heard(Sign pop, double share, boolean done); }
+    public enum Sound { RISE, HIT, DONE, CLINK, LAST, POP }
+    public interface Heard { void heard(Sound sound, double share); }
 
     public static final int MOST = 3;
-    static final float GATHER = .12f, STAY = 2, LEAVE = .22f, FINISH = .4f, BURST = .3f, FOLD = .2f, HOP = .09f;
-    private static final int WAITING = 12, PAD = 6, BAR = 30, POP = 19, GAP = 2, EDGE = 3, SMALL = 21, LARGE = 33, SHARD = 9, TRACK = 56, LINE = 18, CLEAR = 4, WHITE = Tint.WHITE;
-    public static final int WIDEST = 180;
+    static final float GATHER = .12f, FLIGHT = .66f, STAY = 2.2f, LEAVE = .35f, PAYS = .5f, HOP = .09f, COOL = .3f, DROP = .62f, EACH = .14f, NOTE = .15f;
+    private static final int WAITING = 12, PAD = 6, BAR = 32, POP = 18, COINS = 42, MANY = 7, UNDER = 7, EDGE = 3, SMALL = 21, LARGE = 33, TRACK = 88, NAME = 8, LINE = 21, THICK = 4, GAIN = 29, CLEAR = 4, WHITE = Tint.WHITE, LAVENDER = 0xFFE2CEFF;
+    public static final int WIDEST = 210;
     private static final String MORE = "…";
+    private static final String[][] TURNS = {
+        {"..k..", ".kwk.", "kwhmk", "khhmk", "khcmk", "kccdk", ".kcdk", "..k.."}, {"...kk.", "..kwmk", ".kwhmk", "kwhmdk", "khcmk.", "kcdk..", ".kk..."},
+        {".kkkk..", "kwhhlk.", "khhlmmk", "kccmmdk", ".kkkkk."}, {".kk...", "kwhk..", "khhmk.", "kchmmk", ".kcmdk", "..kddk", "...kk."}};
     private final List<Row> rows = new ArrayList<>(), queue = new ArrayList<>();
-    private final Comet comet;
+    private final Fall fall = new Fall();
     private final Theme theme;
     private final Heard heard;
-    private float stay = 5;
-    private boolean still;
-    private float drawn;
+    private float stay = 5, ticked, drawn;
+    private boolean still, quiet, contrast;
 
-    public interface Word { void write(String text, int x, int y, int color, float seen); }
+    public interface Word { void write(String text, int x, int y, int scale, int color, float seen); }
 
     private record Written(ToIntFunction<String> wide, List<Runnable> words, Word word) implements Letters {
         @Override
         public int width(String text) { return wide.applyAsInt(text); }
 
         @Override
-        public void text(String text, int x, int y, int color, float seen) { if (word != null) words.add(() -> word.write(text, x, y, color, seen)); }
+        public void text(String text, int x, int y, int color, float seen) { if (word != null) words.add(() -> word.write(text, x, y, 1, color, seen)); }
+
+        @Override
+        public void large(String text, int x, int y, int color, float seen) { if (word != null) words.add(() -> word.write(text, x, y, 2, color, seen)); }
     }
 
     public static Letters letters(ToIntFunction<String> width) { return letters(width, List.of(), null); }
     public static Letters letters(ToIntFunction<String> width, List<Runnable> words, Word word) { return new Written(width, words, word); }
 
     public static final class Example {
-
-        public static final int TALL = BAR + GAP + POP + 1;
+        public static final int TALL = BAR + POP + 1;
         private static final float THEN = 3;
-        private final Dots under = new Dots(), over = new Dots();
+        private final Dots dots = new Dots();
         private final List<Runnable> words = new ArrayList<>();
-        private final Corner corner = new Corner(Brand.MAIN, Brand.ACCENT, (pop, share, done) -> {});
+        private final Corner corner = new Corner(Brand.MAIN, Brand.ACCENT, (sound, share) -> {});
 
         public Example() {
-            corner.ways(true, 1e9f);
+            corner.ways(true, true, false, 1e9f);
             corner.progress("e", "raid", "Four guild raids", 1, 3, 4);
-            corner.pop(null, Sign.SHARD, "Boat race", "", 40);
+            corner.pop(null, Sign.EVENT, "Boat race", "20:00", 0);
             corner.tick(0, true);
             corner.tick(THEN / 3, true);
         }
@@ -67,8 +71,8 @@ public final class Corner {
 
         public Dots draw(int side, int wide, ToIntFunction<String> width, Word word) {
             words.clear();
-            corner.paint(under.clear(), over.clear(), letters(width, words, word), THEN / 3, 0, 0, new Spot(side, false, side == 0 ? 0 : side == 1 ? wide / 2 : wide, 0, 1, true), 0);
-            return under;
+            corner.paint(dots.clear(), letters(width, words, word), THEN / 3, wide, TALL, new Spot(side, false, side == 0 ? 0 : side == 1 ? wide / 2 : wide, 0, 1, true), false);
+            return dots;
         }
 
         public void words() { words.forEach(Runnable::run); }
@@ -80,12 +84,9 @@ public final class Corner {
         final Thing thing;
         final boolean bar;
         String reward = "", shown = "";
-        int room = -1;
-        boolean paid;
-        long by, done, goal, before, landed, gained;
-        int strength, joined;
-        float power;
-        float born = -1, launch = -1, hit = -1, last, gone = -1, finished = -1, y = Float.NaN;
+        int room = -1, strength, joined, drops, fallen, risen;
+        long by, done, goal, before, landed, gained, coins, target, counted;
+        float power, struck, born = -1, launch = -1, hit = -1, rain, last, gone = -1, y = Float.NaN;
 
         Row(String id, Sign sign, String text) {
             this.id = id;
@@ -113,23 +114,27 @@ public final class Corner {
             return shown = text.substring(0, end).stripTrailing() + MORE;
         }
 
-        float folded(float now) { return finished < 0 ? 0 : Math.clamp((now - finished - FINISH) / FOLD, 0, 1); }
-        int tall(float now) { return bar ? Math.round(BAR + (POP - BAR) * ease(folded(now))) : POP; }
-        boolean flies(float now) { return launch >= 0 && now >= launch; }
+        boolean money() { return !bar && coins > 0; }
+        int tall() { return bar ? BAR : coins > 0 ? COINS : POP; }
+        long worth() { return drops == 0 ? 0 : counted + (target - counted) * fallen / drops; }
+        float down(int drop) { return rain + DROP + EACH * drop; }
+        boolean full() { return bar && hit >= 0 && landed >= goal; }
     }
 
     public Corner(int main, int accent, Heard heard) {
         this.heard = heard;
-        comet = new Comet(main, accent);
         theme = new Theme(main, accent, false);
     }
 
-    public void ways(boolean still, float stay) {
+    public void ways(boolean still, boolean quiet, boolean contrast, float stay) {
         this.still = still;
+        this.quiet = still || quiet;
+        this.contrast = contrast;
         this.stay = stay;
     }
 
-    public boolean isEmpty() { return rows.isEmpty() && queue.isEmpty(); }
+    public boolean isEmpty() { return rows.isEmpty() && queue.isEmpty() && fall.isEmpty(); }
+    public Fall fall() { return fall; }
     public boolean showing() { return !rows.isEmpty(); }
     List<Row> rows() { return rows; }
     int waiting() { return queue.size(); }
@@ -145,10 +150,10 @@ public final class Corner {
     }
 
     public Box room(Letters letters) {
-        int widest = 0, tall = 1;
+        int widest = 0, tall = UNDER;
         for (Row row : rows) {
-            widest = Math.max(widest, row.bar ? Math.max(wide(row, letters), narrow(row, letters)) : narrow(row, letters));
-            tall += (row.bar ? BAR : POP) + GAP;
+            widest = Math.max(widest, wide(row, letters));
+            tall += row.tall();
         }
         return new Box(0, 0, widest, tall);
     }
@@ -188,6 +193,7 @@ public final class Corner {
     public void clear() {
         rows.clear();
         queue.clear();
+        fall.clear();
     }
 
     public void progress(String id, String icon, String text, long by, long done, long goal) {
@@ -209,23 +215,17 @@ public final class Corner {
         Row row = id == null ? null : find(id, true);
         if (row == null) {
             if (alone) pop(null, Sign.TICK, text, "", coins);
-        } else {
-            if (coins > 0) row.reward = "+" + Amount.text(coins);
-        }
+        } else row.coins += Math.max(0, coins);
     }
 
     public void pop(String id, Sign sign, String text, String when, int coins) {
         if (text.isEmpty() && coins <= 0) return;
         Row same = null;
-        for (List<Row> all : List.of(rows, queue)) for (Row row : all) if (!row.bar && row.sign == sign && row.text.equals(text) && (coins > 0 || row.reward.equals(when)) && row.gone < 0) same = row;
+        for (List<Row> all : List.of(rows, queue)) for (Row row : all) if (!row.bar && row.sign == sign && row.text.equals(text) && row.money() == coins > 0 && row.reward.equals(when) && row.gone < 0) same = row;
         if (same == null) same = add(new Row(id, sign, text));
-        same.by += coins;
-        if (coins <= 0) same.reward = when;
+        same.coins += Math.max(0, coins);
+        same.reward = when;
         same.strength = 1;
-        if (same.by > 0) {
-            same.reward = "+" + Amount.text(same.by);
-            same.paid = true;
-        }
     }
 
     private Row add(Row row) {
@@ -255,8 +255,11 @@ public final class Corner {
                 row.strength = 0;
                 row.last = now;
             }
-            if (row.gone < 0 && row.launch < 0 && row.strength == 0 && now - row.last >= (row.bar ? STAY : stay)) row.gone = now;
+            rain(row, now, may);
+            if (row.gone < 0 && row.launch < 0 && row.strength == 0 && now - row.last >= (!quiet && (row.bar || row.coins > 0) ? STAY : stay)) row.gone = now;
         }
+        fall.open(rows.stream().anyMatch(row -> row.gone < 0), Math.clamp(now - ticked, 0, .1f), still);
+        ticked = now;
     }
 
     private Row next() {
@@ -272,53 +275,66 @@ public final class Corner {
         int at = rows.size();
         if (row.bar) for (at = 0; at < rows.size() && rows.get(at).bar; ) at++;
         rows.add(at, row);
-        if (!row.bar) heard.heard(row.sign, 0, false);
+        if (!row.bar && row.coins == 0) heard.heard(Sound.POP, 0);
     }
 
     private float flight(Row row, float now, float strike, boolean may) {
         if (row.strength > 0 && row.launch < 0 && may) {
             row.launch = strike >= 0 ? strike : now + GATHER;
-            row.joined = 0;
+            row.joined = row.risen = 0;
         }
         if (row.launch < 0) return strike;
         if (row.strength > 0) {
             row.joined += row.strength;
             row.strength = 0;
         }
-        row.power = row.done >= row.goal ? 4 : Math.min(3, 3 * (float) Math.sqrt((row.done - row.landed) / (double) row.goal) + .4f * (row.joined - 1));
-        float lands = still ? now : row.launch + Comet.FLIGHT;
-        if (now < lands) return row.launch + HOP;
-        row.before = (long) shown(row, now);
+        row.power = row.done >= row.goal ? 1.35f : Math.min(1.15f, .85f + .3f * (float) Math.sqrt((row.done - row.landed) / (double) row.goal) + .05f * (row.joined - 1));
+        float lands = quiet ? now : row.launch + FLIGHT;
+        if (now < lands) {
+            for (; strike < 0 && row.risen < 4 && now >= row.launch + NOTE * row.risen; row.risen++) heard.heard(Sound.RISE, row.risen / 3.0);
+            return row.launch + HOP;
+        }
+        row.before = quiet ? row.done : (long) shown(row, now);
         row.landed = row.done;
         row.gained = row.by;
+        row.by = 0;
+        row.struck = row.power;
         row.hit = row.last = lands;
-        if (still) row.before = row.done;
         row.launch = -1;
-        boolean full = row.done >= row.goal;
-        if (full && row.finished < 0) row.finished = still ? row.hit - FINISH - FOLD : row.hit + Comet.COOL;
-        if (full) row.last = Math.max(row.last, row.finished + FINISH);
-        heard.heard(null, row.done / (double) row.goal, full);
+        heard.heard(row.done >= row.goal ? Sound.DONE : Sound.HIT, row.done / (double) row.goal);
         return strike;
+    }
+
+    private void rain(Row row, float now, boolean may) {
+        land(row, now);
+        if (row.coins > row.target && may && (row.bar ? row.full() : true) && row.fallen == row.drops) {
+            row.counted = row.target;
+            row.target = row.coins;
+            row.drops = (int) Math.min(MANY - (row.bar ? 2 : 0), row.target - row.counted);
+            row.fallen = 0;
+            row.rain = quiet ? now - DROP - EACH * row.drops : row.bar ? Math.max(now, row.hit + PAYS) : now + (now == row.born ? .12f : 0);
+        }
+        if (row.drops == 0) return;
+        row.last = Math.max(row.last, quiet ? row.last : row.down(row.drops - 1));
+        land(row, now);
+    }
+
+    private void land(Row row, float now) {
+        for (; row.fallen < row.drops && now >= row.down(row.fallen); row.fallen++) if (row.fallen == row.drops - 1 || !quiet) heard.heard(row.fallen == row.drops - 1 ? Sound.LAST : Sound.CLINK, (row.fallen + 1) / (double) row.drops);
     }
 
     private static double shown(Row row, float now) {
         if (row.hit < 0) return row.before;
-        double part = Math.clamp((now - row.hit) / Comet.COOL, 0, 1);
+        double part = Math.clamp((now - row.hit) / COOL, 0, 1);
         return row.before + (row.landed - row.before) * (1 - Math.pow(1 - part, 3));
     }
 
-    private static String right(Row row, boolean ended, long gained) { return !row.bar || ended ? row.reward : gained > 0 ? "+" + Amount.text(gained) : ""; }
-
-    private static boolean gem(Row row, boolean ended) { return row.bar ? ended && !row.reward.isEmpty() : row.paid && row.sign != Sign.SHARD; }
-
-    private static int room(Row row, Letters letters, boolean ended) {
-        String text = right(row, ended, row.by);
-        return text.isEmpty() ? 0 : letters.width(text) + (gem(row, ended) ? SHARD : 0) + (row.text.isEmpty() ? 0 : 6);
+    private static int wide(Row row, Letters letters) {
+        int text = letters.width(row.text);
+        if (row.money()) return Math.min(WIDEST, Math.max(text, 2 * letters.width("+" + Amount.text(row.coins)) + 31) + 2 * PAD - 1);
+        if (row.bar) return Math.min(WIDEST, LARGE + Math.max(text, TRACK + 5 + count(row, letters)) + PAD - 1);
+        return Math.min(WIDEST, SMALL + text + (row.reward.isEmpty() ? 0 : letters.width(row.reward) + (row.text.isEmpty() ? 0 : 6)) + PAD - 1);
     }
-
-    private static int wide(Row row, Letters letters) { return Math.clamp(LARGE + Math.max(letters.width(row.text) + room(row, letters, false), count(row, letters) + 5 + TRACK) + PAD - 1, narrow(row, letters), WIDEST); }
-
-    private static int narrow(Row row, Letters letters) { return Math.min(WIDEST, SMALL + letters.width(row.text) + room(row, letters, row.bar) + PAD - 1); }
 
     private static int track(Row row, Letters letters, int wide) { return wide - LARGE - PAD - count(row, letters) - 5; }
 
@@ -327,105 +343,106 @@ public final class Corner {
         return Math.max(letters.width(Amount.text(row.goal) + goal), row.goal < 10_000 ? 0 : Math.max(letters.width("888M" + goal), letters.width("8.8M" + goal)));
     }
 
-    private static float ease(float t) { return t * t * (3 - 2 * t); }
+    private static float ease(float t) {
+        float x = Math.clamp(t, 0, 1);
+        return x * x * (3 - 2 * x);
+    }
 
-    public void paint(Dots under, Dots over, Letters letters, float now, int screenWide, int screenTall, Spot spot, int tier) {
-        int y = spot.y(), widest = 0;
-        float near = 1 - (float) Math.exp(-Math.max(0, now - drawn) * 18);
+    static int jump(float born, float force) { return born <= 0 ? 0 : Math.round(2.2f * force * (float) (Math.exp(-born * 9) * Math.cos(born * 34))); }
+
+    public void paint(Dots out, Letters letters, float now, int screenWide, int screenTall, Spot spot, boolean lit) {
+        int y = spot.y(), left = Integer.MAX_VALUE, right = 0, top = Integer.MAX_VALUE, bottom = 0, bars = 0;
+        float near = still ? 1 : 1 - (float) Math.exp(-Math.max(0, now - drawn) * 18);
         drawn = now;
-        for (Row row : rows) if (row.bar) widest = Math.max(widest, wide(row, letters));
+        for (Row row : rows) if (row.bar) bars = Math.max(bars, wide(row, letters));
         for (Row row : rows) {
-            int w = row.bar ? Math.round(widest + (narrow(row, letters) - widest) * ease(row.folded(now))) : narrow(row, letters);
-            int left = left(spot, w), to = spot.up() ? y - row.tall(now) : y;
+            int w = row.bar ? bars : wide(row, letters), at = left(spot, w), to = spot.up() ? y - row.tall() - UNDER : y;
             if (Float.isNaN(row.y) || still) row.y = to;
             row.y += (to - row.y) * near;
             if (Math.abs(to - row.y) < .5f) row.y = to;
-            int kick = still || row.hit < 0 ? 0 : kick(now - row.hit);
-            row(under, letters, row, now, left + kick, Math.round(row.y) - kick, w);
-            if (!still && row.finished >= 0) burst(over, left, Math.round(row.y), w, row.tall(now), now - row.finished);
-            if (row.gone < 0) y += (row.tall(now) + GAP) * (spot.up() ? -1 : 1);
+            y += row.tall() * (spot.up() ? -1 : 1);
+            if (row.gone >= 0) continue;
+            left = Math.min(left, at);
+            right = Math.max(right, at + w);
+            top = Math.min(top, to);
+            bottom = Math.max(bottom, to + row.tall() + (row.bar ? UNDER : 0));
         }
-        if (still) return;
-        for (Row row : rows) if (row.bar) {
-            int x = left(spot, widest) + LARGE, w = track(row, letters, widest);
-            float from = x + (float) (w * Math.clamp(row.before / (double) row.goal, 0, 1)), level = Math.round(row.y) + LINE + Quests.BAR / 2;
-            if (row.flies(now)) {
-                float end = x + (float) (w * share(row, now)), fx = screenWide / 2f, fy = screenTall / 2f, dx = end - fx, dy = level - fy, far = Math.max(1, (float) Math.hypot(dx, dy)), off = screenTall * .15f * (far < screenTall * .3f ? (far + screenTall * .2f) / (screenTall * .15f) : 1);
-                comet.fly(over, fx + dx / far * off, fy + dy / far * off, end, level, now - row.launch, tier, row.power);
-            } else if (row.hit >= 0) comet.hit(over, from, x + (float) (w * Math.clamp(row.landed / (double) row.goal, 0, 1)), level, now - row.hit, tier, row.power, theme.a);
+        fall.around(spot, screenWide, screenTall, left, top, right, bottom, near, contrast);
+        for (Row row : rows) {
+            int w = row.bar ? bars : wide(row, letters);
+            float seen = still ? row.gone < 0 ? 1 : 0 : ease((now - row.born - .1f) / .25f) * (row.gone < 0 ? 1 : 1 - ease((now - row.gone) / LEAVE));
+            if (row.bar) bar(out, letters, row, now, left(spot, w), Math.round(row.y), w, seen, lit);
+            else if (row.coins > 0) coins(out, letters, row, now, left(spot, w), Math.round(row.y), w, seen);
+            else small(out, letters, row, left(spot, w), Math.round(row.y), w, seen);
         }
     }
 
     private static int left(Spot spot, int wide) { return spot.across() == 0 ? spot.x() : spot.across() == 1 ? spot.x() - wide / 2 : spot.x() - wide; }
 
-    private static int kick(float time) { return time < 0 ? 0 : time < .08f ? 1 : 0; }
-
-    private void burst(Dots out, int x, int y, int w, int h, float time) {
-        if (time < 0 || time >= BURST) return;
-        float t = time / BURST;
-        int grown = Math.round(1 + 6 * (1 - (1 - t) * (1 - t))), thick = 1, color = alpha(mix(WHITE, Sign.TICK.color, Math.min(1, t * 2)), 1 - t);
-        out.add(x - grown + 1, y - grown, w + 2 * grown - 2, thick, color);
-        out.add(x - grown + 1, y + h + grown - thick, w + 2 * grown - 2, thick, color);
-        out.add(x - grown, y - grown + 1, thick, h + 2 * grown - 2, color);
-        out.add(x + w + grown - thick, y - grown + 1, thick, h + 2 * grown - 2, color);
-    }
-
-    private static double share(Row row, float now) { return Math.clamp(shown(row, now) / row.goal, 0, 1); }
-
-    private void row(Dots out, Letters letters, Row row, float now, int x, int y, int w) {
-        int h = row.tall(now);
-        float seen = Math.min(1, (now - row.born) / .1f) * (row.gone < 0 ? 1 : 1 - (now - row.gone) / LEAVE), beat = row.hit < 0 || still ? 0 : Math.max(0, 1 - (now - row.hit) / .18f);
-        if (still) seen = row.gone < 0 ? 1 : seen;
+    private void small(Dots out, Letters letters, Row row, int x, int y, int w, float seen) {
         if (seen <= 0) return;
-        out.seen(seen);
-        boolean full = row.finished >= 0 && now >= row.finished;
-        int end = x + w - PAD;
-        float folded = !row.bar ? 1 : still ? row.folded(now) : ease(row.folded(now)), large = Math.max(0, 1 - 2 * folded), small = Math.max(0, 2 * folded - 1), since = now - row.hit;
-        boolean ended = row.bar && folded >= .5f;
-        panel(out, x, y, w, h, full ? Sign.TICK.color : theme.a, beat);
-        if (large > 0) Sign.thing(out.seen(seen * large), row.thing, x + 17, y + h / 2, 2);
-        if (small > 0) row.sign.paint(out.seen(seen * small), x + 3, y + 5);
-        out.seen(seen);
-        int start = x + Math.round(LARGE + (SMALL - LARGE) * Math.min(1, 2 * folded)), jump = still || row.hit < 0 ? 0 : since < .04f ? 1 : since < .1f ? 2 : since < .16f ? 1 : 0;
-        letters.text(row.fit(letters, end - start + 1 - room(row, letters, ended)), start, y + 6, WHITE, seen);
-        String right = right(row, ended, row.gained);
-        boolean coins = row.bar || row.paid;
-        int at = end - letters.width(right) + 1;
-        if (!right.isEmpty()) letters.text(right, at, y + 6 - (ended ? 0 : jump), coins && (ended || !row.bar) || beat > 0 ? WHITE : theme.soft, seen);
-        if (gem(row, ended)) Sign.SHARD.paint(out, at - SHARD - 2, y + 5);
-        if (large > 0) {
-            int down = y + LINE - Math.round(folded * 4);
-            String count = Amount.text(row.goal > 1000 ? (long) shown(row, now) : row.landed) + " / " + Amount.text(row.goal);
-            letters.text(count, end - letters.width(count) + 1, down - 1 - jump, row.hit >= 0 && since < .5f ? WHITE : theme.soft, seen * large);
-            bar(out.seen(seen * large), x + LARGE, down, track(row, letters, w), row, now, full);
-        }
+        int end = x + w - PAD, taken = row.reward.isEmpty() ? 0 : letters.width(row.reward);
+        row.sign.paint(out.seen(seen), x + 3, y + NAME - 1);
+        letters.text(row.fit(letters, end - x - SMALL + 1 - (taken == 0 ? 0 : taken + 6)), x + SMALL, y + NAME, WHITE, seen);
+        if (taken > 0) letters.text(row.reward, end - taken + 1, y + NAME, soft(), seen);
         out.seen(1);
     }
 
-    private void panel(Dots out, int x, int y, int w, int h, int tone, float beat) {
-        int edge = mix(theme.trim, mix(tone, WHITE, .5), beat);
-        out.add(x + 1, y, w - 2, 1, edge);
-        out.add(x + 1, y + h - 1, w - 2, 1, edge);
-        out.add(x, y + 1, 1, h - 2, edge);
-        out.add(x + w - 1, y + 1, 1, h - 2, edge);
-        out.add(x + 1, y + 1, w - 2, h - 2, alpha(mix(Tint.BLACK, tone, beat * .4), .95));
+    private int soft() { return contrast ? WHITE : theme.soft; }
+
+    private void coins(Dots out, Letters letters, Row row, float now, int x, int y, int w, float seen) {
+        int end = x + w - PAD;
+        String name = row.fit(letters, w - 2 * PAD + 1);
+        letters.text(name, end - letters.width(name) + 1, y + 32, soft(), seen);
+        pile(out, letters, row, now, end, y + 29, 3, seen);
     }
 
-    private void bar(Dots out, int x, int y, int w, Row row, float now, boolean full) {
-        double share = share(row, now);
-        int filled = share <= 0 ? 0 : Math.max(1, (int) Math.round(w * share)), old = (int) Math.round(w * Math.clamp(row.before / (double) row.goal, 0, 1)), thick = Quests.BAR;
-        out.add(x, y, w, thick, theme.lit);
-        for (int from = 0; from < filled; from += 4) out.add(x + from, y, Math.min(4, filled - from), thick, mix(theme.low(full), theme.high(full), Math.min(1, from / Math.max(1f, filled - 4))));
-        float heat = row.hit < 0 || still ? 0 : Math.max(0, 1 - (now - row.hit) / .9f);
-        if (heat > 0 && filled > old) {
-            int glow = heat > .6f ? WHITE : alpha(mix(theme.high(full), WHITE, heat / .6), heat / .6);
-            out.add(x + old, y - 1, filled - old, 1, alpha(glow, heat * .55));
-            out.add(x + old, y, filled - old, thick, glow);
-            out.add(x + old, y + thick, filled - old, 1, alpha(glow, heat * .55));
+    private void pile(Dots out, Letters letters, Row row, float now, int end, int floor, int most, float seen) {
+        float since = row.fallen == 0 || quiet ? -1 : now - row.down(row.fallen - 1);
+        boolean last = row.fallen == row.drops;
+        int jolt = jump(since, last ? 1.5f : .7f), size = most == 3 && (last || since >= 0 && since < .07f) ? 3 : 2, across = end - 8 * most + 9 * most / 2, middle = floor - 9 * most / 2;
+        if (row.worth() > 0 && seen > 0) {
+            String much = "+" + Amount.text(row.worth());
+            out.seen(seen).art(across - 9 * size / 2, floor - 9 * size + jolt, 9, 9, size, Art::edel);
+            letters.large(much, end - 8 * most - 4 - 2 * letters.width(much) + 1, floor - 9 * most / 2 - 6 + jolt, WHITE, seen);
         }
-        if (filled > 0 && filled < w) out.add(x + filled - 1, y, 1, thick, WHITE);
-        if (row.finished < 0 || still) return;
-        float sweep = (now - row.finished) / .26f;
-        if (sweep > 0 && sweep < 1) out.add(x + (int) (sweep * (w - 8)), y, 8, thick, alpha(WHITE, .8));
+        out.seen(1);
+        if (quiet || row.drops == 0) return;
+        for (int i = 0; i < row.drops; i++) {
+            float age = now - row.rain - EACH * i, born = age - DROP;
+            boolean hard = i == row.drops - 1;
+            if (age <= 0 || born > (hard ? Fall.LINGERS : .7f)) continue;
+            int[] at = fall.crystal(across, middle, i, born, DROP, hard ? most == 3 ? .95f : .8f : .3f);
+            if (born >= 0 || at == null) continue;
+            String[] art = TURNS[((int) (age * 15) + i) % TURNS.length];
+            out.seen(seen).art(at[0] - art[0].length() / 2, at[1] - art.length / 2, art[0].length(), art.length, 1, (dx, dy) -> Art.edel(art[dy].charAt(dx)));
+            out.seen(1);
+        }
+    }
+
+    private void bar(Dots out, Letters letters, Row row, float now, int x, int y, int w, float seen, boolean lit) {
+        int start = x + LARGE, end = x + w - PAD, line = y + LINE, track = track(row, letters, w);
+        double from = Math.clamp(row.before / (double) row.goal, 0, 1), landed = Math.clamp(row.landed / (double) row.goal, 0, 1);
+        float since = row.hit < 0 || quiet ? -1 : now - row.hit, paid = row.drops == 0 ? 0 : quiet ? 1 : ease((now - row.down(0) + .2f) / .2f), tip = start + (float) (track * landed), level = line + THICK / 2f;
+        int close = jump(since, row.struck), far = jump(since - .035f, row.struck);
+        fall.bar(start + close, line + close, track, THICK, (float) from, (float) landed, row.hit < 0 ? -1 : quiet ? 9 : since, seen * (1 - paid));
+        if (row.launch >= 0 && now >= row.launch) fall.comet(start + (float) (track * Math.clamp(row.done / (double) row.goal, 0, 1)), level, now - row.launch - FLIGHT, FLIGHT, row.power);
+        if (since >= 0 && since < Fall.LINGERS) fall.comet(tip, level, since, FLIGHT, row.struck);
+        if (seen <= 0) return;
+        Sign.thing(out.seen(seen), row.thing, x + 17 + far, y + 16 + far, 2);
+        out.seen(1);
+        letters.text(row.fit(letters, end - start + 1), start + close, y + NAME + close, WHITE, seen);
+        String count = Amount.text(row.goal > 1000 ? (long) shown(row, now) : row.landed) + " / " + Amount.text(row.goal);
+        letters.text(count, end - letters.width(count) + 1 + close, line - 2 + close - (since > .02f && since < .12f ? 1 : 0), since >= 0 && (since < .5f || row.full()) ? WHITE : soft(), seen * (1 - paid));
+        if (row.drops > 0) pile(out, letters, row, now, end, y + BAR + 5, 2, seen);
+        if (!lit) {
+            out.seen(seen * (1 - paid)).add(start, line, track, THICK, theme.track);
+            out.add(start, line, (int) Math.round(track * landed), THICK, theme.full(row.full()));
+            out.seen(1);
+        }
+        if (since < 0 || since >= 1.5f || row.gained <= 0) return;
+        String gain = "+" + Amount.text(row.gained);
+        int half = letters.width(gain) / 2;
+        letters.text(gain, Math.clamp(Math.round(tip) - half, start, Math.max(start, end - 2 * half)), y + GAIN - 3 + Math.round(3 * (1 - (float) Math.exp(-since * 7))), LAVENDER, seen * (1 - paid) * ease((since - .07f) / .1f) * (1 - ease((since - 1) / .5f)));
     }
 }

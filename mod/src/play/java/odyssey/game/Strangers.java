@@ -13,10 +13,14 @@ import java.io.UncheckedIOException;
 import java.nio.charset.StandardCharsets;
 import java.util.Base64;
 import java.util.List;
+import java.util.Map;
 import java.util.Random;
 import java.util.UUID;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import javax.imageio.ImageIO;
+import odyssey.play.Secret;
 
 public final class Strangers {
     public static final List<UUID> ASKED = new CopyOnWriteArrayList<>();
@@ -25,7 +29,7 @@ public final class Strangers {
 
     public static volatile boolean silent, stalled;
     public static final List<Long> LOOKUPS = new CopyOnWriteArrayList<>(), DOWNLOADS = new CopyOnWriteArrayList<>(), HUNG = new CopyOnWriteArrayList<>();
-    public static final java.util.concurrent.atomic.AtomicInteger BUSY = new java.util.concurrent.atomic.AtomicInteger();
+    public static final AtomicInteger BUSY = new AtomicInteger();
     public static volatile int most;
     public static volatile boolean crossed;
 
@@ -34,7 +38,7 @@ public final class Strangers {
         most = Math.max(most, BUSY.incrementAndGet());
         InputStream skin = stalled ? new Hanging() : skin(name);
         return new java.io.FilterInputStream(skin) {
-            private final java.util.concurrent.atomic.AtomicBoolean closed = new java.util.concurrent.atomic.AtomicBoolean();
+            private final AtomicBoolean closed = new AtomicBoolean();
 
             @Override
             public void close() throws IOException {
@@ -93,13 +97,5 @@ public final class Strangers {
         return new ByteArrayInputStream(png.toByteArray());
     }
 
-    public static int known() {
-        try {
-            var slots = Heads.class.getDeclaredField("slots");
-            slots.setAccessible(true);
-            return ((java.util.Map<?, ?>) slots.get(Heads.ALL)).size();
-        } catch (ReflectiveOperationException changed) {
-            throw new AssertionError(changed);
-        }
-    }
+    public static int known() { return ((Map<?, ?>) Secret.get(Heads.class, Heads.ALL, "slots")).size(); }
 }

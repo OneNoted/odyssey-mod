@@ -6,11 +6,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
 
 public final class Worker {
-    private static final ExecutorService THREAD = Executors.newSingleThreadExecutor(work -> {
-        Thread thread = Thread.ofPlatform().daemon().name("map").unstarted(work);
-        thread.setPriority(Thread.MIN_PRIORITY);
-        return thread;
-    });
+    private static final ExecutorService THREAD = Executors.newSingleThreadExecutor(Thread.ofPlatform().daemon().name("map").priority(Thread.MIN_PRIORITY).factory());
     static volatile Consumer<String> problems = text -> {};
 
     private Worker() {}
@@ -21,8 +17,6 @@ public final class Worker {
                 work.run();
             } catch (RuntimeException broken) {
                 problems.accept("The map could not finish a step: " + broken);
-            } catch (InternalError full) {
-                WorldMap.lost(full);
             }
         });
     }

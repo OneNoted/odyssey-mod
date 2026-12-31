@@ -70,6 +70,7 @@ wave = "EdelWave"
 celebrate = "EdelTada"
 thinking = "EdelThinking"
 link = "DiscordLink"
+edel = "Edel"
 
 [progression]
 zone = "Europe/Stockholm"
@@ -134,9 +135,9 @@ cave = "cave"
 quest = "quest"
 
 [progression.currency]
-singular = "Shard"
-plural = "Shards"
-icon = "💎"
+singular = "Edel"
+plural = "Edels"
+icon = "🌼"
 
 [progression.rewards]
 Small = 25

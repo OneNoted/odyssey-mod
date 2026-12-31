@@ -24,6 +24,7 @@ import odyssey.lookup.Card;
 import odyssey.lookup.Library;
 import odyssey.platform.Canvas;
 import odyssey.platform.Client;
+import odyssey.platform.Gpu;
 import odyssey.platform.Pane;
 import odyssey.settings.Settings;
 import odyssey.sidebar.Bookmarks;
@@ -241,7 +242,7 @@ final class Sidebar {
         Library.Snapshot data = Library.snapshot();
         if (data.catalogue() == null) return;
         if (warmed < 2) {
-            Health.compileStep(Quads.LAYERS + 3 + warmed++);
+            Health.compileStep(Quads.LAYERS + Gpu.PASSES + warmed++);
             return;
         }
         if (rehearsed < REHEARSALS && Client.shown() == null && shown == null) {

@@ -7,12 +7,15 @@ import java.util.concurrent.atomic.AtomicReference;
 import odyssey.settings.Settings;
 
 public final class Hud {
+    public enum Over { WORLD, CONTAINER, SCREEN }
+
     public static final int SLOTS = 3;
     final List<Element> elements = List.of(new Compass(), new Shopping(), new Where(), new Notices(), new NextDoor(), new Pinned());
     private final Keeper keeper;
     private final AtomicReference<Keeper.Loaded> loaded = new AtomicReference<>();
     private History history;
-    private List<Box> covered = List.of();
+    private List<Box> covered = List.of(), dark = List.of();
+    private Over over = Over.WORLD;
     private boolean changed, touched, read, unsaved, chose;
     private final History.State start;
     private String back = Settings.HUD_BACK.get();
@@ -81,7 +84,22 @@ public final class Hud {
         changed = true;
     }
 
+    public void over(Over now) {
+        changed |= over != now;
+        over = now;
+    }
+
+    boolean hides(Element element) { return over == Over.SCREEN || over == Over.CONTAINER && !element.helps(); }
+    boolean alone() { return over == Over.WORLD; }
+
+    public void dark(List<Box> places) {
+        if (dark.equals(places)) return;
+        dark = places;
+        changed = true;
+    }
+
     boolean covers(Box box) { return box.hits(covered); }
+    boolean darkens(Box box) { return box.hits(dark); }
     boolean changed() { return changed; }
     void seen() { changed = false; }
 

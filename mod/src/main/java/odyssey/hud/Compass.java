@@ -1,6 +1,5 @@
 package odyssey.hud;
 
-import static odyssey.ui.Color.alpha;
 import static odyssey.ui.Color.mix;
 
 import java.util.ArrayList;
@@ -17,7 +16,7 @@ import odyssey.ui.Type;
 final class Compass extends Element {
     private record Mark(Pins.Pin pin, int turn, String far) {}
 
-    private static final int WIDE = 181, MIDDLE = 90, SEEN = 80, FAR = 0xFF6C7486;
+    private static final int WIDE = 181, MIDDLE = 90, SEEN = 80;
     private static final String[] WINDS = {"N", "NE", "E", "SE", "S", "SW", "W", "NW"};
     private List<Mark> marks = List.of();
     private int heading;
@@ -61,28 +60,22 @@ final class Compass extends Element {
     @Override
     protected int pace() { return Motion.GLIDE; }
 
-    private static int faded(int color, int x) {
+    private static int faded(int color, int far, int x) {
         double away = Math.abs(x - MIDDLE) / (double) (SEEN + 8);
-        return mix(color, FAR, away * away);
+        return mix(color, far, away * away);
     }
 
     @Override
     protected void paint(Paint p) {
         Theme t = p.theme;
-        double dark = dark(p);
-        if (dark == 1) back(p);
-        else if (dark > .5) {
-            int middle = alpha(BLACK, dark), end = alpha(BLACK, 0);
-            p.box(0, 0, MIDDLE, tall).across(end, middle);
-            p.box(MIDDLE, 0, WIDE - MIDDLE, tall).across(middle, end);
-        }
+        back(p);
         for (int i = 0; i < 24; i++) {
             int x = MIDDLE + (int) Around.wrap(i * 15 - heading);
             if (Math.abs(x - MIDDLE) > SEEN) continue;
             p.part(i);
-            if (i % 3 == 0) text(p, WINDS[i / 3], x - (p.width(WINDS[i / 3]) - 1) / 2, 3, 20, t.contrast ? Theme.WHITE : faded(i % 6 == 0 ? Theme.WHITE : t.soft, x));
+            if (i % 3 == 0) text(p, WINDS[i / 3], x - (p.width(WINDS[i / 3]) - 1) / 2, 3, 20, t.contrast ? Theme.WHITE : faded(i % 6 == 0 ? Theme.WHITE : t.soft, t.quiet, x));
             else {
-                p.box(x + 1, 5, 1, 3).fill(BLACK);
+                p.box(x + 1, 5, 1, 3).fill(t.night);
                 p.box(x, 5, 1, 3).fill(Theme.WHITE);
             }
         }

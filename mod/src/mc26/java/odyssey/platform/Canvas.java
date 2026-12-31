@@ -53,6 +53,15 @@ public final class Canvas {
         ((GuiGraphicsMixin) graphics).odyssey$state().addGuiElement(new Specks(dots, pose, new ScreenRectangle(dots.left(), dots.top(), dots.right() - dots.left(), dots.bottom() - dots.top()).transformMaxBounds(pose)));
     }
 
+    public void night() {
+        var picture = SkyGpu.lit();
+        if (picture == null || !reaches()) return;
+        int[] at = SkyGpu.area();
+        float wide = picture.getWidth(0), tall = picture.getHeight(0);
+        var setup = net.minecraft.client.gui.render.TextureSetup.singleTexture(picture, com.mojang.blaze3d.systems.RenderSystem.getSamplerCache().getClampToEdge(com.mojang.renderpearl.api.textures.FilterMode.NEAREST));
+        ((GuiGraphicsMixin) graphics).odyssey$state().addGuiElement(new net.minecraft.client.renderer.state.gui.BlitRenderState(net.minecraft.client.gui.GuiPipeline.TEXTURED_PREMULTIPLIED_ALPHA, setup, new Matrix3x2f(graphics.pose()), at[0], at[1], at[0] + at[2], at[1] + at[3], at[0] / wide, (at[0] + at[2]) / wide, 1 - at[1] / tall, 1 - (at[1] + at[3]) / tall, -1, null));
+    }
+
     public void begin(int scale) { graphics.pose().pushMatrix().scale(1f / scale); }
     public void end() { graphics.pose().popMatrix(); }
     public void clip(int x0, int y0, int x1, int y1) {

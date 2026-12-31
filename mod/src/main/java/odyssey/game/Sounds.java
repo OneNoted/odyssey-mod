@@ -3,6 +3,7 @@ package odyssey.game;
 import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
 import net.minecraft.core.Holder;
 import net.minecraft.sounds.SoundEvents;
+import odyssey.level.Corner;
 import odyssey.level.Show;
 import odyssey.platform.Client;
 import odyssey.settings.Settings;
@@ -37,20 +38,32 @@ public final class Sounds {
 
     static void sky(Show show, float before, float t) {
         if (show.gathers(before, t)) Client.sound(Holder.direct(SoundEvents.BEACON_ACTIVATE), .5f, .5f);
-        for (int landed = show.landed(before); !show.still() && landed < show.landed(t); landed++) Client.sound(SoundEvents.NOTE_BLOCK_CHIME, .8f + landed * .035f, .25f);
         if (!show.ignites(before, t)) return;
-        if (show.body()) for (float pitch : CHORD) Client.sound(SoundEvents.NOTE_BLOCK_CHIME, pitch, .45f);
-        else Client.sound(SoundEvents.NOTE_BLOCK_CHIME, 2, .6f);
+        for (float pitch : CHORD) Client.sound(SoundEvents.NOTE_BLOCK_CHIME, pitch, .45f);
     }
 
-    static void hit(double share, boolean done) {
+    static void hear(Corner.Sound sound, double share) {
         if (!Settings.POPUP_SOUND.get()) return;
-        Client.sound(SoundEvents.NOTE_BLOCK_CHIME, (float) (.9 + .6 * share), .4f);
-        if (done) for (float pitch : new float[] {1.26f, 1.888f}) Client.sound(SoundEvents.NOTE_BLOCK_CHIME, pitch, .35f);
-        else Client.sound(SoundEvents.NOTE_BLOCK_BASEDRUM, 1.7f, .3f);
+        switch (sound) {
+            case RISE -> chime(.55 + .35 * share, .1f + .06f * (float) share);
+            case HIT -> {
+                chime(.9 + .6 * share, .4f);
+                drum(.6f, .7f);
+            }
+            case DONE -> {
+                for (double pitch : new double[] {.749, 1, 1.26, 1.498}) chime(pitch, .34f);
+                drum(.5f, 1);
+            }
+            case CLINK -> chime(1 + .6 * share, .24f);
+            case LAST -> {
+                for (double pitch : new double[] {1, 1.26, 2}) chime(pitch, .32f);
+                drum(.55f, .75f);
+            }
+            case POP -> chime(1.498, .22f);
+        }
     }
 
-    static void pop() { if (Settings.POPUP_SOUND.get()) Client.sound(SoundEvents.NOTE_BLOCK_CHIME, 1.498f, .22f); }
-
+    private static void chime(double pitch, float volume) { Client.sound(SoundEvents.NOTE_BLOCK_CHIME, (float) pitch, volume); }
+    private static void drum(float pitch, float volume) { Client.sound(SoundEvents.NOTE_BLOCK_BASEDRUM, pitch, volume); }
     private static void bell(float pitch) { Client.sound(SoundEvents.NOTE_BLOCK_BELL, pitch, Settings.PING_VOLUME.get() / 100f); }
 }

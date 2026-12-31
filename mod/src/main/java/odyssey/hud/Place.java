@@ -31,13 +31,10 @@ public record Place(int across, int down, int x, int y, int percent, boolean sho
     Place shown(boolean on) { return new Place(across, down, x, y, percent, on); }
     Place sized(int percent) { return new Place(across, down, x, y, percent, shown); }
 
-    String says() { return part(SIDES, x, across, " dots", " the ") + ", " + part(ENDS, y, down, " dots", " the ") + ", size " + percent + "%"; }
+    String says() { return part(SIDES, x, across) + ", " + part(ENDS, y, down) + ", size " + percent + "%"; }
 
-    String brief() { return part(SIDES, x, across, "", " ") + ", " + part(ENDS, y, down, "", " ") + ", " + percent + "%"; }
-
-    private static String part(String[] words, int dots, int anchor, String unit, String the) {
+    private static String part(String[] words, int dots, int anchor) {
         if (anchor == 1 && dots == 0) return "centred";
-        String many = Math.abs(dots) == 1 && !unit.isEmpty() ? " dot" : unit;
-        return Math.abs(dots) + many + (anchor == 1 ? " " + words[dots < 0 ? 0 : 3] + the + "middle" : " from" + the + words[anchor == 0 ? 1 : 2]);
+        return Math.abs(dots) + (Math.abs(dots) == 1 ? " dot" : " dots") + (anchor == 1 ? " " + words[dots < 0 ? 0 : 3] + " the middle" : " from the " + words[anchor == 0 ? 1 : 2]);
     }
 }

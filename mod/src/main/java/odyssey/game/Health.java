@@ -27,7 +27,7 @@ public final class Health {
     }
 
     static boolean compile(int layers) {
-        for (int step = 0; step < layers + 3; step++) if (!compileStep(step)) return false;
+        for (int step = 0; step < layers + Gpu.PASSES; step++) if (!compileStep(step)) return false;
         return true;
     }
 
@@ -39,7 +39,7 @@ public final class Health {
             return false;
         }
         try {
-            if (Gpu.compile(step, step - 3)) return true;
+            if (Gpu.compile(step, step - Gpu.PASSES)) return true;
         } catch (RuntimeException failed) {
             LOG.error("The shader failed", failed);
         }

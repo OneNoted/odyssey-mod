@@ -1,6 +1,8 @@
 package odyssey.map;
 
+import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
@@ -12,14 +14,17 @@ import odyssey.ui.Thing;
 
 public final class World {
     public enum Layer {
-        RAIDS("Raids", Thing.RAID, -31), DUNGEONS("Dungeons", Thing.DUNGEON, -3.5), TRAVEL("Travel", Thing.TRAVEL, -3), BOSSES("Bosses", Thing.ALTAR, -2.5), EVENTS("Events", Thing.EVENT, -2), QUESTS("Quests", Thing.QUEST, -1.5), CAVES("Caves", Thing.CAVE, -1), TOWN("Town", Thing.POTION, -1), GATHERING("Gathering", Thing.ORE, 0);
+        GUILDS("Guilds", Thing.GUILD, 0), RAIDS("Raids", Thing.RAID, -31), DUNGEONS("Dungeons", Thing.DUNGEON, -3.5),
+        TRAVEL("Travel", Thing.TRAVEL, -3), BOSSES("Bosses", Thing.ALTAR, -2.5), EVENTS("Events", Thing.EVENT, -2), QUESTS("Quests", Thing.QUEST, -1.5),
+        CAVES("Caves", Thing.CAVE, -1), TOWN("Town", Thing.POTION, -1), GATHERING("Gathering", Thing.ORE, 0);
 
-        public final String label;
+        public final String label, key;
         public final Thing thing;
         final double from;
 
         Layer(String label, Thing thing, double from) {
             this.label = label;
+            key = "layer " + label;
             this.thing = thing;
             this.from = from;
         }
@@ -35,17 +40,25 @@ public final class World {
                 case "Altar", "Content boss altar" -> BOSSES;
                 case "Content cave" -> CAVES;
                 case "Lootrun" -> EVENTS;
-                case "Special fast travel", "Special housing air balloon", "Special seaskipper fast travel", "Special light realm", "Special roots of corruption" -> TRAVEL;
+                case "Special fast travel", "Special housing air balloon", "Special seaskipper fast travel", "Special light realm",
+                    "Special roots of corruption" -> TRAVEL;
                 default -> sub.startsWith("Merchant") || sub.startsWith("Npc") || sub.startsWith("Profession") || sub.endsWith("erchant") ? TOWN : QUESTS;
             };
         }
     }
 
-    public record Land(int id, String name, int x0, int z0, int x1, int z1, List<String> links) {
+    public record Land(int id, String name, List<String> lines, int x0, int z0, int x1, int z1, List<String> links) {
         int x() { return (x0 + x1) / 2; }
         int z() { return (z0 + z1) / 2; }
         boolean holds(double x, double z) { return x >= x0 && x < x1 && z >= z0 && z < z1; }
+        int away(Land o) { return Math.max(Math.max(x0 - o.x1, o.x0 - x1), Math.max(z0 - o.z1, o.z0 - z1)); }
         double away(double x, double z) { return Math.hypot(Math.max(0, Math.max(x0 - x, x - x1)), Math.max(0, Math.max(z0 - z, z - z1))); }
+
+        static List<String> lines(String name) {
+            int best = -1;
+            for (int at = name.indexOf(' '); at >= 0; at = name.indexOf(' ', at + 1)) if (Math.abs(2 * at - name.length()) < Math.abs(2 * best - name.length())) best = at;
+            return name.length() < 12 || best < 0 ? List.of(name) : List.of(name.substring(0, best), name.substring(best + 1));
+        }
     }
 
     Spot nearest(Layer layer, double x, double z) {
@@ -62,9 +75,10 @@ public final class World {
 
     public Thing thing(Spot spot) {
         if (spot.layer == Layer.GATHERING) return resources.getOrDefault(spot.name, Thing.ORE);
-        Thing known = KINDS.get(spot.sub.toLowerCase(Locale.ROOT));
-        if (known != null) return known;
-        return spot.name.equals("Item Upgrader") ? Thing.UPGRADER : spot.layer == Layer.TOWN ? Thing.STALL : spot.layer.thing;
+        if (spot.name.equals("Item Upgrader")) return Thing.UPGRADER;
+        String kind = spot.sub.substring(spot.sub.indexOf(' ') + 1).toLowerCase(Locale.ROOT);
+        Thing known = KINDS.containsKey(kind) ? KINDS.get(kind) : Thing.named(kind, null);
+        return known != null ? known : spot.layer == Layer.TOWN ? Thing.STALL : spot.layer.thing;
     }
 
     private void trade(String material, String trade) {
@@ -80,17 +94,17 @@ public final class World {
     final List<Land> lands = new ArrayList<>();
     final List<Spot> spots = new ArrayList<>();
     private static final Map<String, Thing> TRADES = Map.of("Mining", Thing.ORE, "Woodcutting", Thing.WOOD, "Farming", Thing.CROP, "Fishing", Thing.FISH);
-    private static final Map<String, Thing> KINDS = Map.ofEntries(Map.entry("content corrupted dungeon", Thing.CORRUPTED), Map.entry("camp", Thing.CAMP), Map.entry("content miniquest", Thing.MINIQUEST), Map.entry("content ultimate discovery", Thing.DISCOVERY), Map.entry("special housing air balloon", Thing.HOUSING),
-        Map.entry("special seaskipper fast travel", Thing.SHIP), Map.entry("special rune", Thing.SHRINE), Map.entry("special light realm", Thing.PORTAL), Map.entry("special roots of corruption", Thing.PORTAL), Map.entry("merchant accessory", Thing.RING), Map.entry("merchant armour", Thing.ARMOUR), Map.entry("merchant emerald", Thing.EMERALD),
-        Map.entry("merchant horse", Thing.MOUNT), Map.entry("merchant key forge", Thing.KEY), Map.entry("merchant potion", Thing.POTION), Map.entry("merchant scroll", Thing.SCROLL), Map.entry("merchant tool", Thing.TOOL), Map.entry("merchant weapon", Thing.WEAPON), Map.entry("npc blacksmith", Thing.SMITH), Map.entry("npc guild master", Thing.GUILD),
-        Map.entry("npc item identifier", Thing.IDENTIFIER), Map.entry("npc trade market", Thing.MARKET), Map.entry("npc trading market", Thing.MARKET), Map.entry("profession alchemism", Thing.ALCHEMISM), Map.entry("profession armouring", Thing.ARMOURING), Map.entry("profession cooking", Thing.COOKING), Map.entry("profession jeweling", Thing.JEWELING),
-        Map.entry("profession scribing", Thing.SCRIBING), Map.entry("profession tailoring", Thing.TAILORING), Map.entry("profession weaponsmithing", Thing.WEAPONSMITHING), Map.entry("profession woodworking", Thing.WOODWORKING));
+    private static final Map<String, Thing> KINDS = Map.ofEntries(Map.entry("corrupted dungeon", Thing.CORRUPTED), Map.entry("ultimate discovery", Thing.DISCOVERY),
+        Map.entry("housing air balloon", Thing.HOUSING), Map.entry("seaskipper fast travel", Thing.SHIP), Map.entry("rune", Thing.SHRINE),
+        Map.entry("light realm", Thing.PORTAL), Map.entry("roots of corruption", Thing.PORTAL), Map.entry("accessory", Thing.RING),
+        Map.entry("horse", Thing.MOUNT), Map.entry("key forge", Thing.KEY), Map.entry("blacksmith", Thing.SMITH), Map.entry("guild master", Thing.GUILD),
+        Map.entry("item identifier", Thing.IDENTIFIER), Map.entry("trade market", Thing.MARKET), Map.entry("trading market", Thing.MARKET));
     private final Map<String, Thing> resources = new HashMap<>();
+    final Map<String, Land> named = new HashMap<>();
     final List<Trail> trails = new ArrayList<>();
-    int minX = -2560, minZ = -6144, maxX = 2048, maxZ = 0;
+    int minX = Terrain.LEFT, minZ = Terrain.TOP, maxX = 2048, maxZ = 0;
 
     World(Catalogue all) {
-        Map<String, Land> named = new HashMap<>();
         Map<String, List<Spot>> seen = new HashMap<>();
         for (int id = 0; all != null && id < all.size(); id++) {
             Kind kind = all.kind(id);
@@ -100,7 +114,8 @@ public final class World {
             if (kind == Kind.TERRITORY) {
                 if (sources.size() < 3) continue;
                 Source from = sources.get(1), to = sources.get(2);
-                Land land = new Land(id, all.name(id), from.x(), from.z(), to.x(), to.z(), all.details(id).notes());
+                Land land = new Land(id, all.name(id), Land.lines(all.name(id)), Math.min(from.x(), to.x()), Math.min(from.z(), to.z()),
+                    Math.max(from.x(), to.x()), Math.max(from.z(), to.z()), all.details(id).notes());
                 lands.add(land);
                 named.put(land.name, land);
                 continue;
@@ -118,12 +133,8 @@ public final class World {
                 spots.add(spot);
             }
         }
-        spots.sort(java.util.Comparator.comparing(Spot::layer));
-        if (!resources.isEmpty()) {
-            List<String> unknown = spots.stream().filter(spot -> spot.layer == Layer.GATHERING && !resources.containsKey(spot.name)).map(Spot::name).distinct().toList();
-            if (!unknown.isEmpty()) Worker.problems.accept("Gathering spots without a known trade are shown as ore: " + String.join(", ", unknown));
-        }
-        lands.sort(java.util.Comparator.comparingLong(land -> -(long) (land.x1 - land.x0) * (land.z1 - land.z0)));
+        spots.sort(Comparator.comparing(Spot::layer));
+        lands.sort(Comparator.comparingLong(land -> -(long) (land.x1 - land.x0) * (land.z1 - land.z0)));
         for (Land land : lands) {
             minX = Math.min(minX, land.x0);
             minZ = Math.min(minZ, land.z0);
@@ -140,7 +151,8 @@ public final class World {
     private void trail(Land a, Land b) {
         double dx = b.x() - a.x(), dz = b.z() - a.z(), from = edge(a, dx, dz), to = 1 - edge(b, dx, dz);
         if (to - from <= 0) return;
-        trails.add(new Trail((int) Math.round(a.x() + dx * from), (int) Math.round(a.z() + dz * from), (int) Math.round(a.x() + dx * to), (int) Math.round(a.z() + dz * to)));
+        trails.add(new Trail((int) Math.round(a.x() + dx * from), (int) Math.round(a.z() + dz * from),
+            (int) Math.round(a.x() + dx * to), (int) Math.round(a.z() + dz * to)));
     }
 
     private static double edge(Land land, double dx, double dz) {
@@ -153,6 +165,25 @@ public final class World {
         Land best = null;
         for (int i = 0; i < lands.size(); i++) if (lands.get(i).holds(x, z)) best = lands.get(i);
         return best;
+    }
+
+    List<Land> route(Land from, Owners owners) {
+        int guild = owners.guild(from.name);
+        Map<Land, Land> back = new HashMap<>(Map.of(from, from));
+        ArrayDeque<Land> open = new ArrayDeque<>(guild < 0 ? List.of() : List.of(from));
+        while (!open.isEmpty()) {
+            Land at = open.poll();
+            if (owners.of(at.name).hq()) {
+                List<Land> way = new ArrayList<>(List.of(at));
+                while (way.getLast() != from) way.add(back.get(way.getLast()));
+                return way.reversed();
+            }
+            for (String link : at.links) {
+                Land next = named.get(link);
+                if (next != null && owners.guild(link) == guild && back.putIfAbsent(next, at) == null) open.add(next);
+            }
+        }
+        return List.of();
     }
 
     public String near(double x, double z) {

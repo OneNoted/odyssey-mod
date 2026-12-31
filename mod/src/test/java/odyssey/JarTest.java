@@ -158,8 +158,15 @@ final class JarTest {
     void theJarIsSmallAndOurs(Jar jar) throws IOException {
         long size = Files.size(jar.path);
         assertTrue(size < 1024 * 1024, size + " bytes");
-        for (String name : jar.files.keySet()) assertTrue(name.matches("fabric\\.mod\\.json|[a-z0-9_-]+\\.mixins\\.json|META-INF/MANIFEST\\.MF|LICENSE_.*|assets/[a-z0-9_-]+/(icon\\.png|lang/en_us\\.json|shaders/(ui\\.[vf]sh|sky\\.fsh))|[a-z0-9_-]*refmap\\.json"), "Unexpected file " + name);
+        for (String name : jar.files.keySet()) assertTrue(name.matches("fabric\\.mod\\.json|[a-z0-9_-]+\\.mixins\\.json|META-INF/MANIFEST\\.MF|LICENSE_.*|NOTICE_.*|assets/[a-z0-9_-]+/(icon\\.png|peaks\\.png|lang/en_us\\.json|shaders/(ui\\.[vf]sh|sky\\.fsh))|[a-z0-9_-]*refmap\\.json"), "Unexpected file " + name);
         for (String name : jar.classes.keySet()) assertTrue(name.startsWith("odyssey/"), name);
+    }
+
+    @ParameterizedTest
+    @MethodSource("jars")
+    void theMountainsNameTheirSource(Jar jar) {
+        String notice = jar.files.keySet().stream().filter(name -> name.matches("NOTICE_.*swisstopo")).findFirst().orElseThrow(() -> new AssertionError("The notice for the terrain data is missing"));
+        assertTrue(text(jar, notice).contains("©swisstopo") && text(jar, notice).contains("peaks.png"), text(jar, notice));
     }
 
     private static String text(Jar jar, String name) { return new String(jar.files.get(name), StandardCharsets.UTF_8); }

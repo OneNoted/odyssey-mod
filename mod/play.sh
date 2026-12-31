@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
-usage="play.sh vulkan|opengl|1.21.11 [STEPS] [OUT]   steps: together,bridge,bad,hall,guard,release,faces,home,homestanding,homevisitor,homequests,homepages,outside,chatload,tour,reload,broken,wynn,scales,measure,vulkanmod,hud,hudspeed,hudclip,keys,pages,map,mapscreens,mappaint,mapguard,maptwo,mapland,mapspeed,sidebar,sideuses,sidecreative,sidetip,sidewall,sideset,under,refused,clipboard,mapclip,sideclip,rewards,commands,guest,others (needs PLAY_MODS=folder)   PLAY_SIZE=2560x1440 sets the window"
-target=${1:?$usage} steps=${2:-tour,reload} size=${PLAY_SIZE:-1920x1080} here=$(cd "$(dirname "$0")" && pwd)
+usage="play.sh vulkan|opengl|1.21.11 [STEPS] [OUT]   steps: together,tour,fallback,bridge,bad,chatload,hall,guard,release,pages,home,faces,outside,homepages,homemenu,homeover,hud,hudkeys,hudrest,sky-*,sidebar,sideuses,sidecreative,map,mapscreens,mappaint,mapguard,maptwo,mapland,mapspeed and the films rewards,wildlevels,hudclip,sideclip,mapclip,questsclip,levelclip,homeclip   PLAY_SIZE=2560x1440 sets the window"
+target=${1:?$usage} steps=${2:-tour} size=${PLAY_SIZE:-1920x1080} here=$(cd "$(dirname "$0")" && pwd)
 if [[ $steps == *hall* ]]; then echo "[play] Hall commit $(git -C "$here" rev-parse HEAD)"; fi
 out=$(realpath -m "${3:-$here/build/play/$target}") project=mc26 api=(--graphicsBackend "$target")
 case $target in
@@ -11,33 +11,27 @@ vulkan | opengl) ;;
 esac
 rm -rf "$out" && mkdir -p "$out/run/resourcepacks" "$out/run/config"
 slug=$(sed -n 's/^slug *= *"\(.*\)"/\1/p' "$here/../branding.toml")
-for kind in syntax link empty; do
+for kind in syntax empty; do
     shaders=$out/run/resourcepacks/broken-$kind/assets/$slug/shaders
     mkdir -p "$shaders"
     echo '{"pack":{"description":"broken","min_format":15,"max_format":999}}' >"$out/run/resourcepacks/broken-$kind/pack.mcmeta"
     cp "$here/src/main/resources/assets/brand/shaders/ui.fsh" "$shaders/"
 done
 sed -i 's/^void main() {/void main() { this is not glsl;/' "$out/run/resourcepacks/broken-syntax/assets/$slug/shaders/ui.fsh"
-sed -i 's/^AT(1) flat in vec4 vRect;/AT(1) flat in ivec3 vRect0; vec4 vRect = vec4(1.0);/' "$out/run/resourcepacks/broken-link/assets/$slug/shaders/ui.fsh"
 sed -i 's/^    color.a \*= vLight.x.*/    color.a = 0.0;/' "$out/run/resourcepacks/broken-empty/assets/$slug/shaders/ui.fsh"
 pack=${WYNN_PACK:-}
-wants='rewards|guest|others|keys|wynn|clip|scales|lookup|hud|speed|side|pace|home|outside|pages|under|refused|clipboard|together'
-if [[ $steps =~ $wants ]]; then
-    : "${pack:?Set WYNN_PACK to the zip of the Wynncraft resource pack}"
+if [[ -n $pack ]]; then
     ln -s "$pack" "$out/run/resourcepacks/wynncraft.zip"
     echo "[prefix]$(dirname "$pack")" >"$out/run/allowed_symlinks.txt"
 fi
 printf '%s\n' onboardAccessibility:false tutorialStep:none narrator:0 soundCategory_master:0.0 pauseOnLostFocus:false enableVsync:false maxFps:250 >"$out/run/options.txt"
 echo "127.0.0.1 localhost" >"$out/hosts"
-if [[ $steps == *bad* || $steps == *bridge* || $steps == *chatload* || $steps == *hall* ]]; then python3 "$here/src/play/bridge.py" "$out/run"; fi
-if [[ $steps == *home* || $steps == *together* || $steps == *pages* ]]; then
-    python3 "$here/src/play/bridge.py" "$out/run"
-    python3 "$here/src/play/home.py" "$out/run"
-fi
+python3 "$here/src/play/bridge.py" "$out/run"
+if [[ $steps =~ home|together|pages ]]; then python3 "$here/src/play/home.py" "$out/run"; fi
+if [[ $steps =~ faces|outside ]]; then rm -f "$out/run/.$slug-cache/heads.txt"; fi
 mkdir -p "$out/run/mods"
-slug=$(sed -n 's/^slug *= *"\(.*\)".*/\1/p' ../branding.toml)
 [[ -z ${PLAY_LOOKUP:-} ]] || install -D "$PLAY_LOOKUP" "$out/run/.$slug-cache/lookup.bin"
-[[ $steps != *sky* && $steps != *pages* && $steps != *rewards* || $steps == *sky-first* || $steps == *sky-early* || $steps == *sky-none* ]] || { mkdir -p "$out/run/.$slug-cache" && touch "$out/run/.$slug-cache/level"; }
+if [[ $steps =~ sky|pages|rewards && ! $steps =~ sky-first|sky-none ]]; then touch "$out/run/.$slug-cache/level"; fi
 if [[ ,$steps, == *,homepages,* ]]; then
     : "${PLAY_LOOKUP:?homepages needs PLAY_LOOKUP=lookup.bin}" "${PLAY_LAND:?homepages needs PLAY_LAND=folder with the finished land-*.bin}"
 fi

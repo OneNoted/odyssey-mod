@@ -5,14 +5,11 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
-import com.sun.management.ThreadMXBean;
-import java.lang.management.ManagementFactory;
 import java.util.ArrayList;
 import java.util.List;
 import odyssey.preview.Preview.Stage;
 import odyssey.settings.Settings;
 import odyssey.ui.Key;
-import odyssey.ui.Motion;
 import odyssey.ui.Node;
 import odyssey.ui.Quads;
 import org.junit.jupiter.api.AfterEach;
@@ -24,7 +21,7 @@ final class UiTest {
 
     private static <T> void reset(odyssey.settings.Setting<T> setting) { setting.set(setting.fallback); }
 
-    private static Stage stage(boolean still) { return new Stage(Screen.letters(), 2, Screen.MAIN, Screen.ACCENT, still); }
+    private static Stage stage(boolean still) { return Screen.stage(2, still); }
 
     @Test
     void channelChangesOnlyRebuildTheOverlayWhenNeeded() {
@@ -44,8 +41,8 @@ final class UiTest {
         assertTrue(view.stale());
         stage.frame(.2f);
         view.show(true, odyssey.chat.Channel.Status.OFFLINE, List.of(), 0, 480, 270, 2, 478, 256, 4, 0);
-        stage.frame(.3f);
-        assertTrue(stage.ui.quads.count() > 50);
+        stage.ui.frame(.3f, 960, 540, 2, true, true);
+        assertTrue(stage.ui.labels().stream().anyMatch(label -> label.text().contains("Offline")), stage.ui.labels().toString());
     }
 
     @Test
@@ -56,10 +53,10 @@ final class UiTest {
             stage.keys(Key.TAB);
             visited.add(stage.ui.spoken()[0]);
         }
-        assertEquals(List.of("Settings, selected", "Search", "Chat", "Pings, selected", "HUD", "World", "Items", "Looks", "Updates", "My name, on", "Roles, on", "Play", "Sound, Two bells", "Volume, 60%", "Quiet hours, off", "Settings, selected"), visited);
+        assertEquals(List.of("Settings, selected", "Search", "Chat", "Pings, open", "My name, on", "Roles, on", "Play", "Sound, Two bells", "Volume, 60%", "Quiet hours, off", "HUD", "World", "Items", "Looks", "Updates", "Settings, selected"), visited);
         stage.ui.key(Key.TAB, true, false);
         stage.frame(.5f);
-        assertArrayEquals(new String[] {"Quiet hours, off", "Switch", "15 of 15", "23:00 to 08:00"}, stage.ui.spoken());
+        assertArrayEquals(new String[] {"Updates", "Group", "15 of 15", ""}, stage.ui.spoken());
     }
 
     @Test
@@ -67,7 +64,7 @@ final class UiTest {
         Stage stage = stage(true);
         stage.ui.type("so");
         stage.frame(.5f);
-        stage.click(400, 74);
+        stage.press("Sound");
         assertEquals("Two bells, selected", menu(stage));
         stage.keys(Key.ESCAPE);
         assertEquals("Sound, Two bells", stage.ui.spoken()[0]);
@@ -107,13 +104,13 @@ final class UiTest {
     }
 
     @Test
-    void aMovingScreenAllocatesNothing() {
-        Stage stage = stage(false);
-        ThreadMXBean threads = (ThreadMXBean) ManagementFactory.getThreadMXBean();
-        for (int i = 0; i < 20000; i++) stage.frame(1 + i * 1e-6f);
-        long before = threads.getCurrentThreadAllocatedBytes();
-        for (int i = 0; i < 10000; i++) stage.frame(1 + i * 1e-6f);
-        assertEquals(0, (threads.getCurrentThreadAllocatedBytes() - before) / 10000);
+    void whatMovesOrRestsAllocatesNothing() {
+        Stage moving = stage(false), hud = stage(false), sidebar = stage(false).sidebar("bow");
+        Screen.allocatesNothing(i -> moving.frame(1 + i * 1e-6f));
+        hud.hud(false);
+        hud.frame(1);
+        Screen.allocatesNothing(i -> assertFalse(hud.ui.frame(1 + i * 1e-6f, 960, 540, 2, false, false)));
+        Screen.allocatesNothing(i -> sidebar.frame(3 + i * .001f));
     }
 
     private static void flip(Stage stage, float now) {
@@ -241,11 +238,11 @@ final class UiTest {
 
     @Test
     void aPageThatDoesNotFitAsksForALargerWindow() throws java.io.IOException {
-        Stage stage = new Stage(Screen.letters(), 1, Screen.MAIN, Screen.ACCENT, true, 320, 240);
+        Stage stage = Screen.stage(1, true, 320, 240);
         stage.frame(1);
-        Quads q = stage.ui.quads;
-        assertEquals(320 - q.left(0) - q.width(0), q.left(0), 1, "centred across");
-        assertEquals(240 - q.top(0) - q.height(0), q.top(0), 1, "and down");
+        int[] at = odyssey.ui.Spans.of(stage.ui, "cramped");
+        assertEquals(320 - at[0] - at[2], at[0], 1, "centred across");
+        assertEquals(240 - at[1] - at[3], at[1], 1, "and down");
         odyssey.preview.Gl.png(java.nio.file.Path.of("build/cramped.png"), Screen.gl().draw(stage.ui, 320, 240, true), 320, 240);
         stage.ui.type("so");
         stage.keys(Key.TAB, Key.ENTER);
@@ -256,7 +253,7 @@ final class UiTest {
 
     @Test
     void aRestingPointerWaitsUntilTheMouseReallyMoves() {
-        Stage stage = new Stage(Screen.letters(), 2, Screen.MAIN, Screen.ACCENT, true);
+        Stage stage = Screen.stage(2, true);
         stage.lookup("", 60, 90);
         int over = stage.ui.cell();
         assertTrue(over > 0, "the pointer is on an item");

@@ -16,7 +16,7 @@ public final class Paint {
     public final List<Label> labels = new ArrayList<>();
     public final List<Body> bodies = new ArrayList<>();
     final Quads quads;
-    private final Type type;
+    final Type type;
     private final Tray tray;
     boolean sprites;
     final int dot;
@@ -24,6 +24,7 @@ public final class Paint {
     float factor, scrolled;
     private int lift;
     Chart chart;
+    boolean clouded;
     private long id;
     private long order;
     private int x, y, w, h, left, top, unit, pace, pushX, pushY;
@@ -68,7 +69,7 @@ public final class Paint {
     public Quads pixels(int x, int y, int w, int h) { return own(quads.add(id * 31 + ++order, Quads.BOX, x, y, w, h, clip0, clip1)); }
     void flow(float factor, int base) {
         this.factor = factor;
-        lift = Math.round(base * factor * dot);
+        lift = Math.round(base * factor) * dot;
     }
 
     public void part(int n) { order = (n + 1L) << 6; }
@@ -114,8 +115,6 @@ public final class Paint {
     }
 
     public Quads box(int x, int y, int w, int h) { return add(id * 31 + ++order, Quads.BOX, x, y, w, h); }
-    public Quads line(int x, int y, int w, int h) { return box(x, y, w, h).across(theme.a, theme.b); }
-    public Quads glow(int x, int y, int w, int h, int soft, int color) { return add(id * 31 + ++order, Quads.SOFT, x, y, w, h).soft(soft * dot).fill(theme.contrast ? 0 : color); }
     public Quads back(int x, int y, int w, int h, int tint) { return add(id * 31 + ++order, Quads.BACK, x, y, w, h).fill(tint); }
     public void mark(Icon icon, int x, int y, int color) {
         icon(icon, x - icon.left, y - icon.above, color);
@@ -138,23 +137,27 @@ public final class Paint {
     }
     public boolean plain() { return plain; }
     public int[] place(int x, int y) { return new int[] {this.x + x, this.y + y}; }
-    public void chart(Chart chart, int x, int y, int w, int h, int cut) {
+    public void chart(Chart chart, int x, int y, int w, int h) {
         this.chart = chart;
-        chart.frame((this.x + x) * dot, (this.y + y) * dot, w * dot, h * dot, cut);
+        chart.frame((this.x + x) * dot, (this.y + y) * dot, w * dot, h * dot);
         add(id * 31 + ++order, Quads.CHART, x, y, w, h);
     }
+    public void solid() { clouded = false; }
     boolean marked() { return marked; }
 
     public void focus(int x, int y, int w, int h) {
         marked = true;
-        box(x - 3, y - 3, w + 6, h + 6).cut(3).ring(Theme.WHITE);
+        box(x - 3, y - 3, w + 6, h + 6).ring(Theme.WHITE);
     }
 
-    public Quads sprite(Object icon, int x, int y, int tint) {
+    public Quads sprite(Object icon, int x, int y, int tint) { return sprite(icon, x, y, 1, tint); }
+
+    public Quads sprite(Object icon, int x, int y, int scale, int tint) {
         sprites = true;
-        Quads quad = add(id * 31 + ++order, Quads.ITEM, x, y, 16, 16).fill(tint);
+        int before = quads.count(), size = 16 * scale;
+        Quads quad = add(id * 31 + ++order, Quads.ITEM, x, y, size, size).fill(tint);
         if (!plain && tray != null) return quad.item(tray.find(icon), tray.size());
-        items.add(new Item(icon, quads.count() - 1, (this.x + x) * dot, (this.y + y) * dot + lift, 16, 16, null, clip0, clip1, factor));
+        items.add(new Item(icon, quads.count() > before ? before : -1, (this.x + x) * dot, (this.y + y) * dot + lift, size, size, null, clip0, clip1, factor));
         return quad;
     }
 
@@ -173,7 +176,7 @@ public final class Paint {
     void cover(int x, int y, int w, int h) {
         int l = left + x * dot, t = shown(top + y * dot + lift, factor), r = l + w * dot, b = t + h * dot;
         labels.removeIf(one -> one.x < r && one.x + type.width(one.text, one.bold) * one.scale > l && shown(one.y, one.factor) < b && shown(one.y, one.factor) + 8 * one.scale > t);
-        items.removeIf(one -> one.w <= 16 && one.x < r && one.x + one.w * dot > l && shown(one.y, one.factor) < b && shown(one.y, one.factor) + one.h * dot > t);
+        items.removeIf(one -> one.turn == null && one.x < r && one.x + one.w * dot > l && shown(one.y, one.factor) < b && shown(one.y, one.factor) + one.h * dot > t);
     }
 
     private int shown(int y, float factor) { return y + Math.round(scrolled * factor); }

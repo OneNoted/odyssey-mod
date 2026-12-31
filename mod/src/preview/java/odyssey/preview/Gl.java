@@ -29,10 +29,11 @@ import org.lwjgl.system.MemoryStack;
 import org.lwjgl.system.MemoryUtil;
 
 public final class Gl {
-    private final int ui, down, across, along, backdrop, frame, quads, texels, chart, spots, atlas;
+    private final int ui, down, across, along, clouds, backdrop, frame, quads, texels, chart, spots, atlas;
     private final int[] fonts;
     private final int picture, faces;
     private SkyGl sky;
+    public float drift;
     private static final List<Integer> TEXTURES = new ArrayList<>(), FRAMES = new ArrayList<>();
 
     public Gl(List<BufferedImage> pages) throws IOException {
@@ -53,6 +54,7 @@ public final class Gl {
         down = program(vertex, fragment, "#define BLUR 0\n");
         across = program(vertex, fragment, "#define BLUR 1\n");
         along = program(vertex, fragment, "#define BLUR 2\n");
+        clouds = program(vertex, fragment, "#define BLUR 3\n");
         backdrop = program(vertex, source("/backdrop.fsh"), "#define BLUR 0\n");
         glBindVertexArray(glGenVertexArrays());
         glBindBuffer(GL_ARRAY_BUFFER, glGenBuffers());
@@ -99,7 +101,7 @@ public final class Gl {
         glLinkProgram(program);
         if (glGetProgrami(program, GL_LINK_STATUS) == 0) throw new IllegalStateException(glGetProgramInfoLog(program));
         glUseProgram(program);
-        for (int i = 0; i < 5; i++) glUniform1i(glGetUniformLocation(program, "Sampler" + i), i < 3 ? i : i + 1);
+        for (int i = 0; i < 6; i++) glUniform1i(glGetUniformLocation(program, "Sampler" + i), i < 3 ? i : i + 1);
         glUniform1i(glGetUniformLocation(program, "UiQuads"), 3);
         int block = glGetUniformBlockIndex(program, "UiFrame");
         if (block != GL_INVALID_INDEX) glUniformBlockBinding(program, block, 0);
@@ -115,7 +117,7 @@ public final class Gl {
         return texture;
     }
 
-    static int brief(int texture) {
+    public static int brief(int texture) {
         TEXTURES.add(texture);
         return texture;
     }
@@ -154,6 +156,14 @@ public final class Gl {
         return target;
     }
 
+    private static void behind(int target, int w, int h) throws IOException {
+        BufferedImage image = javax.imageio.ImageIO.read(Path.of(System.getProperty("behind")).toFile());
+        ByteBuffer data = MemoryUtil.memAlloc(w * h * 4);
+        for (int y = h - 1; y >= 0; y--) for (int x = 0; x < w; x++) data.putInt(Integer.reverseBytes(image.getRGB(x * image.getWidth() / w, y * image.getHeight() / h) << 8 | 255));
+        glBindTexture(GL_TEXTURE_2D, target);
+        glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, data.flip());
+    }
+
     private static void bind(int unit, int texture) {
         glActiveTexture(GL_TEXTURE0 + unit);
         glBindTexture(GL_TEXTURE_2D, texture);
@@ -187,8 +197,14 @@ public final class Gl {
         glUniform2f(glGetUniformLocation(backdrop, "Size"), w, h);
         glUniform1i(glGetUniformLocation(backdrop, "Bright"), bright ? 1 : 0);
         int main = pass(backdrop, 0, w, h), small = Math.max(1, w * 135 / h);
+        if (System.getProperty("behind") != null) behind(main, w, h);
         int screen = glGetInteger(GL_FRAMEBUFFER_BINDING), blur = pass(down, pass(down, main, w / 4, h / 4), small, 135);
         for (int i = 0; i < 2; i++) blur = pass(along, pass(across, blur, small, 135), small, 135);
+
+        ByteBuffer calm = ByteBuffer.allocateDirect(32).order(ByteOrder.nativeOrder()).put(view.frame().rewind());
+        glBindBufferBase(GL_UNIFORM_BUFFER, 0, frame);
+        glBufferData(GL_UNIFORM_BUFFER, calm.putFloat(0, drift).putInt(12, drift == 0 ? 4 : 0).flip(), GL_DYNAMIC_DRAW);
+        int haze = pass(clouds, blur, Math.max(1, w / 4), Math.max(1, h / 4));
 
         glBindFramebuffer(GL_FRAMEBUFFER, screen);
         glViewport(0, 0, w, h);
@@ -205,6 +221,7 @@ public final class Gl {
         int icons = view.tray() instanceof Shapes shapes ? brief(texture(Shapes.ACROSS * shapes.size(), Shapes.ACROSS * shapes.size(), shapes.pixels(), GL_RGBA)) : blur;
         bind(4, icons);
         bind(5, faces);
+        bind(6, haze);
         for (int layer = 0; layer < view.quads.layers(); layer++) {
             boolean charted = view.quads.chart(layer);
             int first = charted ? 1 : view.quads.first(layer), page = (charted ? view.chart().pair() : view.quads.pair(layer)) * 2, count = charted ? view.chart().count() - 1 : view.quads.first(layer + 1) - first;

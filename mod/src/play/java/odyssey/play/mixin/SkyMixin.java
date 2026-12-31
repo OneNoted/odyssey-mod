@@ -11,7 +11,6 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 abstract class SkyMixin {
     @Inject(method = {"frame", "words", "tick"}, at = @At("HEAD"))
     private static void play$begin(CallbackInfo info) {
-        if (info.getId().equals("words")) Probe.frame();
         Probe.at = info.getId();
         Probe.begin(Probe.SKY);
     }
@@ -21,8 +20,7 @@ abstract class SkyMixin {
 
     @Inject(method = {"compile", "rehearse", "practise"}, at = @At("HEAD"))
     private static void play$compile(CallbackInfo info) {
-        Probe.at = info.getId();
-        Probe.shader(info.getId().equals("compile"));
+        Probe.compiles();
         Probe.begin(Probe.COMPILE);
     }
 

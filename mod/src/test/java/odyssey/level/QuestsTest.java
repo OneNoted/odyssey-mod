@@ -2,18 +2,17 @@ package odyssey.level;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
-import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.time.ZonedDateTime;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import odyssey.Screen;
 import odyssey.hud.Tracked;
 import odyssey.net.Lists;
 import odyssey.net.Model;
 import odyssey.preview.Errands;
-import odyssey.preview.Letters;
 import odyssey.preview.Preview.Stage;
 import odyssey.ui.Paint.Label;
 import odyssey.ui.Thing;
@@ -28,7 +27,7 @@ final class QuestsTest {
     private static Lists.Event event(String id, String start, String end, boolean joined, Lists.Goal goal) { return new Lists.Event(id, "Boat race " + id, "raid", start, end, 40, 14, joined, false, false, goal); }
 
     private void open(boolean still) throws Exception {
-        stage = new Stage(Letters.own(), 2, 0xFF4F7DF3, 0xFFC4D7FF, still);
+        stage = Screen.stage(2, still);
         stage.ui.open(view = new QuestsView(all, all), 0);
     }
 
@@ -61,7 +60,7 @@ final class QuestsTest {
         assertEquals(Quest.State.OPEN, groups().get(2).quests().getFirst().state(), "settling is not finished");
         assertEquals("Counting the last hours", groups().get(2).time());
         assertEquals("New ones in 4 h", groups().getFirst().time());
-        assertEquals("Finish 8 lootruns", new Quest("w", Thing.CHEST, "Finish 8 lootruns", 8, 8, Quest.State.EARNED, 80, "Be around on 4 days", 4, 4, "", "", false).told());
+        assertEquals("Finish 8 world events", new Quest("w", Thing.CHEST, "Finish 8 world events", 8, 8, Quest.State.EARNED, 80, "Be around on 4 days", 4, 4, "", "", false).told());
     }
 
     @Test
@@ -136,14 +135,16 @@ final class QuestsTest {
         open(true);
         stage.press("Finish 3 world events");
         all.me(Errands.morning(true).now().data().me());
-        assertEquals(2, texts(1).stream().filter("Finish 3 dungeons"::equals).count(), "in the list and large");
+        List<String> after = texts(1);
+        assertTrue(after.contains("Finish 3 dungeons"));
+        assertTrue(after.contains("Show on HUD"), "the new quest stays open");
     }
 
     @Test
     void theHudKeepsTheQuestYouChoose() throws Exception {
         open(true);
         Tracked.keep(null);
-        stage.press("Finish 8 lootruns").press("Show on HUD");
+        stage.press("Finish 8 world events").press("Show on HUD");
         assertEquals("w1", Tracked.kept());
         Tracked.keep(null);
     }

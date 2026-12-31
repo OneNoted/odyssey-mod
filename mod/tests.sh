@@ -4,8 +4,8 @@ cd "$(dirname "$0")"
 java=${JAVA_HOME:-$HOME/.local/share/mise/installs/java/temurin-25}/bin
 exec 9>"${XDG_RUNTIME_DIR:-/tmp}/odyssey-tests.lock"
 flock 9
-until (($(awk '/MemAvailable/ {print $2}' /proc/meminfo) > 10000000)); do
-    echo "Waiting for 10 GB of free memory" >&2
+until (($(awk '/MemAvailable/ {print $2}' /proc/meminfo) > 4000000)); do
+    echo "Waiting for 4 GB of free memory" >&2
     sleep 10
 done
 [[ -d build/mc26/brand ]] || ./gradlew -q --no-daemon :mc26:brand || exit 1
@@ -15,7 +15,7 @@ jars=$(find ~/.gradle/caches/modules-2 \( -name 'junit-platform-console-standalo
 mapfile -t classes < <(cd src/test/java && find . -name '*Test.java' ! -name JarTest.java | sed 's/^\.\///; s/\.java$//; s/\//./g' | grep -E "$(IFS='|'; echo "${*:-.}")")
 "$java/javac" -J-Xmx500m -proc:none -Xlint:all,-classfile,-processing,-serial,-this-escape,-path -Werror -d "$out" -cp "$jars" \
     -sourcepath build/mc26/brand/java:src/test/java:src/main/java:src/preview/java:src/look/java \
-    $(find src/test/java -name '*Test.java' ! -name JarTest.java) $(find src/main/java/*/{ui,lookup,map} -name '*.java') >"$out/javac" 2>&1 || {
+    $(find src/test/java -name "*Test.java" ! -name JarTest.java) src/test/java/odyssey/Tidy.java $(find src/main/java/*/{ui,lookup,map} -name '*.java') >"$out/javac" 2>&1 || {
     grep -v '^Note' "$out/javac"
     exit 1
 }
@@ -29,6 +29,6 @@ one() {
 }
 export -f one
 export out java jars
-printf '%s\n' "${classes[@]}" | xargs -P 2 -I{} bash -c 'one {}' | tee "$out/failed"
+printf '%s\n' "${classes[@]}" | xargs -P 4 -I{} bash -c 'one {}' | tee "$out/failed"
 echo "$(cat "$out"/*Test.log | awk '/tests successful/ {n += $2} END {print n + 0}') tests passed in ${#classes[@]} classes"
 [[ ! -s $out/failed ]]

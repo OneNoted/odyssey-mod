@@ -25,7 +25,7 @@ public final class Mod implements ClientModInitializer {
         Home.start();
         Updates.start();
         Library.at(FOLDERS.lookup(), "guild-mod/" + Brand.VERSION, Health.LOG::warn);
-        Painter.start(FOLDERS);
+        Wynncraft.start(FOLDERS);
         Keys.start();
         Pictures.start();
         Overhead.start();

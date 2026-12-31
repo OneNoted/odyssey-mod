@@ -7,7 +7,6 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
-import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.function.Consumer;
 import odyssey.settings.Saver;
 import odyssey.settings.Shared;
@@ -15,7 +14,6 @@ import odyssey.settings.Shared;
 public final class Pins {
     public record Pin(String name, int x, int y, int z, int color) {}
 
-    private static final List<Runnable> LISTENERS = new CopyOnWriteArrayList<>();
     private static volatile List<Pin> pins = List.of();
     private static volatile Consumer<String> problems = text -> {};
     private static Path file;
@@ -25,7 +23,6 @@ public final class Pins {
     private Pins() {}
 
     public static List<Pin> all() { return pins; }
-    public static void listen(Runnable changed) { LISTENERS.add(changed); }
 
     public static void start(Path path, Consumer<String> report) {
         problems = report;
@@ -39,22 +36,17 @@ public final class Pins {
                 report.accept("Could not read your pins: " + broken.getMessage());
             }
         });
-        List<Pin> early = pins;
-        synchronized (Pins.class) {
-            queue(all -> { for (Pin pin : early) if (!all.contains(pin)) all.add(pin); });
-        }
+        refresh();
     }
 
-    public static synchronized void add(Pin pin) {
-        if (pins.contains(pin)) return;
-        List<Pin> next = new ArrayList<>(pins);
-        next.add(pin);
-        change(next, all -> { if (!all.contains(pin)) all.add(pin); });
-    }
+    public static void add(Pin pin) { change(all -> { if (!all.contains(pin)) all.add(pin); }); }
+    public static void remove(Pin pin) { change(all -> all.remove(pin)); }
 
-    public static synchronized void remove(Pin pin) {
+    private static synchronized void change(Consumer<List<Pin>> step) {
         List<Pin> next = new ArrayList<>(pins);
-        if (next.remove(pin)) change(next, all -> all.remove(pin));
+        step.accept(next);
+        pins = List.copyOf(next);
+        queue(step);
     }
 
     static synchronized void refresh() { queue(all -> {}); }
@@ -63,19 +55,10 @@ public final class Pins {
         pending++;
         Worker.run(() -> {
             List<Pin> all = save(step);
-            boolean changed;
             synchronized (Pins.class) {
-                changed = --pending == 0 && all != null && !all.equals(pins);
-                if (changed) pins = List.copyOf(all);
+                if (--pending == 0 && all != null && !all.equals(pins)) pins = List.copyOf(all);
             }
-            if (changed) LISTENERS.forEach(Runnable::run);
         });
-    }
-
-    private static void change(List<Pin> next, Consumer<List<Pin>> step) {
-        pins = List.copyOf(next);
-        LISTENERS.forEach(Runnable::run);
-        queue(step);
     }
 
     private static List<Pin> save(Consumer<List<Pin>> step) {
@@ -86,7 +69,7 @@ public final class Pins {
                 List<Pin> before = read();
                 after.addAll(before);
                 step.accept(after);
-                if (!after.equals(before)) write(after);
+                if (!after.equals(before)) Saver.write(file, out -> out.write(new Gson().toJson(after).getBytes(StandardCharsets.UTF_8)));
             });
             return after;
         } catch (IOException | RuntimeException failed) {
@@ -95,7 +78,7 @@ public final class Pins {
         }
     }
 
-    private static List<Pin> read() throws IOException { return Files.exists(file) ? List.of(new Gson().fromJson(Files.readString(file), Pin[].class)) : List.of(); }
-
-    private static void write(List<Pin> all) throws IOException { Saver.write(file, out -> out.write(new Gson().toJson(all).getBytes(StandardCharsets.UTF_8))); }
+    private static List<Pin> read() throws IOException {
+        return Files.exists(file) ? List.of(new Gson().fromJson(Files.readString(file), Pin[].class)) : List.of();
+    }
 }

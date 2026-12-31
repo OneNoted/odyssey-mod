@@ -3,7 +3,6 @@
   "compatibilityLevel": "JAVA_21",
   "client": [
     "AddressMixin",
-    "BarProbeMixin",
     "BridgeProbeMixin",
     "ServerProbeMixin",
     "CanvasMixin",
@@ -15,27 +14,16 @@
     "ClaimsMixin",
     "GameNarratorMixin",
     "GpuMixin",
-    "GuiRendererMixin",
-    "GuiRendererProbeMixin",
-    "HomeMixin",
-    "ModMixin",
     "OverheadMixin",
     "PainterMixin",
     "PortraitsMixin",
-    "ProbeMixin",
-    "ServerMixin",
     "ProfileMixin",
     "ReleaseMixin",
-    "RewardsMixin",
     "ScreenshotMixin",
-    "SheetMixin",
-    "SidebarMixin",
     "SkyCount",
-    "SkyGpuMixin",
     "SkyMixin",
     "StageMixin",
-    "TestInputMixin",
-    "UiMixin"
+    "TestInputMixin"
   ],
   "injectors": { "defaultRequire": 1 }
 }

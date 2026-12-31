@@ -1,12 +1,16 @@
 package odyssey.game;
 
 import java.io.IOException;
+import java.io.InputStream;
+import java.io.UncheckedIOException;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.ZonedDateTime;
+import java.util.List;
 import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
 import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
 import net.fabricmc.fabric.api.client.rendering.v1.hud.HudElementRegistry;
 import net.minecraft.client.Minecraft;
@@ -17,7 +21,9 @@ import net.minecraft.network.chat.Component;
 import net.minecraft.resources.Identifier;
 import net.minecraft.util.Util;
 import odyssey.Brand;
+import odyssey.hud.Box;
 import odyssey.level.News;
+import odyssey.level.Peaks;
 import odyssey.level.Progress;
 import odyssey.level.Show;
 import odyssey.level.Sign;
@@ -31,7 +37,8 @@ import odyssey.settings.Settings;
 
 public final class Sky {
     private static final Minecraft MC = Minecraft.getInstance();
-    private static final int[] ORDER = {SkyGpu.BODY, SkyGpu.GAS, SkyGpu.SKY, SkyGpu.SHARDS, SkyGpu.DIM, SkyGpu.LAY};
+    private static final int[] ORDER = {SkyGpu.BODY, SkyGpu.CLOUDS, SkyGpu.SPECKS, SkyGpu.FALL, SkyGpu.GAS, SkyGpu.SKY, SkyGpu.DIM, SkyGpu.LAY};
+    private static final int FALLS = 4;
     private static final long CALM = 5_000_000_000L, SLOW = 4_500_000, PATIENCE = 2_000_000_000L;
     private static final float JUDGED = .8f, SEEN = 2;
     private static final ByteBuffer LOOK = ByteBuffer.allocateDirect(Show.LOOK).order(ByteOrder.nativeOrder()), NOW = ByteBuffer.allocateDirect(Show.NOW).order(ByteOrder.nativeOrder());
@@ -57,20 +64,19 @@ public final class Sky {
     private static Show show;
     private static UUID owner;
     private static long epoch, hurt = System.nanoTime() - CALM, spent;
-    private static float before, health, yaw, pitch, x, y;
-    private static int compiled, drawn, width, height, missed, runs, written;
-    private static boolean broken, light, judged, indoors, last, begun, opened, known, asked, rehearsed, reloaded, late;
+    private static float before, health;
+    private static int compiled, drawn, width, height, missed, runs;
+    private static boolean broken, light, judged, begun, opened, known, asked, rehearsed, reloaded, late;
     private static Component words = Component.empty();
-    public static boolean timing, forced;
+    private static CompletableFuture<ByteBuffer> drawing;
+    public static boolean forced;
 
     private Sky() {}
 
     public static void level(int level) { MC.execute(() -> WAITING.level(level)); }
-    public static void shards(int amount) { MC.execute(() -> WAITING.shards(amount)); }
 
     static void start() {
         broken = Health.replaced();
-        if (!broken) SkyGpu.listen();
         Model.events(news -> News.tell(news, Model::current, HEARD));
         Model.listen(now -> {
             Progress.show(Progress.of(now.me()));
@@ -84,10 +90,10 @@ public final class Sky {
         if (!broken) SkyGpu.quit();
     }
     public static boolean playing() { return show != null; }
-    public static boolean last() { return last; }
+    static List<Box> night() { return show == null || !begun ? List.of() : show.night(now()); }
     static boolean warm() { return compiled > 0; }
+    public static boolean falls() { return compiled >= FALLS && !broken; }
     public static boolean ready() { return compiled == ORDER.length; }
-    public static void light(boolean on) { judged = light = on; }
     public static boolean isLight() { return light; }
 
     private static void tick() {
@@ -96,7 +102,7 @@ public final class Sky {
         if (Client.loading() && !done && compiled > 0 && SkyGpu.forget()) compiled = drawn = 0;
         if (!rehearsed && !broken && covered() && MC.player != null) rehearse();
         boolean sky = Settings.SKY.get(), level = !broken && expected();
-        int wanted = broken ? 0 : level && sky ? ORDER.length : level || sky ? 1 : 0;
+        int wanted = broken ? 0 : level && sky ? ORDER.length : FALLS;
         late &= covered();
         if (forced || SkyGpu.aside()) {
             if (compiled < wanted) compile();
@@ -162,12 +168,13 @@ public final class Sky {
         rehearsed = true;
         try {
             if (!Settings.SKY.get()) return;
-            show = Show.shards(1234, false).measure(MC.font.width(Show.text(1234)));
+            show = Show.level(20, false);
             show.size(MC.getWindow().getWidth(), MC.getWindow().getHeight());
-            Rays.open(show);
             open();
             moment(1);
-            SkyGpu.copy();
+            Stopwatch.frame();
+            Stopwatch.begin(SkyGpu.GAS);
+            Stopwatch.end();
             Stopwatch.frame();
             stop();
         } catch (RuntimeException broke) {
@@ -181,7 +188,7 @@ public final class Sky {
         try {
             for (boolean each : Show.shrink(MC.getWindow().getHeight()) > 1 ? new boolean[] {false, true} : new boolean[] {false}) {
                 light = each;
-                for (Show one : new Show[] {Show.level(20, false), Show.shards(20, false)}) draw(one);
+                draw(Show.level(20, false));
             }
         } catch (RuntimeException broke) {
             fail("a first drawing failed", broke);
@@ -195,18 +202,16 @@ public final class Sky {
         show = one;
         open();
         moment(3);
-        if (one.body()) SkyGpu.pass(SkyGpu.BODY);
+        SkyGpu.pass(SkyGpu.BODY);
         if (compiled < ORDER.length) return;
-        SkyGpu.copy();
         SkyGpu.pass(SkyGpu.GAS);
-        if (!one.body()) SkyGpu.pass(SkyGpu.SHARDS);
         moment(one.length());
         if (shrink() > 1) SkyGpu.pass(SkyGpu.DIM);
         SkyGpu.pass(shrink() > 1 ? SkyGpu.LAY : SkyGpu.SKY);
     }
 
     private static void moment(float t) {
-        show.now(NOW, t, 0, 0, 1, shrink());
+        show.now(NOW, t, shrink());
         SkyGpu.write(false, false, NOW);
     }
 
@@ -215,15 +220,29 @@ public final class Sky {
         while (compiled < wanted && !broken && !late) {
             compile();
             late = System.nanoTime() - from > PATIENCE && compiled < wanted;
-            if (late) Health.LOG.info("The graphics driver is slow with the planets and the night sky: {} of {} parts after {} ms. The rest waits for another loading screen.", compiled, wanted, (System.nanoTime() - from) / 1_000_000);
+            if (late) Health.LOG.info("The graphics driver is slow with the mountains and the night sky: {} of {} parts after {} ms. The rest waits for another loading screen.", compiled, wanted, (System.nanoTime() - from) / 1_000_000);
         }
     }
 
     private static void compile() {
         try {
+            if (!SkyGpu.peaked()) {
+                if (drawing == null) drawing = CompletableFuture.supplyAsync(Sky::peaks, Util.backgroundExecutor());
+                if (SkyGpu.aside() && !forced && !drawing.isDone()) return;
+                SkyGpu.peaks(drawing.join());
+                drawing = null;
+            }
             if (SkyGpu.compile(ORDER[compiled])) compiled++;
         } catch (RuntimeException failed) {
             fail("its shader did not compile", failed);
+        }
+    }
+
+    private static ByteBuffer peaks() {
+        try (InputStream in = MC.getResourceManager().open(Identifier.fromNamespaceAndPath(Brand.ID, "peaks.png"))) {
+            return Peaks.read(in);
+        } catch (IOException missing) {
+            throw new UncheckedIOException(missing);
         }
     }
 
@@ -238,11 +257,9 @@ public final class Sky {
     private static void begin(Show next) {
         begun = opened = false;
         before = -1;
-        missed = written = 0;
-        next.measure(MC.font.width(next.text())).size(MC.getWindow().getWidth(), MC.getWindow().getHeight());
-        last = Others.shaders();
-        indoors = last || !Rays.open(next);
-        words = next.body() ? Component.literal(next.text()) : Component.empty();
+        missed = 0;
+        next.size(MC.getWindow().getWidth(), MC.getWindow().getHeight());
+        words = Component.literal(next.text());
         show = next;
     }
 
@@ -258,23 +275,24 @@ public final class Sky {
         height = MC.getWindow().getHeight();
         show.size(width, height);
         int shrink = shrink(), step = Show.step(light, shrink);
-        SkyGpu.open(show, width, height, step, shrink);
-        show.look(LOOK, Brand.MAIN, Brand.ACCENT, indoors, step, shrink);
+        SkyGpu.open(width, height, step, shrink);
+        show.look(LOOK, Brand.MAIN, Brand.ACCENT, step, shrink);
         SkyGpu.write(false, true, LOOK);
     }
 
     private static int shrink() { return light ? Show.shrink(height) : 1; }
     private static float now() { return (Stage.clock.getAsLong() - epoch) * 1e-9f; }
 
-    public static void frame(float yRot, float xRot, float zoom) {
+    public static void frame() {
         try {
-            draw(yRot, xRot, zoom);
+            if (playing()) draw();
+            if (falls()) Rewards.frame();
         } catch (RuntimeException broke) {
             fail("the graphics card refused it", broke);
         }
     }
 
-    private static void draw(float yRot, float xRot, float zoom) {
+    private static void draw() {
         if (!begun && !opened) {
             opened = true;
             missed = 0;
@@ -285,8 +303,6 @@ public final class Sky {
             begun = true;
             epoch = Stage.clock.getAsLong();
             before = -1;
-            yaw = yRot;
-            pitch = xRot;
             spent = runs = 0;
         }
         if (width != MC.getWindow().getWidth() || height != MC.getWindow().getHeight()) open();
@@ -296,19 +312,10 @@ public final class Sky {
             stop();
             return;
         }
-        if (!judged) judge(t);
-        else if (timing && Stopwatch.frame() < 0) Stopwatch.rest();
-        float turned = yRot - yaw - 360 * Math.round((yRot - yaw) / 360);
-        x = show.x(turned, zoom);
-        y = show.y(xRot - pitch, zoom);
-        show.now(NOW, t, turned, xRot - pitch, zoom, shrink());
-        SkyGpu.write(false, false, NOW);
-        Stopwatch.begin(SkyGpu.COPY);
-        SkyGpu.copy();
-        Stopwatch.end();
+        weigh(t);
+        moment(t);
         pass(SkyGpu.GAS);
-        if (!show.body()) pass(SkyGpu.SHARDS);
-        else if (show.radius(t) >= .5f) pass(SkyGpu.BODY);
+        if (show.scale(t) > 0) pass(SkyGpu.BODY);
         if (shrink() > 1) pass(SkyGpu.DIM);
         pass(shrink() > 1 ? SkyGpu.LAY : SkyGpu.SKY);
         if (Settings.SKY_SOUND.get()) Sounds.sky(show, before, t);
@@ -319,6 +326,12 @@ public final class Sky {
         Stopwatch.begin(kind);
         SkyGpu.pass(kind);
         Stopwatch.end();
+    }
+
+    static void fresh() { spent = runs = 0; }
+
+    static void weigh(float t) {
+        if (!judged) judge(t);
     }
 
     private static void judge(float t) {
@@ -337,7 +350,7 @@ public final class Sky {
         if (spent / runs < SLOW) return;
         light = true;
         Health.LOG.info("The night sky takes {} ms here, so the light version is used.", "%.1f".formatted(spent / runs / 1e6));
-        open();
+        if (show != null) open();
     }
 
     static boolean calm() {
@@ -350,10 +363,7 @@ public final class Sky {
         health = player.getHealth();
     }
 
-    private static void tell(Show missed) {
-        if (missed.body()) Rewards.pop(Sign.STAR, missed.text(), "", 0);
-        else Rewards.pop(Sign.SHARD, "", "", missed.amount);
-    }
+    private static void tell(Show missed) { Rewards.pop(Sign.STAR, missed.text(), "", 0); }
 
     private static void words(Canvas canvas) {
         if (show == null) return;
@@ -365,17 +375,10 @@ public final class Sky {
         float t = now(), seen = Math.min(1, show.words(t));
         int alpha = Math.round(seen * 255), dot = show.dot(), size = dot * 2;
         if (alpha < 8) return;
-        if (!show.body() && written != show.count(t)) words = Component.literal(Show.text(written = show.count(t)));
         canvas.begin(MC.getWindow().getGuiScale());
-        if (show.body()) {
-            int left = Math.round(x) - MC.font.width(words) * dot + dot, top = Math.round(y) + 50 * dot;
-            canvas.text(words, left + size, top + size, size, alpha << 24 | SHADE);
-            canvas.text(words, left, top, size, alpha << 24 | 0xFFFFFF);
-        } else {
-            int left = Math.round(x + show.words() * dot), top = Math.round(y + Show.NUMBER_TOP * dot);
-            for (int i = 0; i < 6; i++) canvas.text(words, left + (i == 0 ? -dot : i == 1 || i > 3 ? dot : 0), top + (i == 2 ? -dot : i == 3 || i == 4 ? dot : i == 5 ? size : 0), size, alpha << 24 | SHADE);
-            canvas.text(words, left, top, size, alpha << 24 | 0xFFFFFF);
-        }
+        int left = show.left(MC.font.width(words)), top = Math.round(show.y()) + Show.WORDS * dot;
+        canvas.text(words, left + size, top + size, size, alpha << 24 | SHADE);
+        canvas.text(words, left, top, size, alpha << 24 | 0xFFFFFF);
         canvas.end();
     }
 }

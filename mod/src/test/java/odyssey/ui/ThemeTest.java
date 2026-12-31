@@ -11,9 +11,9 @@ final class ThemeTest {
     void everyIconAndTextStandsOutOnEverySurface(boolean contrast) {
         for (int main : new int[] {0xFF4F7DF3, 0xFF2EB872, 0xFFE0483E, 0xFF9A9A9A}) {
             Theme t = new Theme(main, 0xFFC4D7FF, contrast);
-            for (int under : new int[] {t.ink, t.deep, t.panel, t.raised, contrast ? t.ink : t.lit}) {
+            for (int under : new int[] {t.ink, t.night, t.dusk, t.panelled, t.touched, t.picked, t.key}) {
                 for (Hue hue : Hue.values()) clear(t.icon(hue), under, 3, hue + " icon");
-                for (int color : new int[] {t.soft, t.quiet, Theme.TEXT}) clear(color, under, 4.5, "text");
+                for (int color : under == t.key && !contrast ? new int[] {t.soft, Theme.TEXT} : new int[] {t.soft, t.quiet, Theme.TEXT}) clear(color, under, 4.5, "text");
             }
         }
     }

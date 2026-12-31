@@ -2,7 +2,10 @@ package odyssey.game;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.stream.Stream;
+import odyssey.level.Dots;
 import odyssey.platform.Client;
+import odyssey.play.Secret;
 import odyssey.settings.Settings;
 import odyssey.ui.Motion;
 import odyssey.ui.Quads;
@@ -28,7 +31,6 @@ public final class Apart {
 
     private Apart() {}
 
-    public static String tip(int id) { return id < 0 ? "nothing" : Tips.of(id).getClass().getName(); }
     public static int[] tips(int from, int to) {
         int ours = 0, theirs = 0, bad = 0;
         for (int id = from; id < to; id++) try {
@@ -42,28 +44,7 @@ public final class Apart {
         return new int[] {ours, theirs, bad};
     }
 
-    public static void wynncraft(boolean there) {
-        if (!net.fabricmc.loader.api.FabricLoader.getInstance().isModLoaded("wynntils")) return;
-        try {
-            Object connection = Class.forName("com.wynntils.core.components.Managers").getField("Connection").get(null);
-            var state = connection.getClass().getDeclaredField("connectionState");
-            state.setAccessible(true);
-            state.set(connection, state.getType().getEnumConstants()[there ? 2 : 0]);
-        } catch (ReflectiveOperationException missing) {
-            throw new AssertionError(missing);
-        }
-    }
-
-    public static boolean shortened() {
-        try {
-            var told = Tips.class.getDeclaredField("told");
-            told.setAccessible(true);
-            return told.getBoolean(null);
-        } catch (ReflectiveOperationException missing) {
-            throw new AssertionError(missing);
-        }
-    }
-
+    public static boolean shortened() { return (boolean) Secret.get(Tips.class, null, "told"); }
     public static Class<?> sidebarClass() { return Sidebar.class; }
 
     public static boolean drawn(int surface) {
@@ -72,7 +53,6 @@ public final class Apart {
     }
 
     public static boolean sidebar() { return drawn(1) && Settings.SIDEBAR.get() && pieces(1).stream().anyMatch(piece -> piece.kind == Quads.TILE); }
-    public static int hud() { return drawn(2) ? pieces(2).size() : 0; }
 
     public static String clash() {
         List<Piece> hud = drawn(2) ? pieces(2) : List.of(), notice = notice(), over = new ArrayList<>();
@@ -92,12 +72,9 @@ public final class Apart {
 
     private static boolean dragging(int surface) {
         Object view = Stage.at(surface).ui().view();
-        for (var field : view == null ? new java.lang.reflect.Field[0] : view.getClass().getDeclaredFields()) try {
-            field.setAccessible(true);
-            if (field.getName().equals("dragged") && field.getInt(view) >= 0 || field.getName().equals("drag") && field.get(view) != null) return true;
-        } catch (ReflectiveOperationException missing) {
-            throw new AssertionError(missing);
-        }
+        if (view == null) return false;
+        for (var field : view.getClass().getDeclaredFields())
+            if (field.getName().equals("dragged") && (int) Secret.get(view.getClass(), view, "dragged") >= 0 || field.getName().equals("drag") && Secret.get(view.getClass(), view, "drag") != null) return true;
         return false;
     }
 
@@ -125,23 +102,10 @@ public final class Apart {
 
     private static List<Piece> notice() {
         if (!Rewards.showing()) return List.of();
-        try {
-            var under = Rewards.class.getDeclaredField("UNDER");
-            var dot = Rewards.class.getDeclaredField("dot");
-            under.setAccessible(true);
-            dot.setAccessible(true);
-            int[] at = new int[4];
-            String[] names = {"left", "top", "right", "bottom"};
-            for (int i = 0; i < 4; i++) {
-                var side = odyssey.level.Dots.class.getDeclaredField(names[i]);
-                side.setAccessible(true);
-                at[i] = side.getInt(under.get(null));
-            }
-            int s = dot.getInt(null);
-            return at[2] <= at[0] || at[3] <= at[1] ? List.of() : List.of(new Piece("a notice", -1, false, true, 0, at[0] * s, at[1] * s, at[2] * s, at[3] * s));
-        } catch (ReflectiveOperationException missing) {
-            throw new AssertionError(missing);
-        }
+        Object under = Secret.get(Rewards.class, null, "UNDER");
+        int[] at = Stream.of("left", "top", "right", "bottom").mapToInt(side -> (int) Secret.get(Dots.class, under, side)).toArray();
+        int s = (int) Secret.get(Rewards.class, null, "dot");
+        return at[2] <= at[0] || at[3] <= at[1] ? List.of() : List.of(new Piece("a notice", -1, false, true, 0, at[0] * s, at[1] * s, at[2] * s, at[3] * s));
     }
 
     private static List<Piece> outside() {
@@ -166,7 +130,7 @@ public final class Apart {
         for (int i = 0; i < q.count(); i++) {
             int kind = q.flags(i) & 7;
             if (dragging && (q.data().getInt(i * Quads.BYTES + 20) & 15) == Motion.NONE) continue;
-            if (!q.visible(i) || (q.flags(i) & PINNED) != 0 && kind != Quads.TILE || kind == Quads.SOFT || kind == Quads.BACK) continue;
+            if (!q.visible(i) || (q.flags(i) & PINNED) != 0 && kind != Quads.TILE || kind == Quads.BACK) continue;
             int left = q.left(i), top = Math.round(q.top(i) + scrolled * q.factor(i)), x0 = Math.max(left, q.clip(i, 0)), y0 = Math.max(top, q.clip(i, 1)), x1 = Math.min(left + q.width(i), q.clip(i, 2)), y1 = Math.min(top + q.height(i), q.clip(i, 3));
             if (x1 <= x0 || y1 <= y0) continue;
             boolean box = kind == Quads.BOX;

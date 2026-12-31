@@ -1,10 +1,7 @@
 package odyssey.preview;
 
 import com.google.gson.Gson;
-import java.io.IOException;
-import java.io.UncheckedIOException;
 import java.nio.charset.StandardCharsets;
-import java.nio.file.Files;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -13,8 +10,6 @@ import java.util.Random;
 import odyssey.level.Progress;
 import odyssey.lookup.Catalogue;
 import odyssey.map.Owners;
-import odyssey.map.Painted;
-import odyssey.ui.Color;
 
 public final class Invented {
     private static final String[] FIRST = {"Amber", "Bramble", "Cinder", "Dusk", "Ember", "Frost", "Gale", "Hollow", "Iron", "Juniper", "Kelp", "Larch"}, LAST = {"song", "reach", "fall", "bite", "wake", "root", "spark", "tide"};
@@ -40,30 +35,6 @@ public final class Invented {
         return out;
     }
 
-    public static Painted land() {
-        try {
-            int[] palette = new int[256], bases = {0, 0xFF3C8A4A, 0xFF9AD2E8, 0xFF7FA6B8, 0xFF5E7F63, 0xFFB08C5A};
-            for (int i = 4; i < bases.length * 4; i++) palette[i] = Color.mix(0xFF000000, bases[i >> 2], new double[] {.7, .86, 1, .53}[i & 3]);
-            for (int i = 0; i < 4; i++) palette[12 << 2 | i] = Color.mix(0xFF000000, 0xFF9A5A2E, new double[] {.7, .86, 1, .53}[i]);
-            Painted out = new Painted(Scratch.folder().resolve("painted.bin"), palette);
-            for (int cz = -190; cz < -100; cz++) for (int cx = -96; cx < 26; cx++) {
-                if (Math.hypot((cx + 40) / 1.5, cz + 145) + 6 * Math.sin(cx * .4) > 42) continue;
-                byte[] colors = new byte[256], depths = new byte[256];
-                short[] tops = new short[256];
-                for (int i = 0; i < 256; i++) {
-                    double x = cx * 16 + (i & 15), z = cz * 16 + (i >> 4), high = 20 * Math.sin(x * .011) + 16 * Math.cos(z * .013 + x * .004) + 5 * Math.sin(x * .07 + z * .05);
-                    tops[i] = (short) (high < -14 ? 50 : 64 + high);
-                    colors[i] = (byte) (high < -14 ? 12 : high < -11 ? 5 : high < 16 ? 1 : high < 28 ? 4 : 3);
-                    depths[i] = (byte) (high < -14 ? Math.min(12, -14 - high) : 0);
-                }
-                out.paint(cx, cz, colors, tops, depths);
-            }
-            return out;
-        } catch (IOException failed) {
-            throw new UncheckedIOException(failed);
-        }
-    }
-
     public static Catalogue everywhere() {
         return Catalogue.parse(Map.of("markers", json(markers(new Random(3))), "world-events", json(List.of(Map.of("name", "Storm", "location", List.of(Map.of("event", Map.of("x", 5, "y", 70, "z", -900)))))),
             "gathering-nodes", json(List.of(Map.of("resource", "oak", "x", 9, "y", 64, "z", -800)))));
@@ -72,7 +43,11 @@ public final class Invented {
     public static Owners owners() {
         List<Owners.Guild> guilds = List.of(new Owners.Guild("a", "Flint Lodge", "FL", 0xE0483E), new Owners.Guild("b", "Tidewater", "Tide", 0x1A1A66), new Owners.Guild("c", "Oak and Ember", "OAK", 0xF2C230), new Owners.Guild("d", "Snowmelt", "SNOW", 0xFFFFFF));
         Map<String, Owners.Hold> holds = new LinkedHashMap<>();
-        for (int i = 0; i < 80; i++) if (i % 13 != 5) holds.put(FIRST[i % 12] + " " + (i + 1), new Owners.Hold(i % 10 < 4 ? i < 40 ? 0 : 1 : i % 10 < 7 ? 2 : i < 50 ? 3 : 0, 0, i % 17 == 1));
+        for (int i = 0; i < 80; i++) if (i % 13 != 5) {
+            int guild = i % 10 < 4 ? i < 40 ? 0 : 1 : i % 10 < 7 ? 2 : i < 50 ? 3 : 0, usual = i % 9 == 0 ? 7200 : 3600, made = usual * 11;
+            List<Integer> makes = List.of(i % 11 == 0 ? 19800 : 9900, i % 4 == 0 ? made : 0, i % 4 == 1 ? made : 0, i % 4 == 2 ? made : 0, i % 4 == 3 ? made : 0);
+            holds.put(FIRST[i % 12] + " " + (i + 1), new Owners.Hold(guild, 0, i % 17 == 1, i % 5, i * 7 % 5, makes, List.of(i % 11 == 0 ? 18000 : 9000, usual, usual, usual, usual), List.of(420, 12, 3, 88, 210), List.of(3000, 300, 300, 300, 300)));
+        }
         return new Owners(guilds, holds);
     }
 

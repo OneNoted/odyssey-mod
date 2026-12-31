@@ -101,10 +101,10 @@ public final class PictureView implements Ui.View {
         Person sender = from == null ? null : Model.current().people().get(from);
         String name = sender == null ? author == null ? "" : author : sender.name(), head = account != null ? account : sender == null ? null : People.main(sender);
         Worn worn = Worn.of(sender == null ? Map.of() : sender.look());
-        Node root = Node.stack().size(across, down).says("Close", "Picture", name, "").act(source::close).paint(p -> p.box(0, 0, across, down).fill(alpha(t.ink, .88)));
+        Node root = Node.stack().size(across, down).says("Close", "Picture", name, "").act(source::close).paint(p -> p.box(0, 0, across, down).fill(alpha(t.night, .88)));
         int inX = place.left() - left * dot, inY = place.top() - top * dot;
         root.with(Node.stack().at(left, top).size(wide, tall).key("picture").says("Picture", "Picture", name, "").paint(p -> {
-            p.box(-1, -1, wide + 2, tall + 2).fill(t.ink).ring(t.trim);
+            p.box(-1, -1, wide + 2, tall + 2).fill(t.night).ring(t.line);
             if (seen != State.READY) return;
             var picture = p.picture(Quads.PICTURE, corner[0], corner[1], size[0], size[1], inX, inY, place.wide(), place.tall(), Theme.WHITE);
             if (place.wide() < size[0]) picture.smooth();
