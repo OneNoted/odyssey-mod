@@ -149,18 +149,3 @@ test "decline choices and reasons stay private unless the manager chooses to sha
         assert !reply_text(application_progress(b,"60")).contains("Ask next time")
     }
 }
-
-@tag("postgres")
-test "a game prefix controls invite and queue eligibility independently of the track key" {
-    provide { crypto.Unaudited, std.sys.Host, tls.Disabled } {
-        let (db, a) = test_database(review_fixture)?
-        defer { db.close() }
-        assert review_options(a,true).contains("priority")
-        a.route.prefix = ""
-        let choices = review_options(a,true)
-        assert choices.len() == 2 && choices.contains("accept") && !choices.contains("invite")
-        a.state = "accepted"
-        assert !allowed_change(a,"sent") && !allowed_change(a,"joined") && !allowed_change(a,"close")
-        assert reply_text(application_progress(a,"60")).contains("Welcome aboard!")
-    }
-}

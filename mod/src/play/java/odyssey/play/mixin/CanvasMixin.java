@@ -10,12 +10,6 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 
 @Mixin(value = Canvas.class, remap = false)
 abstract class CanvasMixin {
-    @Inject(method = {"layer", "fill", "text"}, at = @At("HEAD"))
-    private void play$begin(CallbackInfo info) { Probe.begin(Probe.GAME); }
-
-    @Inject(method = {"layer", "fill", "text"}, at = @At("RETURN"))
-    private void play$end(CallbackInfo info) { Probe.end(Probe.GAME); }
-
     @Inject(method = "reaches", at = @At("HEAD"), cancellable = true)
     private void play$unhooked(CallbackInfoReturnable<Boolean> info) { if (Probe.unhooked) info.setReturnValue(false); }
 

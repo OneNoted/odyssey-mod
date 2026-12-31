@@ -74,8 +74,7 @@ public final class QuestsView implements Ui.View {
         for (Quests.Group group : groups) {
             Node[] facts = facts(Node.text(group.time(), t.bare), null, null, null, null);
             page.with(Node.row(Node.stack().width(ICON), Node.text(group.name(), t.b), Node.space()).with(facts).gap(GAP).pad(EDGE, 0).center().height(17).fill().key("group " + group.name()));
-            for (Quest quest : group.quests()) page.with(open(quest));
-            page.with(Node.stack().height(3));
+            page.with(Kit.pane(Node.column(group.quests().stream().map(this::open).toArray(Node[]::new)).fill()), Node.stack().height(3));
         }
         if (!trouble.isEmpty() && all.stream().noneMatch(quest -> quest.id().equals(pick) && more(quest) != null)) page.with(Node.row(Node.stack().width(ICON), Node.text(trouble, Theme.BAD)).gap(GAP).pad(EDGE, 0));
         return parts.page(null, page.scroll().rail(-9).grow(1), Where.foot(ui, door));
@@ -95,7 +94,7 @@ public final class QuestsView implements Ui.View {
         Node bar = quest.goal() > 0 ? Kit.thin(wide ? 80 : 44, over ? 1 : quest.share(), over) : quest.state() == Quest.State.JOIN ? parts.button("Join", null, Parts.Kind.MAIN, () -> source.join(quest.id(), this::told)).fill() : null;
         Node arrow = more == null ? null : Kit.arrow(on);
         Node name = Node.text(quest.told(), over ? t.quiet : Theme.WHITE);
-        Node line = Node.row(parts.nook(quest.thing(), 2, over ? .55 : 1), wide || quest.side().isEmpty() ? name : Node.column(name, Node.text(quest.side(), t.quiet)).gap(4), Node.space())
+        Node line = Node.row(parts.thing(quest.thing(), 2, over ? .55 : 1), wide || quest.side().isEmpty() ? name : Node.column(name, Node.text(quest.side(), t.quiet)).gap(4), Node.space())
             .with(facts(quest.side().isEmpty() ? null : Node.text(quest.side(), t.quiet), state, bar, quest.coins() > 0 ? Kit.edels(ui, quest.coins(), "+", over ? t.quiet : Theme.WHITE, over ? .75 : 1) : null, arrow)).gap(GAP).pad(EDGE, 0).center().height(28).fill();
         Node row = Node.column(line).fill().key(ROW + quest.id()).says(quest.told(), "Quest", over ? word(quest) : quest.goal() > 0 ? Quests.count(quest.done(), quest.goal()) : quest.side(), "");
         if (more != null) row.act(() -> {
@@ -103,7 +102,7 @@ public final class QuestsView implements Ui.View {
             pick = on ? "" : quest.id();
         });
         if (on) row.with(more);
-        return Kit.card(ui, row, on);
+        return Kit.open(ui, row, on);
     }
 
     private Node more(Quest quest) {

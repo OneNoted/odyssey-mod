@@ -79,9 +79,9 @@ public final class Card {
         Node model = Node.stack().grow(1).key("view").grip(turn).says(all.name(id), "Model", "", "Drag to turn, scroll to zoom");
         model.paint(p -> p.model(picture(all, id), 0, 0, model.width(), model.height(), turn));
         Node view = Node.stack(model).pad(1, 1).grow(1);
-        Node size = parts.key(large ? Icon.CLOSE : Icon.CUBE, large ? "Smaller" : "Larger", false, () -> large = !large), card = Kit.framed(Node.column().pad(6, 6).width(WIDE + 12).key("card").gap(6).tall(Integer.MAX_VALUE));
+        Node size = parts.key(large ? Icon.CLOSE : Icon.CUBE, large ? "Smaller" : "Larger", false, () -> large = !large), card = Kit.pane(Node.column().pad(6, 6).width(WIDE + 12).key("card").gap(6).tall(Integer.MAX_VALUE));
         if (large) return card.with(view, Node.row(Node.space(), size).fill());
-        card.with(Node.row(Node.stack(view).size(74, CASE).paint(p -> Kit.nook(p, 0, 0, 74, CASE, tint)), head(all, d, id, tint).fill(), parts.tower(size, pin(all, d, spots, id))).gap(7).fill());
+        card.with(Node.row(Node.stack(view).size(74, CASE), head(all, d, id, tint).fill(), parts.tower(size, pin(all, d, spots, id))).gap(7).fill());
         List<Line> facts = facts(all, links, d, id), story = story(d, tint);
         List<Page> pages = new ArrayList<>();
         if (!facts.isEmpty()) pages.add(Page.FACTS);

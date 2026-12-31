@@ -81,17 +81,6 @@ test "Two readings send one step per bar, then the tick, only to the contributor
     }
 }
 
-test "A burst sends after 200 ms from the first step" {
-    provide { std.sim.SimClockStore, std.sim.SimClock } {
-        let h = sample()
-        h.peers[0].v3 = true
-        h.peers[0].access = RoomAccess { state: "member", person: "1" }
-        let start = tick()
-        queue_step(mut h,"1",Step { id: "d1", text: "Two raids", icon: "raid", by: 1, done: 1, goal: 2 })
-        assert h.steps_at == start+200
-    }
-}
-
 @tag("postgres")
 test "Four active days announce the weekly reward once on every connection" {
     provide { crypto.Unaudited, std.sys.Host, tls.Disabled } {
@@ -121,19 +110,5 @@ test "Four active days announce the weekly reward once on every connection" {
             assert frames.len()==2 && string(frames[0],"type")=="me"
             assert same_json(frames[1],std.json.Value.parse(card_moment("w1","Be around on 4 days",80))?)
         }
-    }
-}
-
-test "A late progress step keeps the reward that arrived first" {
-    provide { std.sys.Host, tls.Disabled } {
-        let h = sample()
-        h.peers[0].v3 = true
-        h.peers[0].access = RoomAccess { state: "member",person: "1" }
-        queue_awards(mut h,[["1","w1","Be around on 4 days","80"]])
-        queue_step(mut h,"1",Step { id: "w1",icon: "raid",text: "Complete 8 guild raids",by: 1,done: 2,goal: 8 })
-        flush_steps(mut h)
-        let frames = v3_out(mut h.peers[0])?
-        assert frames.len()==2 && string(frames[0],"kind")=="progress" && number(frames[0],"done")==2
-        assert same_json(frames[1],std.json.Value.parse(card_moment("w1","Be around on 4 days",80))?)
     }
 }

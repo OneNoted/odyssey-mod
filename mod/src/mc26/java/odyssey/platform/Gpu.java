@@ -48,7 +48,6 @@ public final class Gpu {
     private static int width, height;
     private static GpuTextureView faces;
     private static boolean draws, swaps;
-    public static long sent;
     static GpuTextureView sheet;
 
     private Gpu() {}
@@ -180,7 +179,6 @@ public final class Gpu {
     }
 
     private static void write(GpuBufferSlice target, ByteBuffer data) {
-        sent += data.remaining();
         RenderSystem.getDevice().createCommandEncoder().writeToBuffer(target, data);
     }
 

@@ -8,7 +8,7 @@ public final class Theme {
 
     record Slot(int top, int low, int lit, int rim, int hot) {}
 
-    public final int a, b, ink, soft, quiet, bare, faint, dusk, night, glow, key, face, track, line, panelled, picked, touched, corner;
+    public final int a, b, ink, soft, quiet, bare, faint, dusk, night, glow, key, face, track, line, panelled, picked, touched;
     public final boolean contrast;
     public final int main, accent;
     private final int[] icon = new int[Hue.values().length];
@@ -33,7 +33,6 @@ public final class Theme {
         night = contrast ? ink : Color.rgb(.135, .028 * rich, dim);
         glow = Color.rgb(.50, .11 * rich, dim);
         key = contrast ? ink : Color.rgb(.315, .062 * rich, dim);
-        corner = contrast ? TEXT : Color.rgb(.70, .10 * rich, dim);
         face = solid(a);
         track = contrast ? Color.rgb(.42, 0, hue) : Color.rgb(.115, .03 * rich, dim);
         line = contrast ? TEXT : Color.rgb(.385, .072 * rich, dim);

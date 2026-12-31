@@ -2,7 +2,6 @@ package odyssey.game;
 
 import com.mojang.blaze3d.platform.InputConstants;
 import java.net.NetworkInterface;
-import java.nio.file.Files;
 import java.util.function.Consumer;
 import odyssey.Brand;
 import odyssey.map.MapView;
@@ -20,7 +19,7 @@ import net.minecraft.world.level.levelgen.presets.WorldPresets;
 @SuppressWarnings("UnstableApiUsage")
 public final class GuardRun {
     public static volatile ServerData address;
-    public static volatile int attempts, opens, closes, relays, copies, idleTicks, requests;
+    public static volatile int attempts, opens, closes, relays, requests;
     private final ClientGameTestContext game;
     private final Consumer<String> shot;
 
@@ -65,12 +64,12 @@ public final class GuardRun {
     private void ownership(boolean allowed) {
         game.runOnClient(mc -> {
             Stage.main().open(new MapView());
-            WorldMap.get().lands(true);
+            WorldMap.get().show(odyssey.map.World.Layer.GUILDS, true);
         });
         game.waitFor(mc -> WorldMap.get().settled() && (!allowed || requests > 0), 400);
         game.waitTicks(20);
         game.runOnClient(mc -> {
-            require(Stage.main().open() && WorldMap.get().lands() && Painter.there() == allowed, "Wrong map or address");
+            require(Stage.main().open() && WorldMap.get().shows(odyssey.map.World.Layer.GUILDS) && Wynncraft.there() == allowed, "Wrong map or address");
             require(requests == (allowed ? 1 : 0), "Unexpected territory requests on " + address.ip + ": " + requests);
             System.out.printf("[play] %s with map open, territory requests %d%n", address.ip, requests);
         });
@@ -80,13 +79,12 @@ public final class GuardRun {
     }
 
     private void world(String host, String label, String allowed) {
-        int initial = idleTicks, started = opens, logins = attempts;
+        int started = opens, logins = attempts;
         address = new ServerData(label, host, ServerData.Type.OTHER);
         try (var world = flat()) {
             world.getServer().runCommand("tp @a 0 -59 8 0 0");
             game.runOnClient(mc -> Pins.add(new Pins.Pin("Old Mill", 90, 60, 208, Brand.ACCENT)));
             game.waitTicks(60);
-            require(idleTicks > initial, "Map did not stay idle in " + label);
             if (host.equals("example.org")) ownership(false);
             outside(label, started, logins);
             if (allowed == null) return;
@@ -111,7 +109,6 @@ public final class GuardRun {
         });
         hud(label, false);
         require(opens == started && attempts == logins, "Sign-in started " + label);
-        require(copies == 0 && !Files.exists(Mod.FOLDERS.painted()), "Map painted " + label);
     }
 
     private void hud(String label, boolean visible) {
@@ -120,13 +117,13 @@ public final class GuardRun {
         game.waitTicks(10);
         float after = game.computeOnClient(mc -> {
             require(mc.getCurrentServer() == address && Client.shown() == null && !Stage.hud().open(), "Wrong screen or address");
-            require(Painter.wanted.getAsBoolean() == visible, "Unexpected map address decision " + label);
-            require(!Overhead.everywhere && !Painter.rehearsal && !Sky.forced, "Guard disabled");
-            require(Settings.BRIDGE.get() && Settings.HUD.get() && Settings.MAP.get() && Settings.MAP_PAINT.get(), "Feature off");
+            require(Wynncraft.wanted.getAsBoolean() == visible, "Unexpected map address decision " + label);
+            require(!Overhead.everywhere && !Wynncraft.rehearsal && !Sky.forced, "Guard disabled");
+            require(Settings.BRIDGE.get() && Settings.HUD.get() && Settings.MAP.get(), "Feature off");
             return Stage.hud().ui().now();
         });
-        System.out.printf("[play] %s HUD %.4f -> %.4f, bridges %d closed %d attempts %d reads %d relays %d idle map ticks %d copies %d%n",
-            address.ip, before, after, opens, closes, attempts, ChatFault.reads, relays, idleTicks, copies);
+        System.out.printf("[play] %s HUD %.4f -> %.4f, bridges %d closed %d attempts %d reads %d relays %d%n",
+            address.ip, before, after, opens, closes, attempts, ChatFault.reads, relays);
         shot.accept("guard-" + label);
         require(visible ? after > before : after == before, "Unexpected HUD drawing " + label);
     }

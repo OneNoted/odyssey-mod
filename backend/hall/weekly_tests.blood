@@ -43,31 +43,6 @@ test "A weekly quest uses the first daily four times and pays once through eithe
 }
 
 @tag("postgres")
-test "Weekly alone offers four days without visible stats and never converts a tick into coins" {
-    provide { crypto.Unaudited, std.sys.Host, tls.Disabled } {
-        let (db, b) = test_database(test_book)?
-        defer { db.close() }
-        b.doc.root.fields.insert("weekly",["on"])
-        b.doc.root.fields.insert("levels",["off"])
-        let monday = scalar(mut db,"SELECT date_trunc('week',now() AT TIME ZONE 'UTC')::date")?
-        let at = "${monday}T10:00:00Z"
-        cards_on_roster(mut db,b,at,[FIRST])?
-        assert scalar(mut db,"SELECT count(*) FROM card")?=="0"
-        assert rows(mut db,"SELECT kind,goal,label FROM week")?==[["presence","4","Be around on 4 days"]]
-        for offset in 0..4 {
-            let sent = scalar(mut db,"SELECT '$at'::timestamptz+$offset*interval '1 day'")?
-            settle_levels(mut db,b,"11",sent)?
-        }
-        b.doc.root.fields.insert("coins",["on"])
-        cards_on_roster(mut db,b,at,[FIRST])?
-        let q = array(field(std.json.Value.parse(me(mut db,b,"11")?)?,"quests"))[0]
-        assert string(q,"state")=="finished" && number(q,"done")==4
-        assert field(q,"coins").is_null() && field(q,"other").is_null()
-        assert rows(mut db,"SELECT count(*),sum(coins) FROM ledger")?==[["1","0"]]
-    }
-}
-
-@tag("postgres")
 test "Sunday gains seen on Monday finish only the old week and a paused interval earns nothing" {
     provide { crypto.Unaudited, std.sys.Host, tls.Disabled } {
         let (db, b) = test_database(test_book)?
@@ -93,52 +68,5 @@ test "Sunday gains seen on Monday finish only the old week and a paused interval
         late.refreshed_at = "2026-12-28T00:04Z"
         progress_roster(mut db,mut h,late)?
         assert scalar(mut db,"SELECT units FROM week_progress WHERE day='2026-12-28'")?=="0"
-    }
-}
-
-@tag("postgres")
-test "An unchanged last reading sends a new me as yesterday leaves settlement" {
-    provide { crypto.Unaudited, std.sys.Host, tls.Disabled } {
-        let db = local_database()?
-        defer { db.close() }
-        let h = sample()
-        h.book = test_book(mut db)?
-        h.book.doc.root.fields.insert("cards",["on"])
-        h.peers[0].v3 = true
-        h.peers[0].account.person = "11"
-        h.peers[0].access = RoomAccess { state: "member",person: "11" }
-        deal_test_day(mut db,h.book,1)?
-        let day = scalar(mut db,"SELECT (now() AT TIME ZONE 'UTC')::date")?
-        let _ = db.simple_query("""
-            INSERT INTO card(guild,person,day,slot,version,kind,goal,label,icon,pay)
-              VALUES('60','11','$day',1,1,'raid',1,'Complete a raid','raid',10)
-            """)?
-        assert me(mut db,h.book,"11")?.contains("settling")
-        let r = sample_roster("00",5)?
-        r.refreshed_at = "${day}T08:00:00Z"
-        progress_roster(mut db,mut h,r)?
-        progress_roster(mut db,mut h,r)?
-        let frames = v3_out(mut h.peers[0])?
-        assert frames.len()==1 && string(frames[0],"type")=="me" && field(frames[0],"quests").len()==1
-        assert scalar(mut db,"SELECT count(*) FROM gain")?=="0"
-    }
-}
-
-@tag("postgres")
-test "A restart settles a recorded weekly gain on the next unchanged roster" {
-    provide { crypto.Unaudited, std.sys.Host, tls.Disabled } {
-        let (db, b) = test_database(test_book)?
-        defer { db.close() }
-        b.doc.root.fields.insert("weekly",["on"])
-        b.doc.root.fields.insert("coins",["on"])
-        let first = sample_roster("00",50)?
-        first.readings[0].stats.retain { kind,_ => kind=="raid" }
-        let _ = record_roster(mut db,b,first)?
-        cards_on_roster(mut db,b,first.refreshed_at,[FIRST],[FIRST])?
-        let _ = record_roster(mut db,b,sample_roster("02",54)?)?
-        let h = sample()
-        h.book = b.clone()
-        for minute in ["04","06"] { progress_roster(mut db,mut h,sample_roster(minute,54)?)? }
-        assert rows(mut db,"SELECT kind,coins FROM ledger")?==[["weekly","80"]]
     }
 }

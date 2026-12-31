@@ -6,19 +6,15 @@ import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Instant;
-import java.util.List;
-import java.util.Map;
 import java.util.function.IntConsumer;
 import net.fabricmc.fabric.api.client.gametest.v1.screenshot.TestScreenshotOptions;
 import net.fabricmc.loader.api.FabricLoader;
 import odyssey.Brand;
-import odyssey.game.Health;
 import odyssey.game.LocalChat;
 import odyssey.game.Rewards;
 import odyssey.game.Sky;
 import odyssey.game.Stage;
 import odyssey.level.Progress;
-import odyssey.map.MapView;
 import odyssey.net.Model;
 import odyssey.net.Wire;
 import odyssey.platform.Client;
@@ -52,8 +48,7 @@ final class SkyRun extends Script {
     private static Model.Moment event() { return new Model.Moment("event", null, "Boat race", null, "e1", Instant.now().plusSeconds(86_400).toString(), null, null); }
 
     private void begin(String show) {
-        if (show.equals("shards")) game.runOnClient(mc -> Sky.shards(20));
-        else accept(level(Integer.parseInt(show)));
+        accept(level(Integer.parseInt(show)));
         game.waitFor(mc -> Sky.playing(), 1200);
     }
 
@@ -67,7 +62,7 @@ final class SkyRun extends Script {
     private void shown(Progress progress) { game.runOnClient(mc -> Progress.show(progress)); }
 
     void stills() {
-        for (String each : System.getProperty("play.sky", "day:20:1.0+1.5+5.0,snow:shards:0.9+1.5+1.75+2.6,night:30:5.0,indoors:50:5.0").split(",")) {
+        for (String each : System.getProperty("play.sky", "day:20:1.0+1.5+5.0,night:30:5.0,indoors:50:5.0").split(",")) {
             String[] parts = each.split(":");
             place(parts[0]);
             freeze();
@@ -87,28 +82,6 @@ final class SkyRun extends Script {
         thaw();
     }
 
-    void screen() {
-        Progress me = me();
-        shown(null);
-        check("no level is known yet", () -> Progress.current() == null);
-        place("snow");
-        shown(new Progress(null, 0, 0, 0, me.coins(), me.pay(), me.waiting(), null, me.look()));
-        open(new SettingsView(() -> {}), 20);
-        shot("level-switched-off");
-        shown(me);
-        game.waitFor(mc -> Sky.ready(), 400);
-        open(new MapView(), 40);
-        open(LocalChat.level(), 30);
-        shot("level");
-        Health.recheck();
-        for (int level : new int[] {4, 14, 34, 44, 54}) {
-            shown(new Progress(level, me.xp(), me.from(), me.to(), me.coins(), me.pay(), me.waiting(), me.cards(), me.look()));
-            game.waitTicks(12);
-            shot("level-" + level);
-        }
-        shut();
-    }
-
     private static Progress me() { return Progress.of(said()); }
 
     private static Model.Me said() {
@@ -119,27 +92,6 @@ final class SkyRun extends Script {
             throw new AssertionError(missing);
         }
         throw new AssertionError("No example of me");
-    }
-
-    void first() {
-        place("day");
-        boolean aside = game.computeOnClient(mc -> aside());
-        boolean[] seen = {false, false};
-        accept(level(20));
-        for (int i = 0; i < 200; i++) {
-            game.waitTick();
-            seen[0] |= Sky.playing();
-            seen[1] |= Rewards.showing();
-        }
-        check(aside ? "it compiled beside the game and played" : "it showed a box instead of compiling", () -> seen[0] == aside && seen[1] != aside && Sky.ready() == aside);
-        game.waitFor(mc -> !Sky.playing() && !Rewards.showing(), 400);
-        accept(level(20));
-        game.waitFor(mc -> Sky.playing() || Rewards.showing(), 200);
-        game.waitTicks(aside ? 80 : 20);
-        check((aside ? "the sky" : "the box") + " is there in the picture", () -> aside ? Sky.playing() : Rewards.showing());
-        still("first");
-        check("it is remembered", SkyRun::remembered);
-        unforced();
     }
 
     private static boolean remembered() { return Files.exists(FabricLoader.getInstance().getGameDir().resolve("." + Brand.ID + "-cache").resolve("level")); }
@@ -158,77 +110,13 @@ final class SkyRun extends Script {
         place("day");
         accept(said());
         check("nothing plays without news", () -> Progress.current() != null && !Sky.playing());
-        game.runOnClient(mc -> {
-            Probe.reset();
-            Probe.once = false;
-            Probe.on = true;
-        });
+        game.runOnClient(mc -> Probe.on = true);
         begin("20");
         over();
         game.runOnClient(mc -> Probe.on = false);
         say("longest step of a level %.2f ms".formatted(Probe.longest / 1e6));
         check("no step took 4 ms", () -> Probe.longest < 4_000_000);
         unforced();
-    }
-
-    private void untouched(String when) {
-        check("only the mountains were prepared " + when, () -> SkyCount.play$compiled() <= 1 && SkyCount.play$drawn() <= 1 && !Sky.ready());
-        check("and nothing of it in the open game " + when, () -> (aside() || Probe.exposed == 0) && !remembered() && !Sky.forced);
-    }
-
-    void none() {
-        untouched("on arrival");
-        place("snow");
-        accept(new Model.Me(null, null, null, null, null, null, null, null, null));
-        open(new SettingsView(() -> {}), 40);
-        shut();
-        untouched("for someone whose guild has no levels");
-        accept(event());
-        game.waitFor(mc -> Rewards.showing(), 100);
-        game.waitTicks(120);
-        untouched("after an event was told");
-    }
-
-    void vulkanMod() {
-        place("day");
-        accept(level(20));
-        game.waitTicks(20);
-        check("a level is told without the sky", () -> !Sky.playing() && !Sky.ready());
-        still("notice-vulkanmod");
-        game.waitTicks(90);
-        shown(me());
-        var account = new Model.Account("00000000-0000-0000-0000-000000000007", "Player", true, "WC1");
-        accept(new Model.Access("member", "7", List.of(account), true, null, null, null));
-        accept(new Model.People(true, List.of(new Model.Person("7", "Tansy", List.of(account), null, 21, Map.of(), false)), List.of()));
-        for (String page : List.of("Level", "Map", "Home", "Settings")) {
-            show(page);
-            still(page + "-vulkanmod");
-        }
-        boolean before = Settings.ROLE_PING.get();
-        press(Settings.ROLE_PING.key);
-        check("the simple look because of VulkanMod, and it works", () -> Health.reason().contains("VulkanMod") && Settings.ROLE_PING.get() != before);
-        shut();
-        check("still nothing was compiled", () -> !Sky.ready() && !Sky.playing());
-    }
-
-    void slow() {
-        place("day");
-        begin("20");
-        game.waitTicks(120);
-        check("it chose the light version by itself", Sky::isLight);
-        over();
-        for (String show : List.of("20", "50")) {
-            freeze();
-            begin(show);
-            game.waitTicks(3);
-            ahead(5);
-            game.waitTicks(2);
-            check("and stays with it", Sky::isLight);
-            still("sky-slow-" + show);
-            ahead(20);
-            over();
-            thaw();
-        }
     }
 
     void reload() {
@@ -254,10 +142,7 @@ final class SkyRun extends Script {
         check("the shaders were ready on arrival, or compile beside the game", () -> Sky.ready() || aside());
         place("day");
         open(new SettingsView(() -> {}), 0);
-        game.runOnClient(mc -> {
-            Sky.level(20);
-            Sky.shards(20);
-        });
+        game.runOnClient(mc -> Sky.level(20));
         game.waitTicks(40);
         check("it waits while a screen is open", () -> !Sky.playing());
         command("gamemode survival @a", "damage @a[limit=1] 1");
@@ -267,9 +152,6 @@ final class SkyRun extends Script {
         mode("creative");
         game.waitFor(mc -> Sky.playing(), 160);
         over();
-        game.waitFor(mc -> Sky.playing(), 40);
-        say("the second came after the first");
-        over();
         told("level", level(21));
         told("event", event());
         told("gift", new Model.Moment("gift", null, null, null, null, null, "7", "frame"));
@@ -278,12 +160,10 @@ final class SkyRun extends Script {
         told("shards", moment("coins", null, 20));
         Settings.SKY.set(true);
         Settings.MOTION.set(false);
-        for (String show : List.of("50", "shards")) {
-            begin(show);
-            game.waitTicks(20);
-            still("reduced-" + show);
-            over();
-        }
+        begin("50");
+        game.waitTicks(20);
+        still("reduced");
+        over();
         Settings.MOTION.set(true);
     }
 
@@ -318,16 +198,15 @@ final class SkyRun extends Script {
         game.runOnClient(mc -> mc.options.renderDistance().set(16));
         command("weather clear", "gamerule doDaylightCycle false", "gamemode creative @a", "setblock -33 82 14 minecraft:barrier", "fill -44 74 -8 -21 95 13 minecraft:air", "tp @a -32.5 83 14.5 180 -5",
             "item replace entity @a weapon.mainhand with minecraft:stick[minecraft:item_model=\"minecraft:air\"]");
-        for (String each : System.getProperty("play.levels", "day:1,night:10,day:20,night:30,day:40,night:50,day:shards").split(",")) {
+        for (String each : System.getProperty("play.levels", "day:1,night:10,day:20,night:30,day:40,night:50").split(",")) {
             String[] parts = each.split(":");
             command("time set " + (parts[0].equals("day") ? 6000 : 18000));
             game.waitTicks(400);
             freeze();
             still("before-" + parts[0] + "-" + parts[1]);
             begin(parts[1]);
-            int frames = parts[1].equals("shards") ? 264 : 396;
-            for (int i = 0; i < frames; i++) {
-                float yaw = 180 + (float) Math.sin(i / (double) frames * Math.PI * 2) * 6;
+            for (int i = 0; i < 396; i++) {
+                float yaw = 180 + (float) Math.sin(i / 396.0 * Math.PI * 2) * 6;
                 game.runOnClient(mc -> mc.player.setYRot(yaw));
                 ahead(1 / 60.0);
                 game.takeScreenshot(TestScreenshotOptions.of("%s-%s-%04d".formatted(parts[0], parts[1], i)).disableCounterPrefix());

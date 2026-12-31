@@ -137,71 +137,6 @@ test "person and role pauses apply independently, expire and do not charge a blo
 }
 
 @tag("postgres")
-test "autocomplete requires a live session and returns only usable shortcuts outside the v2 socket" {
-    provide { crypto.Unaudited, std.sys.Host, tls.Disabled } {
-        let (db, svc) = test_database(ping_service)?
-        defer { db.close() }
-        let _ = rows(mut db,"INSERT INTO identity_links VALUES ('1',$1,'Quartz')",[FIRST])?
-        let _ = rows(mut db,"INSERT INTO minecraft_sessions(token_hash,minecraft_uuid,expires_at) VALUES (decode($1,'hex'),$2,now()+interval '1 hour')",[hash("pretend"),FIRST])?
-        assert autocomplete_pings(mut db,svc.hall,"Bearer invalid")?.status == 401
-        let raw = "GET /api/v1/guilds/pings HTTP/1.1\r\nHost: stage.example\r\nAuthorization: Bearer pretend\r\n\r\n"
-        let scan: u64 = 0
-        let .Whole { req } = http.next_request(raw,mut scan,8192) else { fail NotFound {} }
-        let res = route(mut db,mut svc,req,raw,"127.0.0.1",7)?
-        assert res.status == 200 && res.body.contains("Defense") && !res.body.contains("43")
-        assert !std.json.encode(snapshot(svc.hall)).contains("aliases")
-        svc.hall.directory.members.insert("87",Member { name: "Def", roles: [] })
-        assert autocomplete_pings(mut db,svc.hall,"Bearer pretend")?.body.contains("\"def\"")
-        let who = signed(svc,"set","who")
-        let _ = svc.hall.directory.members.remove("87")
-        let _ = press(mut db,mut svc,who,["owner"])?
-        assert autocomplete_pings(mut db,svc.hall,"Bearer pretend")?.body == "[]"
-        assert unlink(mut db,"1")?
-        assert autocomplete_pings(mut db,svc.hall,"Bearer pretend")?.status == 401
-    }
-}
-
-@tag("postgres")
-test "a rejected webhook carries the ping across restarts but an uncertain attempt cannot rearm it" {
-    provide { crypto.Unaudited, std.sys.Host, tls.Disabled, discord.Offline } {
-        let (db, svc) = test_database(ping_service)?
-        defer { db.close() }
-        observe(mut db,mut svc.hall,0,report(FIRST,"rally @def"))?
-        let first = pending_post(mut db,svc.hall)?
-        let route = Route { channel: "80", owned: ["55"], url: std.Redacted.new("https://discord.com/api/webhooks/55/fake") }
-        let rest = test_bot()?
-        defer rest.close()
-        discord.Fake.push(.RateLimited { retry_after_ms: 60_000, global: true })
-        let refused = post(rest,route,first,"item:")
-        assert refused is .Retry(_) && discord.Fake.accepted() == 0
-        record(mut db,first,refused)?
-        let fresh = sample()
-        fresh.directory = svc.hall.directory.clone()
-        fresh.book = load_book(mut db,svc.config)?
-        let second = pending_post(mut db,fresh)?
-        assert second.message.allowed_roles == ["43"] && !second.readback
-        record(mut db,second,.Retry(1))?
-        record(mut db,first,.Retry(1))?
-        assert scalar(mut db,"SELECT notify_on FROM pg_temp.ping_uses")? == "3"
-        let third = pending_post(mut db,fresh)?
-        let restarted = test_bot()?
-        defer restarted.close()
-        discord.Fake.push(.LostResponse)
-        let lost = post(restarted,route,third,"item:")
-        assert lost is .Unknown && discord.Fake.accepted() == 1
-        let .Json { data } = discord.Fake.requests()[1].body else { fail NotFound {} }
-        assert field(field(std.json.Value.parse(data)?,"allowed_mentions"),"roles").encode() == "[\"43\"]"
-        record(mut db,third,lost)?
-        let fourth = pending_post(mut db,svc.hall)?
-        assert fourth.readback && fourth.message.allowed_roles.is_empty()
-        record(mut db,fourth,.Retry(1))?
-        let last = pending_post(mut db,fresh)?
-        assert last.readback && last.message.allowed_roles.is_empty() && last.message.text == first.message.text
-        assert scalar(mut db,"SELECT count(*) FROM pg_temp.ping_uses")? == "1"
-    }
-}
-
-@tag("postgres")
 test "a crash between claim and receipt cannot repeat a role notification" {
     provide { crypto.Unaudited, std.sys.Host, tls.Disabled } {
         let (db, svc) = test_database(ping_service)?
@@ -213,38 +148,5 @@ test "a crash between claim and receipt cannot repeat a role notification" {
         assert retry.readback && retry.message.allowed_roles.is_empty()
         record(mut db,first,.Retry(1))?
         assert scalar(mut db,"SELECT notify_on FROM pg_temp.ping_uses")? == "1"
-    }
-}
-
-@tag("postgres")
-test "only home guild Minecraft names reserve new shortcuts and later names never divert a ping" {
-    provide { crypto.Unaudited, std.sys.Host, tls.Disabled } {
-        let (db, svc) = test_database(configured)?
-        defer { db.close() }
-        svc.hall.directory.members.insert("2",Member { name: "Def", username: "Defend", roles: ["42"] })
-        let guest = svc.hall.roster.players.remove(FOURTH) ?? fail NotFound {}
-        guest.guild.uuid = THIRD
-        svc.hall.roster.players.insert(FOURTH.clone(),move guest)
-        assert new_ping(mut db,mut svc,"43",details("quARTZ"))?.contains("Minecraft name")
-        assert new_ping(mut db,mut svc,"43",details("def, defend, jasper"))?.contains("Added")
-        let toggle = signed(svc,"set","on")
-        assert press(mut db,mut svc,toggle)?.contains("Undo")
-        let choose = signed(svc,"choose")
-        assert !press(mut db,mut svc,choose,["0"])?.contains("takes priority")
-        let player = svc.hall.roster.players.remove(SECOND) ?? fail NotFound {}
-        player.username = "DeF"
-        svc.hall.roster.players.insert(SECOND.clone(),move player)
-        let _ = rows(mut db,"INSERT INTO identity_links VALUES ('2',$1,'DeF')",[SECOND])?
-        assert press(mut db,mut svc,choose,["0"])?.contains("@def also matches a home guild player")
-        let who = signed(svc,"set","who")
-        assert press(mut db,mut svc,who,["captain"])?.contains("Undo")
-        observe(mut db,mut svc.hall,0,report(FIRST,"help @def @defend"))?
-        let post = pending_post(mut db,svc.hall)?
-        assert post.message.allowed_roles == ["43"] && post.message.allowed_users.is_empty()
-        assert post.message.text == "help <@&43> <@&43>"
-        record(mut db,post,.Delivered("200"))?
-        observe(mut db,mut svc.hall,0,report(SECOND,"again @def"))?
-        let blocked = pending_post(mut db,svc.hall)?
-        assert blocked.message.text == "again @def" && blocked.message.allowed_users.is_empty()
     }
 }

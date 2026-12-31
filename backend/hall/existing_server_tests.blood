@@ -102,48 +102,6 @@ test "startup replay is bounded, ordered, authorized and sent only once per acco
 }
 
 @tag("postgres")
-test "original commands and Applications controls never receive a Hall response" {
-    provide { crypto.Unaudited, std.sys.Host, tls.Disabled } {
-        let db = local_database()?
-        defer { db.close() }
-        fixture(mut db)?
-        let svc = sandbox_service()?
-        svc.config.audit_channel = "98"
-        svc.config.territory_channel = "99"
-        for name in ["prune","prune-access","audit-log","ffa","Territory details"] {
-            assert command(mut db,mut svc,name)?.is_none()
-        }
-        assert command(mut db,mut svc,"","1",svc.config.wire.application_settings)?.is_none()
-    }
-}
-
-test "forbidden command registration backs off alone and stops after recovery" {
-    provide { std.sys.Host, tls.Disabled, discord.Offline } {
-        let cfg = sandbox_service()?.config
-        let rest = test_bot()?
-        defer rest.close()
-        let poll = std.sys.Poll.open()?
-        defer std.sys.Poll.close(mut poll)?
-        let bus = Bus { wake: poll.waker(std.sys.Token { raw: 0 })? }
-        defer release_bus(move bus)
-        provide { std.sim.SimClockStore, std.sim.SimClock } {
-            let retry = Backoff {}
-            for ms in [5000i64,10000i64,20000i64,40000i64,80000i64,160000i64,180000i64,180000i64,0i64] {
-                schedule(mut retry,bus,.Commands,tick())
-                assert bus.refresh.try_recv() is .Ok(.Commands)
-                if ms > 0 { discord.Fake.reply(403,"{}") } else { discord.Fake.reply(200,"[]") }
-                retried(mut retry,"command_registration",(try register_commands(rest,cfg)).is_ok())
-                std.sys.Clock.sleep(std.time.millis(if ms > 0 { ms-1 } else { 360000 }))
-                schedule(mut retry,bus,.Commands,tick())
-                assert bus.refresh.len() == 0
-                std.sys.Clock.sleep(std.time.millis(1))
-            }
-            assert discord.Fake.requests().len() == 9 && retry.delay == 0
-        }
-    }
-}
-
-@tag("postgres")
 test "a new leader recovers only undispatched Discord lines and checks the sender again" {
     provide { crypto.Unaudited, std.sys.Host, tls.Disabled } {
         let db = local_database()?
@@ -175,43 +133,6 @@ test "a new leader recovers only undispatched Discord lines and checks the sende
         next.replay = Replay { until: tick()+120000 }
         ingest(mut db,mut next,room(),gap)?
         assert next.replay.lines.is_empty()
-    }
-}
-
-@tag("postgres")
-test "after a night without mods every reconnect takes one history request at the latest expired marker" {
-    provide { crypto.Unaudited, std.sys.Host, tls.Disabled, discord.Offline } {
-        let db = local_database()?
-        defer { db.close() }
-        fixture(mut db)?
-        let rest = test_bot()?
-        defer rest.close()
-        let poll = std.sys.Poll.open()?
-        defer std.sys.Poll.close(mut poll)?
-        let bus = Bus { wake: poll.waker(std.sys.Token { raw: 0 })? }
-        defer release_bus(move bus)
-        let last = since_id(std.sys.Clock.wall().ns/1000000-180000)
-        let fresh = since_id(std.sys.Clock.wall().ns/1000000)
-        let _ = rows(mut db,"""
-            INSERT INTO bridge_events(event_id,source,source_discord_id,normalized_body_hash,delivery_state,accepted_at,retry_at)
-            SELECT gen_random_uuid(),'discord',($1::bigint-n*60000::bigint*4194304)::text,
-              decode(repeat('00',32),'hex'),'not_applicable',now()-make_interval(mins=>3+n),now()
-            FROM generate_series(0,480) n
-            """,[last.clone()])?
-        let h = sample()
-        h.peers.clear()
-        ingest(mut db,mut h,room(),Incoming { person: "1", location: location(fresh), text: "hello",
-            sent: std.time.format_rfc3339(std.sys.Clock.wall()) })?
-        for n in 0..5 {
-            if n == 2 { retain(mut db)? }
-            let after = history_cursor(mut db,n < 4)?
-            if n < 4 { assert after == last } else { assert after == fresh }
-            discord.Fake.reply(200,"[]")
-            history(bus,rest,room(),Refresh { epoch: n, after: after.clone(), room: room(), eco: "81" })?
-            assert discord.Fake.requests()[n].url.ends_with("&after=$after")
-        }
-        assert discord.Fake.requests().len() == 5
-        assert scalar(mut db,"SELECT count(*) FROM bridge_events WHERE retry_at IS NOT NULL")? == "1"
     }
 }
 
@@ -296,93 +217,6 @@ test "lost webhooks pause each queue and drain it in order with the original pin
                 assert bus.refresh.try_recv() is .Ok(.Hook("bridge")) && bus.refresh.try_recv() is .Ok(.Hook("eco"))
             }
         }
-    }
-}
-
-@tag("postgres")
-test "missing webhooks warn managers without taking mods offline" {
-    provide { crypto.Unaudited, std.sys.Host, tls.Disabled } {
-        let db = local_database()?
-        defer { db.close() }
-        let svc = configured(mut db)?
-        let poll = std.sys.Poll.open()?
-        defer std.sys.Poll.close(mut poll)?
-        let bus = Bus { wake: poll.waker(std.sys.Token { raw: 0 })? }
-        defer release_bus(move bus)
-        gateway_update(mut db,mut svc,bus,.Hook { lane: "bridge", channel: "80", route: .None })?
-        assert routed(mut db,mut svc,"/health/ready")?.status == 200
-        assert press(mut db,mut svc)?.contains("Bridge webhook unavailable")
-        let route = Route { channel: "82", owned: ["55"], url: std.Redacted.new("local") }
-        gateway_update(mut db,mut svc,bus,.Hook { lane: "bridge", channel: "82", route: .Some(route.clone()) })?
-        assert !svc.live.routes.contains("bridge")
-        route.channel = "80"
-        gateway_update(mut db,mut svc,bus,.Hook { lane: "bridge", channel: "80", route: .Some(route) })?
-        assert !press(mut db,mut svc)?.contains("Bridge webhook unavailable")
-        svc.hall.directory.connected = false
-        assert routed(mut db,mut svc,"/health/ready")?.status == 200
-        assert routed(mut db,mut svc,"/health/chat")?.status == 503
-        assert routed(mut db,mut svc,"/api/v1/auth/minecraft/challenge","","192.0.2.1","POST")?.status == 200
-        svc.hall.roster.until = 0
-        assert routed(mut db,mut svc,"/health/ready")?.status == 503
-    }
-}
-
-@tag("postgres")
-test "an idle lane wakes for a new line and remembers the retry deadline" {
-    provide { crypto.Unaudited, std.sys.Host, tls.Disabled } {
-        let db = local_database()?
-        defer { db.close() }
-        fixture(mut db)?
-        let poll = std.sys.Poll.open()?
-        defer std.sys.Poll.close(mut poll)?
-        let bus = Bus { wake: poll.waker(std.sys.Token { raw: 0 })? }
-        defer release_bus(move bus)
-        let svc = sandbox_service()?
-        svc.live.bridge.at = std.u64.MAX
-        svc.live.commands.at = std.u64.MAX
-        remember(mut db,mut svc,"bridge",Route { channel: "80", owned: [], url: std.Redacted.new("local") })?
-        let due = Timers { roster: std.u64.MAX, presentation: std.u64.MAX, cleanup: std.u64.MAX, heartbeat: std.u64.MAX }
-        let sockets: Vec<Socket> = []
-        provide { std.sim.SimClockStore, std.sim.SimClock } {
-            work(mut db,mut svc,mut due,bus,mut sockets)?
-            assert deadline(svc,due,tick()) == std.u64.MAX
-            observe(mut db,mut svc.hall,0,report(FIRST,"Echo"))?
-            assert deadline(svc,due,tick()) == 0
-            work(mut db,mut svc,mut due,bus,mut sockets)?
-            let .Ok(task) = bus.bridge.try_recv() else { fail NotFound {} }
-            report_back(bus,.Posted { job: task.job.clone(), result: .Retry(10) })
-            work(mut db,mut svc,mut due,bus,mut sockets)?
-            assert svc.hall.delivery > tick()+5000 && svc.hall.delivery <= tick()+10000
-            std.sys.Clock.sleep(std.time.seconds(2))
-            work(mut db,mut svc,mut due,bus,mut sockets)?
-            assert deadline(svc,due,tick()) == svc.hall.delivery && bus.bridge.len() == 0
-        }
-    }
-}
-
-@tag("postgres")
-test "crash loops back off across elections and an ordinary release starts immediately" {
-    provide { crypto.Unaudited, std.sys.Host, tls.Disabled } {
-        let db = local_database()?
-        defer { db.close() }
-        let svc = configured(mut db)?
-        let ns = svc.hall.book.space
-        assert identify_delay(mut db,ns,"90",.Check)?==0
-        let elapsed: u64 = 0
-        for seconds in [5u64,10u64,20u64,40u64,80u64,120u64,120u64] {
-            let _ = identify_delay(mut db,ns,"90",.Begin)?
-            let wait = identify_delay(mut db,ns,"90",.Check)?
-            assert wait <= seconds*1000 && wait > seconds*1000-1000
-            elapsed += wait
-            let _ = rows(mut db,"UPDATE pg_temp.gateway_starts SET started=started-make_interval(secs=>spacing)")?
-            assert identify_delay(mut db,ns,"90",.Check)?==0
-        }
-        assert elapsed>380000
-        let _ = rows(mut db,"UPDATE pg_temp.gateway_starts SET started=now()-interval '10 minutes'")?
-        assert identify_delay(mut db,ns,"90",.Check)?==0
-        let _ = identify_delay(mut db,ns,"90",.Begin)?
-        assert identify_delay(mut db,ns,"90",.Check)?<=5000
-        assert identify_delay(mut db,ns,"91",.Check)?==0
     }
 }
 

@@ -36,9 +36,9 @@ A page says what it shows, and `Node` decides where: rows, columns, `space`, `gr
 
 Everything stands still unless its view asks for motion. Two things move without being asked: `Kit.thin` grows to its new value, and the clouds behind the window drift. Whatever answers the mouse or the keyboard is there in the same frame, and nothing leaves a trace behind. `Paint.same` names what is the same thing on every page, like the window, the tabs and your mountain. Only when the page changes, it glides from its old place to its new one in about 180 ms, and the rest fades in where it belongs. The shader does the moving, so a moving screen sends 32 bytes per frame. `CalmTest` moves the pointer, types and clicks on every page and fails if the picture still changes in a later frame.
 
-There is one look, the night of the level-ups, and `Kit` draws it: the window, the tabs, `block` for everything that can be pressed, `plate` and `framed` for cards, `card` for a row that is a card, `ground` for a chosen or touched row, `nook` for the slot around an icon or a face, `cell` for an item over the world and `meter` for bars. The colours are in `Theme`, all made from the guild's two. Only the window's background is see-through, and what lies over the world; cards, blocks, fields and the map picture are solid. A card has cut corners with a light mark in each, a lit top edge and a small shadow. Its slots glow from below in the colour of what they hold, `Thing.glow` or the role, and stay quieter than it. Nothing is underlined, and no lines divide a page. A block has a light top edge and a dark bottom one. Touching it lights the face in the same frame, and pressing sinks it by a dot. Bright blue is for a page's main action and the chosen tab, red only for what deletes or refuses. High contrast is the same drawing in black and white, without clouds, stars and slots.
+There is one look, and `Kit` draws it: a glass window that shows the blurred world, `pane` for a darker part of it, `ground` for a chosen or touched row, `block` for everything that can be pressed, and `plate` for what floats above, such as menus and tooltips. Only Level has the night sky.
 
-The clouds are drawn once per frame at a quarter of the window's width and height, into the target the blur no longer needs (`BLUR 3` in `ui.fsh`). They never add more light than `Kit.HAZE`, so `Kit.bright` is the brightest ground text can meet; what stands on no card uses `Theme.bare` instead of `quiet`. `NightTest` compares that with twelve real pictures over snow. Without motion the clouds stand still. `Stars` sets each star when a page is painted, away from the tabs, from every card and from every letter.
+The clouds behind Level are drawn once per frame at a quarter of the window's width and height, into the target the blur no longer needs (`BLUR 3` in `ui.fsh`).
 
 Colour lives in the icons: `Icon` names one `Hue` for each, so a place is pink and a recipe lime on every page. Icons side by side share one surface, `Parts.bar`. An icon without a word beside it says its name the moment it is touched. A text field shows the words its `Edit` knows in blue: `edit.known(text -> spans)`.
 
@@ -134,12 +134,7 @@ All geometry stays on the graphics card. Moving the map only changes a uniform, 
 - `Layout` places labels per half zoom step, so nothing overlaps while zooming within one. It also works out how far a label may slide in its territory. The shader slides it that far to keep it in view, and fades it where it would be cut.
 - From afar each guild is named once per region, under the crown if its headquarters is there. Lands of one guild less than 40 dots apart are one region, so islands share a name when they are small on the screen.
 - A resource stands twice on a territory whose `base` is double: 18,000 emeralds or 7,200 of the rest per hour. Upgrades don't count, and without `base` nothing is double.
-- `Paint.solid()` says that a page covers its window. The clouds are left out there, and the map draws its own stars below the land.
 - A captured or transferred territory can't be attacked for [10 minutes](https://wynncraft.wiki.gg/wiki/Guild_War).
-
-### Measuring it beside Wynntils
-
-`./play.sh vulkan duel` with `PLAY_MODS` (the Wynntils JAR), `PLAY_LOOKUP`, `PLAY_LAND` and `-Dplay.owners` opens our map and Wynntils' two maps in one game: same window, spot and zoom, three rounds in turn, and an empty screen for comparison. `wynncraft-territories.json` must lie beside the owners. The game has no network, so Wynntils needs its own files: put `wynntils/cache` of a normal installation in the folder `PLAY_RUN` points to, serve its `dataStaticUrls` on 127.0.0.1 and pass the address as `-Dwynntils.url.override.link`. Without them its maps stay black and look faster than they are.
 
 ### Land
 

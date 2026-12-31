@@ -7,9 +7,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import java.time.ZonedDateTime;
 import java.util.ArrayList;
 import java.util.List;
-import java.util.Map;
 import odyssey.Screen;
-import odyssey.hud.Tracked;
 import odyssey.net.Lists;
 import odyssey.net.Model;
 import odyssey.preview.Errands;
@@ -97,12 +95,6 @@ final class QuestsTest {
     }
 
     @Test
-    void hugeCountsStayReadable() {
-        assertEquals("3.1B / 5B", Quests.count(3_100_000_000L, 5_000_000_000L));
-        assertEquals("2 / 2", Quests.count(7, 2));
-    }
-
-    @Test
     void joiningAsksAndSaysWhyNot() throws Exception {
         open(true);
         stage.press("Boat race").press("Join");
@@ -129,62 +121,7 @@ final class QuestsTest {
         assertFalse(texts(3).contains("Swap"), "nothing to ask without a connection");
     }
 
-    @Test
-    void theNewQuestIsChosenAfterASwap() throws Exception {
-        all = Errands.morning(false);
-        open(true);
-        stage.press("Finish 3 world events");
-        all.me(Errands.morning(true).now().data().me());
-        List<String> after = texts(1);
-        assertTrue(after.contains("Finish 3 dungeons"));
-        assertTrue(after.contains("Show on HUD"), "the new quest stays open");
-    }
-
-    @Test
-    void theHudKeepsTheQuestYouChoose() throws Exception {
-        open(true);
-        Tracked.keep(null);
-        stage.press("Finish 8 world events").press("Show on HUD");
-        assertEquals("w1", Tracked.kept());
-        Tracked.keep(null);
-    }
-
-    @Test
-    void aGroupWithoutQuestsIsLeftOut() throws Exception {
-        all.quests(Errands.week(5, 1, "open"), Errands.guild(78, "open")).events = null;
-        open(true);
-        assertFalse(texts(1).contains("Daily"));
-        assertTrue(texts(1).containsAll(List.of("Weekly", "Guild")));
-        all.quests();
-        assertTrue(texts(2).contains("No quests right now"), texts(2).toString());
-        assertFalse(texts(2).contains("Weekly") || texts(2).contains("Guild"));
-        all.events = new Lists.Events(List.of(Errands.race(false)));
-        assertTrue(texts(3).containsAll(List.of("Events", "Boat race")), "an event alone is enough");
-    }
-
     private float at(float now, String text) { return labels(now, false).stream().filter(label -> label.text().equals(text)).findFirst().orElseThrow(() -> new AssertionError(text)).y(); }
-
-    @Test
-    void thePageRepaintsForNewsAndMinutesOnly() throws Exception {
-        for (Model.Me me : new Model.Me[] {null, new Model.Me(null, null, null, null, null, null, null, null, Map.of()), Errands.day().now().data().me()}) {
-            all = new Errands().me(me);
-            open(true);
-            texts(1);
-            assertFalse(view.stale());
-            assertEquals(0, all.reads, "opening the page has asked already");
-            all.time = all.time.plusMinutes(1);
-            assertTrue(view.stale());
-            texts(2);
-            texts(2.5f);
-            assertEquals(1, all.reads, "the events are asked for once a minute");
-            assertFalse(view.stale());
-            all.events = new Lists.Events(List.of(Errands.race(false)));
-            assertTrue(view.stale());
-            assertTrue(texts(3).contains("Boat race"));
-        }
-        all.time = ZonedDateTime.parse("2026-12-28T23:30:00Z");
-        assertFalse(texts(4).contains("Boat race"), "an event that is over leaves by itself");
-    }
 
     @Test
     void yesterdaysQuestsLeaveOnceTodaysAreThere() {

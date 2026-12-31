@@ -1,8 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
-usage="play.sh vulkan|opengl|1.21.11 [STEPS] [OUT]   steps: together,tour,fallback,bridge,bad,chatload,hall,guard,release,pages,home,faces,outside,homepages,homemenu,homeover,hud,hudkeys,hudrest,sky-*,sidebar,sideuses,sidecreative,map,mapscreens,mappaint,mapguard,maptwo,mapland,mapspeed and the films rewards,wildlevels,hudclip,sideclip,mapclip,questsclip,levelclip,homeclip   PLAY_SIZE=2560x1440 sets the window"
+usage="play.sh vulkan|opengl|1.21.11 [STEPS] [OUT]   steps: together,tour,fallback,bridge,bad,guard,release,pages,home,homemenu,hud,hudkeys,sky,sky-real,sky-rules,sky-reload,sidebar,sideuses,sidecreative,map,mapland,mapkeys and the films rewards,wildlevels   PLAY_SIZE=2560x1440 sets the window"
 target=${1:?$usage} steps=${2:-tour} size=${PLAY_SIZE:-1920x1080} here=$(cd "$(dirname "$0")" && pwd)
-if [[ $steps == *hall* ]]; then echo "[play] Hall commit $(git -C "$here" rev-parse HEAD)"; fi
 out=$(realpath -m "${3:-$here/build/play/$target}") project=mc26 api=(--graphicsBackend "$target")
 case $target in
 vulkan | opengl) ;;
@@ -28,20 +27,12 @@ printf '%s\n' onboardAccessibility:false tutorialStep:none narrator:0 soundCateg
 echo "127.0.0.1 localhost" >"$out/hosts"
 python3 "$here/src/play/bridge.py" "$out/run"
 if [[ $steps =~ home|together|pages ]]; then python3 "$here/src/play/home.py" "$out/run"; fi
-if [[ $steps =~ faces|outside ]]; then rm -f "$out/run/.$slug-cache/heads.txt"; fi
 mkdir -p "$out/run/mods"
 [[ -z ${PLAY_LOOKUP:-} ]] || install -D "$PLAY_LOOKUP" "$out/run/.$slug-cache/lookup.bin"
-if [[ $steps =~ sky|pages|rewards && ! $steps =~ sky-first|sky-none ]]; then touch "$out/run/.$slug-cache/level"; fi
-if [[ ,$steps, == *,homepages,* ]]; then
-    : "${PLAY_LOOKUP:?homepages needs PLAY_LOOKUP=lookup.bin}" "${PLAY_LAND:?homepages needs PLAY_LAND=folder with the finished land-*.bin}"
-fi
+if [[ $steps =~ sky|pages|rewards ]]; then touch "$out/run/.$slug-cache/level"; fi
 if [[ -n ${PLAY_LAND:-} ]]; then mkdir -p "$out/run/.$slug-cache/land" && cp "$PLAY_LAND"/land-*.bin "$out/run/.$slug-cache/land/"; fi
 [[ -z ${PLAY_MODS:-} ]] || cp "$PLAY_MODS"/*.jar "$out/run/mods/"
 [[ -z ${PLAY_RUN:-} ]] || cp -R "$PLAY_RUN"/. "$out/run/"
-if [[ $steps == *vulkanmod* && -z ${PLAY_MODS:-} ]]; then
-    mkdir "$out/fake" && echo '{"schemaVersion":1,"id":"vulkanmod","version":"0"}' >"$out/fake/fabric.mod.json"
-    jar --create --file "$out/run/mods/vulkanmod.jar" -C "$out/fake" .
-fi
 
 export ALSOFT_DRIVERS=null XDG_RUNTIME_DIR=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}
 card=$({ grep -lx 0x10de /sys/class/drm/renderD*/device/vendor 2>/dev/null || true; } | cut -d/ -f5 | head -1)
@@ -58,24 +49,28 @@ for socket in /tmp/.X11-unix/X*; do
 done
 printf 'output HEADLESS-1 mode %s\nxwayland enable\ndefault_border none\nexec sh -c "echo export DISPLAY=\\$DISPLAY WAYLAND_DISPLAY=\\$WAYLAND_DISPLAY > %s"\n' "$size" "$out/screen" >"$out/sway"
 env -u WAYLAND_DISPLAY -u DISPLAY -u SWAYSOCK WLR_BACKENDS=headless WLR_LIBINPUT_NO_DEVICES=1 setsid sway --unsupported-gpu -c "$out/sway" >"$out/sway.log" 2>&1 &
-screen=$! server=
-trap 'kill -- -$screen ${server:+-$server} 2>/dev/null || true' EXIT
+screen=$! servers=()
+trap 'kill -- -$screen "${servers[@]/#/-}" 2>/dev/null || true' EXIT
 for _ in {1..80}; do [[ -s $out/screen ]] && break || sleep 0.1; done
 source "$out/screen"
 
 sync=
 if [[ $target == 1.21.11 ]]; then sync=-Dfabric.client.gametest.disableNetworkSynchronizer=true; fi
-if [[ ,$steps, =~ ,(home[a-z]*|faces|outside|pages|together|questsclip|levelclip), && -z ${PLAY_PORT:-} ]]; then
+serve() {
+    PLAY_PORT=$2 PYTHONDONTWRITEBYTECODE=1 setsid uv run -q --with aiohttp python -Bu "$here/src/play/$1" >"$out/$1.log" 2>&1 &
+    servers+=($!)
+    for _ in {1..300}; do (exec 3<>"/dev/tcp/127.0.0.1/$2") 2>/dev/null && return || sleep 0.1; done
+    echo "Not true: $1 started" && tail -n 5 "$out/$1.log" && exit 1
+}
+if [[ ,$steps, =~ ,(home[a-z]*|pages|together), && -z ${PLAY_PORT:-} ]]; then
     PLAY_PORT=$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')
-    PLAY_PORT=$PLAY_PORT PYTHONDONTWRITEBYTECODE=1 setsid uv run -q --with aiohttp python -Bu "$here/src/play/home.py" >"$out/server.log" 2>&1 &
-    server=$!
-    for _ in {1..300}; do (exec 3<>"/dev/tcp/127.0.0.1/$PLAY_PORT") 2>/dev/null && break || sleep 0.1; done
-    kill -0 $server 2>/dev/null || { echo "Not true: the test server started" && tail -n 5 "$out/server.log" && exit 1; }
+    serve home.py "$PLAY_PORT"
 fi
+if [[ ,$steps, =~ ,(bridge|bad), ]]; then serve bridge.py 58482; fi
 
 profile=${PLAY_PROFILE:-$out/run}
 status=0
 "$here/gradlew" -p "$here" --no-daemon --offline -q ":$project:play" -PplayDir="$profile" -PplayArgs="--username ${PLAY_NAME:-Player} --width ${size%x*} --height ${size#*x} ${api[*]-}" ${PLAY_JAVAS:+-Porg.gradle.java.installations.paths="$PLAY_JAVAS"} \
     -PplayJvm="-Xmx2500M -Djdk.net.hosts.file=$out/hosts -Dfabric.client.gametest -Dplay.steps=$steps -Dplay.size=$size -Dplay.port=${PLAY_PORT:-58483}${sync:+ $sync}${PLAY_JVM:+ $PLAY_JVM}" >"$out/client.log" 2>&1 </dev/null || status=$?
-grep -aE '\[play\]|Using graphics (backend|device:)|simple look|Not true|AssertionError|IllegalState|GpuDeviceLoss|Mixin apply|What went wrong|error:' "$out/client.log" | sed '/\[play\] film [0-9]/d; s/^.*\[play\]/[play]/' | cut -c1-400 | awk 'NR <= 400 || /\[play\] (passed|memory|rest|longest)|Not true/'
+grep -aE '\[play\]|Using graphics (backend|device:)|simple look|Not true|AssertionError|IllegalState|GpuDeviceLoss|Mixin apply|What went wrong|error:' "$out/client.log" | sed '/\[play\] film [0-9]/d; s/^.*\[play\]/[play]/' | cut -c1-400 | awk 'NR <= 400 || /\[play\] (passed|longest)|Not true/'
 exit $status

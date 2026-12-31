@@ -266,7 +266,6 @@ public final class MapView implements Ui.View {
             boolean hot = lit || act != null && (ui.on(key) || ui.focused(row));
             int w = row.width(), color = !on ? t.faint : hot ? Theme.WHITE : t.soft;
             if (lit || hot && query.text().isBlank()) Kit.ground(p, 0, 0, w, ROW, lit);
-            Kit.nook(p, 3, 1, 14, !on ? t.key : mark instanceof Thing thing ? thing.glow : (Integer) mark);
             if (mark instanceof Thing thing) p.thing(thing, 10 - thing.wide / 2, 8 - thing.tall / 2, on ? 1 : .3);
             else p.box(6, 4, 8, 8).fill((Integer) mark);
             p.text(text, 21, 4, w - 28 - p.width(end), color);
@@ -365,7 +364,7 @@ public final class MapView implements Ui.View {
         Node name = Node.text(title, Theme.WHITE);
         Node top = Node.row(thing == null ? null : parts.thing(thing, 1, 1), bold ? name.bold() : name, Node.space(), shut == null ? null : parts.key(Icon.CLOSE, "Close", false, shut)).gap(3).center().pad(5, 0).height(shut == null ? 15 : 21).fill();
         int tall = top.high() + Arrays.stream(lines).filter(Objects::nonNull).mapToInt(Node::high).sum() + 3;
-        return Node.column(top).with(lines).height(tall).fill().under(p -> Kit.nook(p, 0, 0, CARD - 6, tall, hue));
+        return Node.column(top).with(lines).height(tall).fill().under(p -> p.box(0, 0, CARD - 6, tall).fill(alpha(hue, p.theme.contrast ? 0 : .16)));
     }
 
     private Node head(Land land, Runnable shut, Parts parts) {
@@ -399,7 +398,6 @@ public final class MapView implements Ui.View {
         return row.paint(p -> {
             int wide = row.width() - 26;
             String kept = Owners.amount(stored) + " / " + Owners.amount(limit);
-            Kit.nook(p, 3, 2, 14, one.thing.glow);
             p.thing(one.thing, 10 - one.thing.wide / 2, 9 - one.thing.tall / 2);
             if (made > 0) p.text("%,d/h".formatted(made), 21, 3, wide, t.soft);
             p.text(kept, 21 + wide - p.width(kept), 3, wide, t.quiet);

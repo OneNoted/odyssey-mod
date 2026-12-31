@@ -21,7 +21,6 @@ import odyssey.Brand;
 import odyssey.chat.Film;
 import odyssey.level.LevelView;
 import odyssey.level.Progress;
-import odyssey.level.Sign;
 import odyssey.net.Bridge;
 import odyssey.net.Server;
 import odyssey.net.Standing;
@@ -53,11 +52,6 @@ public final class LocalChat {
     public static Standing standing() { return Home.shown(); }
     public static boolean remembered() { return java.nio.file.Files.exists(Mod.FOLDERS.home()); }
 
-    public static void popups() {
-        Rewards.progress("shown", "raid", "Complete 2 guild raids", 1, 1, 2);
-        Rewards.pop(Sign.SHARD, "Boat race", "", 40);
-    }
-
     public static int shopPage() {
         Object view = Stage.main().ui().view();
         return (int) Secret.get(view.getClass(), view, "page");
@@ -76,7 +70,6 @@ public final class LocalChat {
     }
 
     public static boolean contains(String text) { return rows().stream().anyMatch(row -> rendered(row, false).contains(text)); }
-    public static boolean underlined(String text) { return rows().stream().anyMatch(row -> rendered(row, true).equals(text)); }
     public static boolean deleted() { return rendered(rows().getFirst(), false).contains("Message deleted"); }
     public static boolean faces() { return contains("■"); }
     public static boolean labels() { return contains(":wave:") && !faces(); }
@@ -119,8 +112,6 @@ public final class LocalChat {
     }
 
     public static boolean large() { return Pictures.open(); }
-    public static boolean pictureReady() { return Pictures.page() != null; }
-
     public static int frame() {
         Object large = Secret.get(Pictures.class, null, "large");
         return (int) Secret.call(large.getClass(), large, "frame");

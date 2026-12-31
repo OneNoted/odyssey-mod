@@ -296,47 +296,4 @@ final class Beside extends Script {
     }
 
     private static boolean inCreative() { return Client.shown() instanceof CreativeModeInventoryScreen; }
-
-    private void glide(double[] at, int x, int y) {
-        int scale = game.computeOnClient(mc -> mc.getWindow().getGuiScale());
-        sweep(at, x * scale, y * scale, .55);
-    }
-
-    void clip() {
-        prepare();
-        freeze();
-        double[] at = {960, 540};
-        input.setCursorPos(at[0], at[1]);
-        roll(.2);
-        press(InputConstants.KEY_E, 0);
-        input.setCursorPos(at[0], at[1]);
-        roll(.7);
-        List<Box> boxes = game.computeOnClient(mc -> view().places());
-        Box grid = boxes.getFirst(), field = boxes.getLast();
-        glide(at, grid.x() + 2 * CELL + 9, grid.y() + CELL + 9);
-        roll(1.1);
-        check("hover shows an item", () -> view().tipped() >= 0);
-        for (int i = 0; i < 3; i++) {
-            input.scroll(-1);
-            roll(.15);
-        }
-        roll(.4);
-        glide(at, field.x() + field.w() / 2, field.y() + field.h() / 2);
-        input.pressMouse(LEFT);
-        roll(.1);
-        for (char typed : "mythic bow".toCharArray()) {
-            input.typeChar(typed);
-            roll(.15);
-        }
-        check("the filter reached the search field", () -> Results.last().equals("mythic bow"));
-        roll(.65);
-        glide(at, grid.x() + 9, grid.y() + 9);
-        roll(1);
-        check("the filtered item has a tooltip", () -> view().tipped() >= 0);
-        input.pressMouse(LEFT);
-        for (int i = 0; i < 30 && !game.computeOnClient(mc -> Client.shown() instanceof StageScreen); i++) roll(1 / 60.0);
-        check("the item opened in Lookup", () -> Client.shown() instanceof StageScreen);
-        roll(2);
-        thaw();
-    }
 }

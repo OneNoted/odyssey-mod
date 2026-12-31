@@ -40,7 +40,7 @@ public final class Parts {
     private int across(Icon icon, String label) { return (icon == null ? 0 : icon.wide) + (icon != null && label != null ? 5 : 0) + (label == null ? 0 : ui.type().width(label, false) - 1); }
 
     public Node list(int selected, Node... rows) {
-        for (int i = 0; i < rows.length; i++) Kit.open(ui, rows[i], i == selected, false);
+        for (int i = 0; i < rows.length; i++) Kit.open(ui, rows[i], i == selected);
         return Node.column(rows);
     }
 
@@ -78,7 +78,7 @@ public final class Parts {
             boolean off = node.lock != null && !node.busy, lit = on || ui.within(node), main = kind == Kind.MAIN;
             int y = node.bare ? ui.pressed(node) ? 2 : 1 : 0;
             if (node.bare) {
-                if (lit && !off) Kit.lit(p, 0, 1, w, 17, on);
+                if (lit && !off) Kit.ground(p, 0, 1, w, 17, on);
             } else if (off) p.box(0, 0, w, 19).fill(t.panelled).ring(t.key);
             else y = slab(p, node, w, main ? t.face : kind == Kind.DANGER ? Theme.ALARM : t.key);
             int at = (w - across(icon, label)) / 2;
@@ -141,11 +141,6 @@ public final class Parts {
             int scale = Math.clamp(node.height() / 12, 1, most);
             p.thing(thing, (node.width() - thing.wide * scale) / 2, (node.height() - thing.tall * scale) / 2, shown, scale);
         });
-    }
-
-    public Node nook(Thing thing, int most, double light) {
-        int side = 12 * most, hue = light < 1 ? t.key : thing.glow;
-        return Node.stack(thing(thing, most, light)).size(side, side).paint(p -> Kit.nook(p, -1, -1, side + 2, hue));
     }
 
     public void step(Paint p, int x, int y, int size, boolean done) { p.box(x, y, size, size).fill(done ? t.b : t.key).ring(done ? t.b : t.line); }

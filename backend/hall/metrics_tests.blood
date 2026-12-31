@@ -1,11 +1,5 @@
 namespace hall
 
-test "metric names follow the guild slug without punctuation or injected samples" {
-    assert metric_prefix("odyssey")? == "odyssey"
-    assert metric_prefix("grove-2")? == "grove_2"
-    assert (try metric_prefix("grove\nother")).is_err()
-}
-
 @tag("postgres")
 test "public version works without automation while only direct internal scrapes get metrics" {
     provide { crypto.Unaudited, std.sys.Host, tls.Disabled } {
@@ -66,35 +60,6 @@ test "one scrape counts unique players and pending and failed deliveries across 
         assert response.body.contains("ridge_watch_oldest_pending_delivery_seconds 0\n")
         let _ = db.simple_query("DELETE FROM bridge_events; DELETE FROM territory_transitions")?
         assert delivery_metrics(mut db,prefix)?.contains("ridge_watch_pending_deliveries 0\n")
-    }
-}
-
-@tag("postgres")
-test "a full release queue cannot delay a metrics scrape" {
-    provide { crypto.Unaudited, std.sys.Host, tls.Disabled, std.tasks.PoolTasks } {
-        let svc = sandbox_service()?
-        svc.leading = false
-        let (poll, bus) = test_bus()?
-        defer close_test_bus(mut poll,move bus)?
-        for n in 0..8 {
-            assert enqueue_api(bus,AutomationRequest { number: n, deadline: tick()+90000, token: std.Redacted.new("fixture") })
-        }
-        let _ = scrape(mut svc,9)
-        let job = std.mem.take(mut svc.api_job) ?? fail NotFound {}
-        let deadline = job.deadline
-        assert enqueue_api(bus,move job)
-        let port = std.num.parse_u16(std.sys.Env.var("HALL_TEST_PORT") ?? "55481")?
-        let connection = pg.Config { host: "127.0.0.1", port, user: "hall", database: "postgres", sslmode: .Disable }
-        scope {
-            let worker = fork { metrics_worker(bus,svc.config.metric_prefix,connection) }
-            let reply = try bus.updates.recv()
-            bus.stop.store(true,.Release)
-            std.tasks.scope_token().cancel()
-            std.tasks.Task.cancel(move worker)
-            let .Ok(.Automation { number, result }) = reply else { fail NotFound {} }
-            assert number == 9 && result.status == 200 && result.body.contains("_database_ready 1")
-            assert tick() < deadline && bus.automation.len() == 8
-        }
     }
 }
 

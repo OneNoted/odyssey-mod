@@ -6,7 +6,6 @@ import java.nio.file.Path;
 import java.util.EnumSet;
 import java.util.LinkedHashSet;
 import java.util.List;
-import java.util.Random;
 import java.util.Set;
 import java.util.function.Consumer;
 import java.util.function.LongSupplier;
@@ -47,7 +46,7 @@ public final class WorldMap {
     }
 
     private static final long PATIENCE = 200_000, OFTEN = 2_000_000_000L;
-    private static final int STEP = 8, FEW = 8, MOST = 160, FAR = 30_000, SKY = 30, STAR = 0xFFC3CCF0;
+    private static final int STEP = 8, FEW = 8, MOST = 160, FAR = 30_000;
     private static final double NEAR = -1.125;
     public static LongSupplier clock = System::currentTimeMillis;
     private static volatile Owners owners = Owners.NONE;
@@ -186,15 +185,8 @@ public final class WorldMap {
             p.text(text, x + Math.max(6, (w - p.width(text)) / 2), y + h / 2 - 4, w - 12, theme.quiet);
             return;
         }
-        if (room.above() > 0 && !theme.contrast) sky(p, w, h);
         p.chart(chart, x, y, w, h);
         for (int i = 0; i < Chart.COVERS; i++) cover(i, 0, 0, 0, 0);
-    }
-
-    private static void sky(Paint p, int w, int h) {
-        p.solid();
-        Random dice = new Random(SKY);
-        for (int i = 0; i < w * h / (SKY * SKY); i++) p.box(dice.nextInt(w), dice.nextInt(h), 1, 1).fill(alpha(STAR, .08 + .5 * Math.pow(dice.nextDouble(), 4)));
     }
 
     public void cover(int index, int x, int y, int w, int h) { chart.cover(index, x * dot, y * dot, w * dot, h * dot); }

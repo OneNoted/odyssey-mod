@@ -44,7 +44,6 @@ public final class Ui {
     private Theme theme;
     private View view;
     private Paint paint;
-    private final Stars sky = new Stars();
     private Node scroller, held, window, trail;
     private int width, height, dot;
     private double pointerX = -1, pointerY = -1, pulled;
@@ -273,7 +272,6 @@ public final class Ui {
         quads.begin();
         root.id = 1;
         draw(root, 0, 0, width / dot + 1, height / dot + 1, false, true);
-        if (clouded()) sky.stars(paint, window, scroller);
         if (held == null) for (Spot spot : spots) if (spot.node.id == (keyboard ? focus : hover) && spot.node.tip != null) tip(spot.node, spot.scrolls);
         reach = scroller == null ? 0 : Math.max(0, scroller.lines - scroller.size[1]);
         if (scroll > reach) glide(reach);

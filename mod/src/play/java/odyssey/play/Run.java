@@ -17,11 +17,9 @@ import net.minecraft.world.level.levelgen.presets.WorldPresets;
 import odyssey.Brand;
 import odyssey.game.Apart;
 import odyssey.game.GuardRun;
-import odyssey.game.HallRun;
 import odyssey.game.Health;
 import odyssey.game.LocalChat;
 import odyssey.game.ReleaseRun;
-import odyssey.game.Stage;
 import odyssey.game.StageScreen;
 import odyssey.platform.Client;
 import odyssey.platform.Gpu;
@@ -57,9 +55,8 @@ public final class Run extends Script implements FabricClientGameTest {
             say("passed");
             return;
         }
-        boolean mapped = STEPS.startsWith("map"), menu = STEPS.matches("homemenu|homeover"), wild = STEPS.startsWith("wild");
-        if (mapped || menu || STEPS.contains("homepages")) odyssey.game.Painter.wanted = () -> true;
-        if (STEPS.startsWith("mapland")) Settings.MAP_LAND.set(false);
+        boolean mapped = STEPS.startsWith("map"), menu = STEPS.equals("homemenu"), wild = STEPS.startsWith("wild");
+        if (mapped || menu) odyssey.game.Wynncraft.wanted = () -> true;
         try (TestSingleplayerContext opened = context.worldBuilder().adjustSettings(state -> {
             if (wild) state.setSeed("mountains");
             state.setWorldType(state.getNormalPresetList().stream().filter(preset -> preset.preset().is(mapped || menu || wild ? WorldPresets.NORMAL : WorldPresets.FLAT)).findFirst().orElseThrow());
@@ -82,62 +79,36 @@ public final class Run extends Script implements FabricClientGameTest {
             case "fallback" -> fallback();
             case "bridge" -> new ChatRun(this).bridge();
             case "bad" -> new ChatRun(this).badDays();
-            case "chatload" -> new ChatRun(this).load();
             case "release" -> ReleaseRun.play(game, this::shot);
-            case "hall" -> new HallRun(game, this::shot).play();
             case "together" -> new Together(this).play();
             case "pages" -> new Pages(this).look();
             case "home" -> new HomeRun(this).play();
-            case "faces" -> new HomeRun(this).faces();
-            case "outside" -> new HomeRun(this).outside();
-            case "homepages" -> new HomeRun(this).everyPage();
             case "homemenu" -> {
                 wynncraft();
                 new HomeRun(this).menu();
-                new MapRun(this, game, input, world).page();
+                new MapRun(this).page();
             }
-            case "homeover" -> {
-                wynncraft();
-                new HomeRun(this).over();
-            }
-            case "questsclip" -> new HomeRun(this).choosing("Quests", "Finish 8 world events", "Boat race", "Fight 100 wars together", "Earn 950M guild XP");
-            case "levelclip" -> new HomeRun(this).choosing("Level", "Level 30", "Level 1", "Level 50", "Level 20");
-            case "homeclip" -> new HomeRun(this).choosing("Home", "Fenn", "Back", "Ostrea", "Marrowhaven");
             case "hud" -> new HudRun(this).play();
             case "hudkeys" -> new HudRun(this).keys();
-            case "hudrest" -> new HudRun(this).rest();
-            case "hudclip" -> new HudRun(this).clip();
             case "sky" -> new SkyRun(this).stills();
             case "sky-real" -> new SkyRun(this).real();
-            case "sky-none" -> new SkyRun(this).none();
-            case "sky-first" -> new SkyRun(this).first();
-            case "sky-level" -> new SkyRun(this).screen();
             case "sky-rules" -> new SkyRun(this).rules();
             case "sky-reload" -> new SkyRun(this).reload();
-            case "sky-slow" -> new SkyRun(this).slow();
-            case "sky-vulkanmod" -> new SkyRun(this).vulkanMod();
             case "wildlevels" -> new SkyRun(this).levels();
             case "rewards" -> new SkyRun(this).rewards();
             case "sidebar" -> new Beside(this).tour();
             case "sideuses" -> new Beside(this).uses();
             case "sidecreative" -> new Beside(this).creative();
-            case "sideclip" -> new Beside(this).clip();
-            case "map" -> new MapRun(this, game, input, world).tour();
-            case "mapfirst" -> new MapRun(this, game, input, world).first();
-            case "mapland" -> new MapRun(this, game, input, world).real();
-            case "mapguard" -> new MapFinal(this, new MapRun(this, game, input, world), game, input, world).guard();
-            case "mapscreens" -> new MapFinal(this, new MapRun(this, game, input, world), game, input, world).screens();
-            case "mappaint" -> new MapFinal(this, new MapRun(this, game, input, world), game, input, world).paint();
-            case "maptwo" -> new MapFinal(this, new MapRun(this, game, input, world), game, input, world).two();
-            case "mapclip" -> new MapRun(this, game, input, world).clip();
-            case "mapspeed" -> new MapRun(this, game, input, world).speed();
+            case "map" -> new MapRun(this).tour();
+            case "mapland" -> new MapRun(this).land();
+            case "mapkeys" -> new MapRun(this).keys();
             default -> throw new IllegalArgumentException(step);
         }
     }
 
     private void scene() {
         command("gamerule advance_time false", "gamerule spawn_mobs false", "time set 6000", "gamemode creative @a");
-        if (STEPS.matches("homemenu|homeover")) return;
+        if (STEPS.equals("homemenu")) return;
         command("fill -24 -61 4 24 -61 40 minecraft:snow_block", "fill -24 -60 30 24 -52 34 minecraft:snow_block", "fill -14 -60 24 -6 -54 28 minecraft:quartz_block", "fill 6 -60 22 12 -56 26 minecraft:white_concrete",
             "fill -24 -61 -40 24 -50 -4 minecraft:blackstone hollow", "fill -12 -60 -24 12 -60 -20 minecraft:lava", "tp @a 0 -59 8 0 0");
         game.waitTicks(40);
