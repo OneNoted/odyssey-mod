@@ -186,6 +186,7 @@ class Release(unittest.TestCase):
         self.assertIn(mod.urllib.parse.urlencode(dict(audience=audience)), oidc.full_url)
         self.assertEqual(post.full_url, f"{audience}/releases/messages/{mod.slug}:{mod.tag}")
         self.assertEqual(json.loads(post.data), dict(content=mod.message))
+        self.assertEqual(post.get_header("User-agent"), mod.slug + "-release")
 
 
 if __name__ == "__main__":
