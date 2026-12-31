@@ -17,7 +17,7 @@ import odyssey.settings.Settings;
 
 final class Fireworks {
     private static final Minecraft MC = Minecraft.getInstance();
-    private static final int SHOTS = 9, EACH = 9, AWAY = 12, SIDE = 7, HIGH = 5;
+    private static final int SHOTS = 13, EACH = 9, AWAY = 12, SIDE = 7, HIGH = 5;
     private static final int[] COLORS = {Brand.MAIN & 0xFFFFFF, Brand.ACCENT & 0xFFFFFF, 0x9270EE, 0xFFFFFF};
     private static final Shape[] SHAPES = {Shape.LARGE_BALL, Shape.STAR, Shape.BURST};
     private static final RandomSource DICE = RandomSource.create();

@@ -181,7 +181,7 @@ Managers can choose **Preview** on the Progression page to try a level, payment,
 
 **Levels** awards XP from new gains and linked members’ Discord chat. The first 600 XP each UTC day count in full and the next 1,200 count at a quarter. Guild XP starts at 50 XP per five million contributed. After fourteen days of guild XP history, the median positive daily contribution replaces five million for new awards and card goals at midnight UTC. Existing awards and levels stay the same. The busier account counts for each raid, war or world event interval.
 
-With Wallet on, each new level pays its number times `level` from `branding.toml`, and every tenth level its number times `milestone`. A level pays once, also after an undo. Every tenth level is announced in guild chat, in game and on Discord.
+With Wallet on, each level pays its number times `level` from `branding.toml`, and every tenth level its number times `milestone`. Levels reached before this existed are paid too. A level pays once, also after an undo. Every tenth level is announced in guild chat, in game and on Discord.
 
 Hall saves the XP rates and reasons from `branding.toml` in `hall.rules`. Restarting with different rates schedules a new version for the next UTC day. Each gain remembers the version in force at observation. The leader recovers pending gains on startup. **Review awards** previews the latest five versions with outstanding awards. Choose a recent event by name or enter a history ID like `h82` or event ID like `e9`. Undo adds opposite entries through the last row shown in the preview. It preserves earned levels and leaves future awards alone.
 
