@@ -85,6 +85,7 @@ class ReplyTest {
         assertEquals(Lines.QUOTE, spans.getFirst().color());
         assertTrue(spans.getFirst().text().contains("At the dock"));
         assertEquals("b", spans.get(1).reply());
+        assertTrue(spans.stream().map(Lines.Span::text).reduce("", String::concat).contains("Unknown: coming"), "someone who left and gave no name");
         var missing = Lines.chat(chat(new Wire.Reply("a", null, null))).getFirst();
         assertNull(missing.reply());
         assertFalse(missing.text().contains("dock"));

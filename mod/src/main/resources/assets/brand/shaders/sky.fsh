@@ -6,47 +6,13 @@
 #define GAS 0
 #define BODY 1
 #define SKY 2
-#define SHARDS 3
-#define DIM 4
-#define LAY 5
+#define DIM 3
+#define LAY 4
+#define CLOUDS 5
+#define SPECKS 6
+#define FALL 7
 
-layout(std140) uniform SkyNow { vec4 Now0; vec4 Now1; };
-layout(std140) uniform SkyLook { vec4 Look0; vec4 Look1; vec4 Look2; vec4 Look3; vec4 Look4; vec4 Look5; vec4 Look6; vec4 Flight[20]; vec4 Middle[20]; uvec4 Cells[106]; };
 layout(location = 0) out vec4 o;
-
-#define T Now0.x
-#define Leave Now0.y
-#define Heat Now0.z
-#define Radius Now0.w
-#define Fade Now1.z
-#define Gone Now1.w
-#define Step Look0.w
-#define N Look1.xy
-#define B Look1.z
-#define Body Look1.w
-#define Done Look2.x
-#define Cover Look2.y
-#define Tier int(Look2.z + .5)
-#define Left Look2.w
-#define A0 Look3.rgb
-#define Shift Look3.w
-#define A1 Look4.rgb
-#define Warm Look5.rgb
-#define Raw Look6.z
-#if PASS == BODY || PASS == SHARDS
-#define R Look6.xy
-#elif PASS == LAY
-#define R vec2(textureSize(World, 0))
-#else
-#define R Look0.xy
-#endif
-#if PASS == LAY
-#define C (Now1.xy * Look6.w)
-#define D (Look0.z * Look6.w)
-#else
-#define C Now1.xy
-#define D Look0.z
-#endif
 
 float h1(vec2 p) { vec3 q = fract(vec3(p.xyx) * .1031); q += dot(q, q.yzx + 33.33); return fract((q.x + q.y) * q.z); }
 vec2 h2(vec2 p) { vec3 q = fract(vec3(p.xyx) * vec3(.1031, .1030, .0973)); q += dot(q, q.yzx + 33.33); return fract((q.xx + q.yz) * q.zy); }
@@ -56,10 +22,6 @@ float fbm(vec2 p) { float s = 0., a = .5; for (int i = 0; i < 5; i++) { s += a *
 float fbm3(vec2 p) { return (vn(p) * .57 + vn(M * p * 2.03 + 7.1) * .29 + vn(p * 4.1 + 3.7) * .14); }
 vec3 lin(vec3 c) { return pow(c, vec3(2.2)); }
 float ease(float t) { t = clamp(t, 0., 1.); return 1. - pow(1. - t, 3.); }
-float spring(float t) { if (t <= 0.) return 0.; float w = 22., z = .5, d = w * sqrt(1. - z * z); return 1. - exp(-z * w * t) * (cos(d * t) + z * w / d * sin(d * t)); }
-
-
-#if PASS == GAS
 float gas(vec2 p, float t) {
   vec2 w = vec2(fbm3(p * 1.3 + vec2(0., t * .02)), fbm3(p * 1.3 + vec2(5.2, 1.3 - t * .017)));
   vec2 q = p + 1.5 * (w - .5);
@@ -68,209 +30,202 @@ float gas(vec2 p, float t) {
   return f * .92 + r * r * r * r * .13;
 }
 
+#if PASS >= CLOUDS
+const int MOST = 14, BARS = 3;
+const float DENSE = .94, FADE = .64, TAIL = .60, LINGER = .24;
+
+layout(std140) uniform Fall { vec4 Look0; vec4 Look1; vec4 Half; vec4 Look3; vec4 Look4; vec4 Calm; vec4 Look6; vec4 Comet[MOST * 3]; vec4 Bar[BARS * 2]; };
+
+#define R Look0.xy
+#define D Look0.z
+#define T Look0.w
+#define C Look1.xy
+#define Come Look1.z
+#define Many int(Look1.w + .5)
+#define A0 Look3.rgb
+#define Bars int(Look3.w + .5)
+#define A1 Look4.rgb
+#define From(c) Comet[(c) * 3].xy
+#define Over(c) Comet[(c) * 3].zw
+#define Tip(c) Comet[(c) * 3 + 1].xy
+#define Born(c) Comet[(c) * 3 + 1].z
+#define Flight(c) Comet[(c) * 3 + 1].w
+#define Force(c) Comet[(c) * 3 + 2].x
+#define Crystal(c) (Comet[(c) * 3 + 2].y > .5)
+#define Step Look4.w
+#define Contrast Look6.x
+
+vec2 way(int c, float u) { return mix(mix(From(c), Over(c), u), mix(Over(c), Tip(c), u), u); }
+float flown(int c) { return pow(clamp(1. + Born(c) / Flight(c), 0., 1.), 1.9); }
+
+#if PASS == CLOUDS
 void main() {
-  vec2 px = vec2(gl_FragCoord.x, floor(R.y / Step) - gl_FragCoord.y) * Step, p = (px - C) / R.y; float t = T;
-  float born = Body > .5 ? t - .95 : t - Done, r = length(p), rb = B * D / R.y, ring = born > 0. ? .62 * (1. - exp(-born * 2.6)) : -1., kick = born > 0. ? exp(-born * 2.4) * (Body > .5 ? 1. : .55) : 0.;
-  vec2 dir = p / max(r, 1e-4), g = p - dir * .055 * kick * exp(-pow((r - ring) / .06, 2.));
-  float edge = (fbm3(vec2(p.x * 1.6, p.y * 3.2) + 2.) - .5) * .22 + (fbm3(p * vec2(4., 9.) + 9.) - .5) * .07, open = ease(t / .8);
-  float floor_ = C.y / R.y + p.y + edge * N.y * 1.05 + (Body > .5 ? .10 : .22) * p.x * p.x, night = 1. - smoothstep(N.x, N.y, floor_ + (N.y + .1) * (1. - open) + (N.y + .15) * Leave); 
-  if (night <= .001) { o = vec4(0.); return; }
-  mat2 rot = mat2(.94, -.34, .34, .94); vec2 q = rot * g * 2.6 + vec2(3.1, 1.7);
-  float f = gas(q, t), lift = f - gas(q + rot * (-dir) * .16, t);
-  float lane = exp(-pow((rot * g).y / .15 + .3 * sin(g.x * 4.5 + .6), 2.)), dust = smoothstep(.44, .72, fbm(rot * g * vec2(4.2, 7.5) + 21.));
-  float body = smoothstep(.36, .80, f) * (.20 + .95 * lane), light = 1. / (1. + pow(r / (Body > .5 ? .135 : .10), 2.));
-  float hot = smoothstep(.55, .98, f) * lane;
+  vec2 px = vec2(gl_FragCoord.x, floor(R.y / Step) - gl_FragCoord.y) * Step, d = px - C, q = vec2(d.x < 0. ? -d.x / Half.x : d.x / Half.y, d.y < 0. ? -d.y / Half.z : d.y / Half.w) / (.55 + .45 * Come);
+  float calm = exp(-pow(length(max(max(Calm.xy - px, px - Calm.zw) + .02 * R.y, 0.)) / (.085 * R.y), 2.));
+  float far = pow(pow(q.x, 3.) + pow(q.y, 2.6), 1. / 2.8); if (far > 1.) { o = vec4(0.); return; }
+  vec2 g = px / R.y; float rough = (fbm3(g * vec2(5., 7.) + vec2(T * .05, 0.)) - .5) * .30 + (fbm3(g * vec2(13., 17.) - T * .04) - .5) * .12, dome = smoothstep(0., FADE, 1. - far - max(rough, -.02) * clamp((1. - far) * 3., 0., 1.)) * Come;
+  dome = max(dome, .88 * calm * Come * smoothstep(1., .66, far));
+  if (dome <= .001) { o = vec4(0.); return; }
+  bool low = C.y > R.y * .5; vec2 bent = vec2(d.x, low ? -d.y : d.y) / R.y + vec2(1.6, .13 - (low ? R.y - Calm.y : Calm.w) / R.y); float shock = 0., lamp = 0.;
+  for (int c = 0; c < Many; c++) {
+    vec2 off = (px - (Born(c) < 0. ? way(c, flown(c)) : Tip(c))) / R.y; float r = length(off);
+    if (Born(c) < 0.) lamp += (Crystal(c) ? .30 : .55) * Force(c) * smoothstep(0., .3, Flight(c) + Born(c)) / (1. + pow(r / .045, 2.));
+    else {
+      float ring = .15 * (1. - exp(-Born(c) * 5.)), kick = exp(-Born(c) * 3.8) * Force(c), edge = exp(-pow((r - ring) / .03, 2.)); if (low) off.y = -off.y;
+      bent -= off / max(r, 1e-4) * .055 * kick * edge; shock += kick * edge; lamp += .10 * Force(c) * exp(-Born(c) * .9) / (1. + pow(r / .045, 2.)) + 1.6 * exp(-Born(c) * 2.8) * Force(c) / (1. + pow(r / (.045 + .05 * exp(-Born(c) * 3.)), 2.));
+    }
+  }
+  float f = gas(bent * 5.2 + 2.7, T * 1.5), lift = f - gas((bent + normalize(bent - vec2(1.7, .06) + 1e-4) * .02) * 5.2 + 2.7, T * 1.5), lane = exp(-pow((bent.y * 5.2 - .75 + .45 * sin(bent.x * 7.)) / .60, 2.)), dust = smoothstep(.46, .74, fbm(bent * vec2(9., 15.) + 21.));
+  vec3 blue = lin(A0), cyan = lin(A1), rose = lin(mix(vec3(.66, .30, .90), A0, .3)), deep = lin(vec3(.040, .048, .125));
+  float body = smoothstep(.34, .80, f) * (.30 + .85 * lane);
+  vec3 neb = deep * (.5 + .9 * f) + mix(blue, rose, smoothstep(.32, .70, fbm3(bent * 8. + 31.)) * .75) * body * .26 + cyan * smoothstep(.55, .95, f) * lane * .22;
+  neb *= 1. - .7 * dust * (.35 + .65 * lane); neb *= .35 + .7 * clamp(1. + lift * 8., 0., 2.4);
+  neb = mix(neb, deep * (.55 + .7 * f) + blue * .022 * body, (.80 + .20 * Contrast) * calm); lamp *= 1. - (.45 + .55 * Contrast) * calm; shock *= 1. - .5 * calm;
+  neb += mix(rose, cyan, .45) * lamp * (.10 + 1.5 * body) + blue * lamp * .14 + mix(rose, cyan, .5) * shock * (.10 + .8 * body);
+  float most = max(neb.r, max(neb.g, neb.b)); o = vec4(sqrt(clamp(neb / max(most, 1.), 0., 1.)), mix(DENSE, 1., Contrast) * smoothstep(0., mix(1., .55, Contrast), dome));
+}
+
+#elif PASS == SPECKS
+void main() {
+  vec2 cell = floor(vec2(gl_FragCoord.x, ceil(R.y / D) - gl_FragCoord.y)), px = (cell + .5) * D; vec3 add = vec3(0.), cyan = lin(A1), rose = lin(mix(vec3(.66, .30, .90), A0, .3));
+  for (int c = 0; c < Many; c++) {
+    float u = Born(c) < 0. ? flown(c) : 1., P = Force(c), old0 = Flight(c) + Born(c);
+    if (Born(c) < .5) for (int i = 0; i < (Crystal(c) ? 7 : int(26. * P)); i++) {
+      float at = (float(i) + h1(vec2(i, 2. + float(c)))) / (Crystal(c) ? 7. : 26.), old = old0 - Flight(c) * pow(at, 1. / 1.9); if (old < .02 || old > .5) continue;
+      vec2 p = way(c, at) + (h2(vec2(i, 5.)) - .5) * vec2(.14, .083) * R.y * old + vec2(0., .176 * R.y) * old * old, k = abs(cell - floor(p / D)); float big = h1(vec2(i, 9.)) > .7 && old < .16 ? 1. : 0.;
+      if (max(k.x, k.y) <= big) add += mix(cyan + .4, rose * 1.6, old / .5) * (1. - old / .5) * 1.5;
+    }
+    if (Born(c) <= 0. || Born(c) > 1.1 || length(px - Tip(c)) > .32 * R.y) continue;
+    for (int i = 0; i < (Crystal(c) ? P > .5 ? 26 : 9 : int(44. * P)); i++) {
+      float turn = 3.1416 * (1.02 + 1.05 * h1(vec2(i, 1. + float(c)))), speed = (.18 + .54 * pow(h1(vec2(i, 3.)), 1.6)) * R.y * (.6 + .4 * P), life = .36 + .6 * h1(vec2(i, 4.)), old = Born(c) - .05 * h1(vec2(i, 8.)); if (old < 0. || old > life) continue;
+      float k = old / life, big = h1(vec2(i, 9.)) > .6 && k < .45 ? 1. : 0.; vec2 p = Tip(c) + vec2(cos(turn), sin(turn) * .8) * speed * (1. - exp(-old * 3.6)) / 3.6 + vec2(0., .36 * R.y) * old * old, m = abs(cell - floor(p / D));
+      if (max(m.x, m.y) <= big) add += mix(vec3(1.4), mix(cyan * 1.5, rose * 1.8, h1(vec2(i, 6.))), smoothstep(.05, .5, k)) * (1. - k * k);
+    }
+  }
+  o = vec4(sqrt(clamp(add * .25, 0., 1.)), 1.);
+}
+
+#else
+uniform sampler2D Gas;
+uniform sampler2D Body;
+
+void main() {
+  vec2 px = vec2(gl_FragCoord.x, R.y - gl_FragCoord.y), cell = floor(px / D); vec4 low = textureLod(Gas, gl_FragCoord.xy / R, 0.); vec3 blue = lin(A0), cyan = lin(A1), rose = lin(mix(vec3(.66, .30, .90), A0, .3)), stars = vec3(0.);
+  if (low.a > .2) for (int l = 0; l < 2; l++) {
+    float cs = l == 0 ? 8. : 17.; vec2 c = floor(cell / cs), hh = h2(c + float(l) * 37.), at = floor(hh * cs), dd = cell - c * cs - at; float m = h1(c + 91. + float(l) * 13.);
+    if (dd == vec2(0.) && m > .45) stars += mix(vec3(1., .88, .78), cyan + .3, hh.y) * pow(m, 4.) * (l == 0 ? .5 : 1.2) * (.65 + .35 * sin(T * (1.5 + 3. * hh.x) + hh.y * 40.));
+  }
+  vec4 sum = vec4(pow(clamp(low.rgb * low.rgb + stars * smoothstep(.25, .75, low.a) * (1. - (.75 + .25 * Contrast) * (1. - smoothstep(0., .03 * R.y, length(max(max(Calm.xy - px, px - Calm.zw), 0.))))), 0., 1.), vec3(1. / 2.2)), 1.) * low.a;
+  vec3 add = texelFetch(Body, ivec2(cell.x, textureSize(Body, 0).y - 1 - int(cell.y)), 0).rgb; add *= add * 4.;
+  for (int c = 0; c < Many; c++) {
+    float born = Born(c), P = Force(c), old = Flight(c) + born; if (old <= 0. || born > 1.4) continue;
+    if (Crystal(c) && born < 0.) { float d = length(px - way(c, flown(c))) / R.y; add += mix(rose, blue, .35) * exp(-d / .013) * .34 * smoothstep(0., .15, old); }
+    if (!Crystal(c) && born < LINGER) {
+      float u = flown(c), tail = min(u, TAIL * smoothstep(0., .35, old / Flight(c))), gone = clamp(born / LINGER, 0., 1.), last = u - tail * (1. - gone), room = .10 * R.y; vec2 lo = min(min(From(c), Over(c)), Tip(c)) - room, hi = max(max(From(c), Over(c)), Tip(c)) + room;
+      if (all(greaterThan(px, lo)) && all(lessThan(px, hi))) {
+        float at = u, best = 1e9; for (int i = 0; i < 9; i++) { float one = mix(last, u, float(i) / 8.); vec2 e = px - way(c, one); float d = dot(e, e); if (d < best) { best = d; at = one; } }
+        vec2 bow = From(c) - 2. * Over(c) + Tip(c), run = Over(c) - From(c); for (int i = 0; i < 3; i++) { vec2 e = way(c, at) - px, v = 2. * (run + bow * at); at = clamp(at - dot(e, v) / max(dot(v, v) + 2. * dot(e, bow), 1.), last, u); }
+        vec2 v = normalize(run + bow * at + 1e-4), n = vec2(-v.y, v.x), e = px - way(c, at); float unit = R.y / 1080., b = clamp((u - at) / max(tail, 1e-3), 0., 1.), beyond = dot(e, v) / unit, wob = (fbm3(vec2(at * 26. - T * 7., 3.)) - .5) * 26. * b;
+        float side = dot(e, n) / unit - wob * .5, wide = mix(10., 2.4, pow(b, .6)) * (.45 + .6 * P), s = pow(1. - b, 1.7) * (1. - gone) * exp(-pow(beyond / 9., 2.)) * smoothstep(0., .06, u - last), grit = .35 + 1.3 * fbm3(vec2(side * .16 + 9., at * 60. - T * 22.));
+        add += (mix(mix(rose, blue, .45), cyan, pow(1. - b, 2.)) * 1.5 + pow(1. - b, 7.) * 1.6) * exp(-pow(side / wide, 2.)) * s * grit * 1.8 + mix(rose, blue, .4) * exp(-pow(side / (wide * 3.2), 2.)) * s * .32;
+      }
+      if (born < 0.) { vec2 e = (px - way(c, u)) / R.y; float d = length(e), tw = .8 + .2 * sin(T * 60.), near = smoothstep(.20, .10, d); add += near * (3. * tw * exp(-d / (.0044 * P)) + cyan * exp(-d / (.016 * P)) + rose * exp(-d / (.036 * P)) * .3) * smoothstep(0., .12, old) + near * (exp(-abs(e.y) / .0011) * exp(-abs(e.x) / (.02 * P)) + exp(-abs(e.x) / .0011) * exp(-abs(e.y) / (.015 * P))) * vec3(.9, .95, 1.) * tw; }
+    }
+    if (born > 0.) {
+      vec2 off = (px - Tip(c)) / R.y; float r = length(off), near = smoothstep(.29, .05, r), held = max(born - .035, 0.), flash = exp(-held * 10.) * P, slow = exp(-held * 5.) * P, ring = .15 * (1. - exp(-born * 5.));
+      add += near * (exp(-r / .014) * 4.2 * flash + cyan * exp(-r / .038) * 1.7 * flash + mix(blue, rose, .5) * exp(-r / .062) * slow * .9);
+      add += near * (exp(-abs(off.y) / .0014) * exp(-abs(off.x) / (.022 + .13 * slow)) * 2.4 + exp(-abs(off.x) / .0013) * exp(-abs(off.y) / (.014 + .04 * slow)) * 1.5) * mix(cyan, vec3(1.), .6) * slow;
+      add += near * mix(cyan, vec3(1.), .5) * exp(-pow((r - ring) / .0026, 2.)) * exp(-born * 5.4) * P * step(.5, P) * 1.2;
+    }
+  }
+  for (int i = 0; i < Bars; i++) {
+    vec4 bar = Bar[i * 2], run = Bar[i * 2 + 1]; float seen = Bar[i * 2 + 1].w, born = run.z, done = step(.999, run.y); if (abs(px.y - (bar.y + bar.w) * .5) > .06 * R.y) continue;
+    vec2 a = floor(bar.xy / D + .5), b = floor(bar.zw / D + .5); bool in_ = all(greaterThanEqual(cell, a)) && all(lessThan(cell, b));
+    float grown = born > 0. ? 1. - exp(-born * 8.) * cos(born * 13.) : 0., share = clamp(mix(run.x, run.y, grown), 0., 1.), edge = a.x + share * (b.x - a.x), over_ = max(max(a.x - cell.x, cell.x - b.x + 1.), max(a.y - cell.y, cell.y - b.y + 1.)), hot = born > 0. ? exp(-born * 5.) : 0.;
+    if (over_ == 1.) sum = mix(sum, vec4(mix(vec3(.012, .016, .05), vec3(.55, .62, 1.), hot * .8), 1.), .8 * seen);
+    if (in_) {
+      float v = (cell.x - a.x + .5) / (b.x - a.x); vec3 fill = mix(mix(blue * .9, rose, .35), cyan, pow(clamp(v / max(share, .01), 0., 1.), 2.2)); fill = mix(fill, vec3(1.), clamp((cell.y == a.y ? .30 : 0.) + .85 * hot * smoothstep(run.x - .04, run.y, v), 0., 1.));
+      fill = mix(fill, vec3(1.), .8 * done * (born > 0. ? exp(-pow((v - (born - .25) * 1.6) / .10, 2.)) : 0.)); sum = mix(sum, vec4(pow(clamp(mix(lin(vec3(.13, .16, .34)), fill, step(cell.x + .5, edge)), 0., 1.), vec3(1. / 2.2)), 1.), seen);
+    }
+    float mid = (bar.y + bar.w) * .5; add += cyan * exp(-length((px - vec2(edge * D, mid)) / vec2(1.3, 1.)) / R.y / .007) * (.40 + 1.3 * hot) * seen * step(.001, share) + mix(blue, rose, .3 + .3 * done) * exp(-abs(px.y - mid) / R.y / .007) * smoothstep(bar.x - 8., bar.x + 20., px.x) * step(px.x, edge * D) * (.22 + .25 * done * step(0., born)) * seen;
+  }
+  float amount = max(add.r, max(add.g, add.b)); vec3 glow = pow(clamp(add / (1. + max(0., amount - .85) * .75), 0., 1.), vec3(1. / 2.2)); float ga = clamp(max(glow.r, max(glow.g, glow.b)) * 1.05 - .05, 0., 1.);
+  sum.rgb = sum.rgb * (1. - ga * .75) + glow * ga * .95; sum.a = max(sum.a, ga * ga * ga * .92); o = vec4(min(sum.rgb + (h1(gl_FragCoord.xy + fract(T) * 61.) - .5) / 255. * sum.a, vec3(1.)), sum.a);
+}
+#endif
+#else
+const vec2 EDGE = vec2(.57, .80), CURVE = vec2(2.3, 2.1);
+const float DENSE = .92, FADE = .60;
+
+layout(std140) uniform SkyNow { vec4 Now0; vec4 Now1; };
+layout(std140) uniform SkyLook { vec4 Look0; vec4 Look1; vec4 Look2; vec4 Look3; vec4 Look4; };
+
+#define T Now0.x
+#define Leave Now0.y
+#define Fade Now0.z
+#define Scale Now0.w
+#define C Now1.xy
+#define R Look0.xy
+#define D Look0.z
+#define Step Look0.w
+#define Tier int(Look1.x + .5)
+#define Left Look1.y
+#define Done Look1.z
+#define Size ivec2(Look2.xy)
+#define Shrink Look2.z
+#define Lift Look2.w
+#define A0 Look3.rgb
+#define A1 Look4.rgb
+
+#if PASS == GAS
+void main() {
+  vec2 px = vec2(gl_FragCoord.x, floor(R.y / Step) - gl_FragCoord.y) * Step, p = (px - C) / R.y; float t = T, born = t - Done, open = ease(t / .8), come = open * (1. - Leave);
+  vec2 q = vec2(abs(px.x / R.x - .5) / (EDGE.x * (.72 + .28 * come)), px.y / R.y / EDGE.y + 1. - come); float far = pow(pow(q.x, CURVE.x) + pow(q.y, CURVE.y), 1. / CURVE.x);
+  float rough = (fbm3(vec2(p.x * 2.2 + 4., p.y * 3. - t * .02)) - .5) * .26 + (fbm3(vec2(p.x * 6. - t * .02, p.y * 8.)) - .5) * .10, dome = smoothstep(0., FADE, 1. - far - rough * clamp((1. - far) * 3., 0., 1.) * smoothstep(-.1, .5, q.y + q.x));
+  if (dome <= .001) { o = vec4(0.); return; }
+  float r = length(p), ring = born > 0. ? .62 * (1. - exp(-born * 2.6)) : -1., kick = born > 0. ? exp(-born * 2.4)  : 0.; vec2 dir = p / max(r, 1e-4), g = p - dir * .055 * kick * exp(-pow((r - ring) / .06, 2.));
+  mat2 rot = mat2(.94, -.34, .34, .94); vec2 at = rot * g * 2.6 + vec2(3.1, 1.7);
+  float f = gas(at, t), lift = f - gas(at + rot * (-dir) * .16, t), lane = exp(-pow((rot * g).y / .15 + .3 * sin(g.x * 4.5 + .6), 2.)), dust = smoothstep(.44, .72, fbm(rot * g * vec2(4.2, 7.5) + 21.));
+  float body = smoothstep(.36, .80, f) * (.20 + .95 * lane), light = 1. / (1. + pow(r / .135, 2.)), hot = smoothstep(.55, .98, f) * lane;
   vec3 deep = lin(mix(vec3(.030, .040, .150), A0, .09)), blue = lin(A0), cyan = lin(A1), rose = lin(mix(vec3(.62, .30, .86), A0, .35));
   vec3 neb = deep * (.35 + .9 * f) + mix(blue, rose, smoothstep(.35, .75, fbm3(g * 4. + 31.)) * .55) * body * .40 + cyan * hot * .42;
   neb *= 1. - .78 * dust * (.35 + .65 * lane); neb *= .30 + .72 * clamp(1. + lift * 9., 0., 2.6); neb *= .40 + 2.1 * light;
-  vec3 gold = lin(Warm); if (Body < .5) neb *= .62; float glow = Heat / (1. + pow(r / .15, 2.)); neb = mix(neb, gold * dot(neb, vec3(.5, .9, .5)) * 1.5, min(1., glow * 1.6)) + gold * glow * (body * .55 + .05 * f) * clamp(.4 + lift * 7., 0., 2.); if (Body < .5) { cyan = gold; blue = gold * .5; }
+  neb *= 1.15 * (1. - .62 * smoothstep(0., .6, born) * (1. - smoothstep(0., .5, Leave)) * exp(-pow(r / .21, 2.)));
   neb += (cyan * exp(-pow((r - ring) / .010, 2.)) * .7 + blue * exp(-pow((r - ring) / .06, 2.)) * .5) * kick * (.35 + 1.1 * body);
-
-  o = vec4(sqrt(clamp(neb, 0., 1.)), night);
+  float most = max(neb.r, max(neb.g, neb.b)); if (most > .45) neb = mix(neb / most, vec3(.74, .81, 1.), .62 * (1. - exp((.45 - most) * .42))) * (1. - .55 * exp((.45 - most) / .55));
+  o = vec4(sqrt(clamp(mix(neb, lin(mix(vec3(.13, .20, .56), A0, .25)), .55 * (1. - dome)), 0., 1.)), DENSE * dome);
 }
+
 #elif PASS == BODY
-vec3 moon(vec2 p, float t, out float cover) {
-  float d2 = dot(p, p); cover = step(d2, 1.); if (d2 > 1.) return vec3(0.);
-  float z = sqrt(1. - d2); vec3 n = vec3(p, z); float spin = t * .05, cs = cos(spin), sn = sin(spin);
-  vec3 s = vec3(n.x * cs + n.z * sn, n.y, -n.x * sn + n.z * cs), bump = vec3(0.); float al = 1.;
-  for (int i = 0; i < 34; i++) {
-    float fi = float(i), a = fi * 2.39996 + .5 * h1(vec2(fi, 9.)), y = 1. - 2. * (fi + .5) / 34.; vec3 c = vec3(sqrt(1. - y * y) * cos(a), y, sqrt(1. - y * y) * sin(a));
-    float r = .06 + .19 * pow(h1(vec2(fi, 7.)), 2.6), k = length(s - c) / r;
-    if (k < 1.4) { vec3 dir = normalize(s - c + 1e-4); float big = smoothstep(.05, .16, r); bump += dir * (.95 * smoothstep(.25, .85, k) * (1. - smoothstep(.85, 1., k)) - .30 * smoothstep(.95, 1.05, k) * (1. - smoothstep(1.05, 1.4, k))) * (.7 + .1 * big); al *= 1. - .30 * smoothstep(1., .55, k); }
-  }
-  vec3 b = vec3(bump.x * cs - bump.z * sn, bump.y, bump.x * sn + bump.z * cs);
-  float maria = smoothstep(.46, .62, fbm3(s.xy * 2.1 + s.z * 1.3 + 4.));
-  vec3 nn = normalize(n + b), L = normalize(vec3(-.62, -.55, .56));
-  float lit = clamp(dot(nn, L) * 1.25 + .04, 0., 1.) * al * (1. - .24 * maria) ;
-  float q = floor(lit * 11. + .5) / 11., rim = pow(1. - z, 3.);
-  vec3 dark = lin(mix(vec3(.030, .045, .11), A0, .07)), mid = lin(mix(vec3(.30, .42, .68), A0, .14)), hi = lin(mix(vec3(.96, .985, 1.), A1, .10));
-  vec3 c = mix(dark, mid, smoothstep(0., .55, q)); c = mix(c, hi, smoothstep(.42, .95, q));
-  return c + lin(A0) * rim * .30 * smoothstep(.1, -.6, dot(n, L)) + lin(A1) * rim * .35 * smoothstep(.0, .7, dot(n, L));
-}
+uniform sampler2D Peaks;
+const vec2 CELL = vec2(144., 96.);
 
-float steps(float v, float n) { float g = floor(sqrt(clamp(v, 0., 1.)) * n + .5) / n; return g * g; }
-vec3 tone(vec3 c, float k) { return lin(mix(c, A0, k)); }
-
-vec4 comet(vec2 p, float t) {
-  vec2 o = p - vec2(0., .44); float u = -o.y, r = length(o), down = max(u, 0.); vec3 blue = lin(A0), cyan = lin(A1), warm = vec3(1., .92, .80); o.x += .05 * down * sin(u * 3.2 - t * 1.6); float v = abs(o.x);
-  float tail = smoothstep(1.62, .35, u), wide = .33 * sqrt(max(u + .31, 0.) * 1.05) + .02, k = v / wide;
-  float a = vn(vec2(o.x / wide * 3.1 + 30., u * 1.5 - t * 1.5)), b = vn(vec2(o.x / wide * 7. + 11., u * 2.6 - t * 2.4)), st = a * .6 + b * .4, body = exp(-pow(k, 2.6) * 1.1) * step(-.31, u);
-  float dust = body * tail * mix(1.05, .18 + 1.35 * smoothstep(.30, .72, st), smoothstep(.0, .45, down)) * mix(1.25, .75, smoothstep(0., 1.1, down)), core = exp(-pow(v / (.050 + .05 * down), 2.)) * exp(-down * 1.5) * step(0., u) * 1.1 * tail * tail, shell = exp(-pow((k - .98) / .16, 2.)) * smoothstep(1.0, -.1, u) * step(-.30, u) * .75;
-  vec3 c = mix(blue, mix(blue, cyan, .85), clamp(dust * 1.1 - .15, 0., 1.)) * steps(dust * .78, 13.) * 1.25 + mix(cyan, warm, .35) * steps(core * .8, 9.) * 1.1 + cyan * steps(shell * .8, 8.) * .75 + mix(cyan, vec3(1.), .5) * exp(-r / .10) * 1.2 + blue * exp(-r / .24) * .50;
-  float nr = r / .205 + (vn(o * 23. + 2.) - .5) * .26; if (nr < 1.) { float l = clamp(dot(normalize(vec3(o / .205, sqrt(max(.02, 1. - nr * nr)))), normalize(vec3(-.40, .30, .72))), 0., 1.); return vec4(mix(tone(vec3(.30, .42, .70), .15), vec3(1.), steps(.05 + l * 1.05, 6.)), 1.); }
-  vec2 g = vec2(o.x / wide, u); vec2 cell = floor(vec2(g.x * 3., u * 5. - t * 1.3)), hh = h2(cell + 7.); if (h1(cell + 41.) > .70 && u > .25 && u < 1.5) { vec2 at = vec2((cell.x + .2 + .6 * hh.x) / 3. * wide * 1.25, (cell.y + hh.y + t * 1.3) / 5.); c += mix(cyan, vec3(1.), .5) * step(length(vec2(o.x, u) - at), .020) * tail * .9; }
-  return vec4(c, clamp(dust * .45 + exp(-r / .16) * .5, 0., .85));
-}
-
-vec4 forge(vec2 p, float t) {
-  vec3 blue = lin(A0), cyan = lin(A1), low = tone(vec3(.05, .065, .125), .08), mid = tone(vec3(.27, .32, .46), .10), high = tone(vec3(.74, .80, .94), .08), L = normalize(vec3(-.46, -.62, .62)); float R0 = .72, d = length(p) / R0; vec4 rock = vec4(0.); float front = 0.;
-  if (abs(p.y) < .50) for (int i = 0; i < 26; i++) {
-    float fi = float(i), a = fi * 2.39996 + t * .24, rad = 1.12 + .42 * h1(vec2(fi, 5.)); vec2 c = vec2(cos(a) * rad, sin(a) * rad * .27 + (h1(vec2(fi, 8.)) - .5) * .06), v = (p - c) / (.030 + .058 * pow(h1(vec2(fi, 2.)), 2.)); if (dot(v, v) > 2.2) continue;
-    float k = length(v) * (.78 + .44 * vn(v * 1.5 + fi * 9.)); if (k < 1.) { float l = clamp(dot(normalize(vec3(v, sqrt(1. - k * k))), L) * 1.15 + .05, 0., 1.); l = steps(l, 5.); rock = vec4(mix(mix(low, mid, smoothstep(0., .5, l)), high, smoothstep(.45, 1., l)) + blue * .30 * clamp(dot(normalize(v), -normalize(c)), 0., 1.), 1.); front = step(0., sin(a)); }
-  }
-  if (rock.a > 0. && (front > 0. || d > 1.)) return rock;
-  if (d < 1.) {
-    float z = sqrt(1. - d * d), sp = t * .07, f1 = 9., f2 = 9., id = 0.; vec3 n = vec3(p / R0, z), s = vec3(n.x * cos(sp) + n.z * sin(sp), n.y, n.z * cos(sp) - n.x * sin(sp)); s += (vec3(vn(s.xy * 5.), vn(s.yz * 5. + 9.), vn(s.zx * 5. + 4.)) - .5) * .20;
-    for (int i = 0; i < 22; i++) { float fi = float(i), a = fi * 2.39996 + h1(vec2(fi, 3.)) * .9, y = 1. - 2. * (fi + .5) / 22.; vec3 c = vec3(sqrt(1. - y * y) * cos(a), y, sqrt(1. - y * y) * sin(a)); float k = length(s - c); if (k < f1) { f2 = f1; f1 = k; id = fi; } else if (k < f2) f2 = k; }
-    float e = f2 - f1, crack = 1. - smoothstep(.045, .115, e), heat = .55 + .65 * vn(s.xy * 3.2 + vec2(t * .35, s.z * 2.)), lit = clamp(dot(n, L) * 1.12 + .03, 0., 1.) * (.78 + .34 * h1(vec2(id, 6.))) * (.80 + .36 * vn(s.xy * 9. + s.z * 6.)); lit = steps(lit, 9.);
-    vec3 c = mix(mix(low, mid, smoothstep(0., .5, lit)), high, smoothstep(.45, 1., lit)) * (1. - .35 * smoothstep(.20, .11, e)) + blue * exp(-e / .11) * .42 * heat;
-    c = mix(c, mix(mix(blue, cyan, .55), vec3(1.), smoothstep(.45, 1., crack * heat)) * (.7 + .5 * heat), steps(crack, 4.)); return vec4(c + cyan * pow(1. - z, 4.) * .28, 1.);
-  }
-  float h = exp(-(d - 1.) / .20) * .50; return vec4(mix(blue, cyan, .35) * h, h * .3);
-}
-
-vec4 eclipse(vec2 p, float t) {
-  float d = length(p), R0 = .66, an = atan(p.y, p.x); vec2 e = p / max(d, 1e-3); vec3 blue = lin(A0), cyan = lin(A1);
-  float k = d / R0; if (k < 1.) { float z = sqrt(1. - k * k), rl = pow(1. - z, 5.) * .20; return vec4(tone(vec3(.012, .014, .035), .02) + blue * steps(rl, 5.) * .8, 1.); }
-  float h = k - 1.; vec2 a = e * 3.1 + vec2(7.), b = e * 8.5 + vec2(3.), w = e * 19.; float slow = t * .10;
-  float ray = vn(a + slow * .5) * .50 + vn(b - vec2(h * .8 - slow, h * .5)) * .32 + vn(w + vec2(h * 1.6 - slow * 2., 5.)) * .18, reach = .30 + 1.15 * smoothstep(.34, .72, vn(e * 1.7 + 21.));
-  float corona = exp(-h / (.22 * reach + .08)) * (.35 + 1.5 * smoothstep(.30, .78, ray)), fila = pow(smoothstep(.45, .85, vn(e * 27. + vec2(h * 2.4, -slow))), 2.) * exp(-h / (.40 * reach + .05)) * .55, inner = exp(-h / .035) * 1.5;
-  float pr = 0.; for (int i = 0; i < 3; i++) { float q = 1.1 + float(i) * 2.25; vec2 c = vec2(cos(q), sin(q)) * R0 * 1.02; float m = length(p - c) / (.085 + .02 * float(i)); pr += exp(-pow((m - .8) / .24, 2.)); }
-  vec2 g = p - normalize(vec2(.62, -.70)) * R0 * 1.01; float gr = length(g), gem = exp(-gr / .05) * 3. + exp(-gr / .16) * .34 + exp(-abs(g.y) / .013) * exp(-abs(g.x) / .24) * .8 + exp(-abs(g.x) / .013) * exp(-abs(g.y) / .18) * .6;
-  vec3 c = mix(blue, cyan, smoothstep(.1, .9, corona)) * steps(corona * .62, 15.) * 1.8 + cyan * steps(fila, 8.) + mix(cyan, vec3(1.), .75) * steps(inner * .66, 9.) * 1.5 + mix(vec3(1., .32, .44), blue, .25) * steps(pr * .8, 6.) * .9 + mix(cyan, vec3(1.), .8) * gem;
-  float fade = smoothstep(2.3, 1.5, d); return vec4(c * fade, clamp(corona * .55 + inner, 0., .9) * fade);
-}
-
-vec4 singularity(vec2 p, float t) {
-  mat2 M2 = mat2(.966, .259, -.259, .966); vec2 q = M2 * p; float d = length(q), rs = .45, beam = 1.12; vec3 blue = lin(A0), cyan = lin(A1), violet = lin(mix(vec3(.58, .26, .98), A0, .3)), hot = vec3(1., .94, .84);
-  vec2 g = vec2(q.x, q.y / .185); float r = length(g), th = atan(g.y, g.x); vec2 turn = vec2(cos(th + t * .55), sin(th + t * .55));
-  float lines = .55 * vn(vec2(r * 24., 3.)) + .45 * vn(vec2(r * 9., 11.)), clump = vn(turn * r * 3.2 + 5.) * .6 + vn(turn * r * 7. + 19.) * .4, disk = smoothstep(.56, .68, r) * exp(-(r - .64) / .50) * smoothstep(1.85, 1.30, r) * (.32 + lines) * (.72 + .52 * clump) * beam * 2.3;
-  float up = smoothstep(.30, -.30, q.y), wide = mix(.055, .15, up), arc = smoothstep(rs + .015, rs + .06, d) * exp(-pow(max(0., d - rs - .06) / wide, 1.5)) * (.70 + .45 * vn(vec2(d * 26., 7.))) * (.82 + .30 * vn(vec2(abs(atan(q.x, -q.y)) * 2.4 - t * .4, d * 5.))) * beam * mix(.55, 1.45, up);
-  float ring = exp(-pow((d - rs - .010) / .016, 2.)) * (.75 + .35 * beam), hole = 1. - smoothstep(rs - .012, rs + .012, d), front = smoothstep(-.012, .022, q.y);
-  vec3 fire = mix(mix(violet, blue, smoothstep(1.7, 1.15, r)), mix(cyan, hot, smoothstep(.98, .68, r)), smoothstep(1.25, .80, r)) * steps(disk * .55, 15.) * 1.9;
-  vec3 bent = mix(mix(blue, cyan, smoothstep(.05, .5, arc)), hot, smoothstep(.45, 1.1, arc)) * steps(arc * .62, 13.) * 1.7, c = fire * mix(1., front * smoothstep(1.20, .85, r), hole) + (bent + mix(cyan, vec3(1.), .75) * ring) * (1. - clamp(disk * front, 0., .9)) * (1. - hole);
-  c += blue * exp(-max(0., d - rs) / .30) * .13 * (1. - hole);
-  float fade = smoothstep(2.1, 1.45, length(p)); return vec4(c * fade, clamp(max(hole, disk * .75 + arc * .7 + ring), 0., 1.) * fade);
-}
-
-vec4 pulsar(vec2 p, float t) {
-  vec3 S = normalize(vec3(0., -1., .24)), U = normalize(cross(S, vec3(0., 0., 1.))), V = cross(S, U), ax = normalize(S + .11 * (cos(t * 1.15) * U + sin(t * 1.15) * V)); vec3 blue = lin(A0), cyan = lin(A1), violet = lin(mix(vec3(.60, .28, 1.), A0, .28));
-  float r = length(p), L = length(ax.xy), rs = .17; vec2 A = ax.xy / L; float u = dot(p, A), v = dot(p, vec2(-A.y, A.x)), au = abs(u), face = 1.05;
-  float w = .030 + .125 * au, thin = .014 + .034 * au, flow = .62 + .62 * vn(vec2(au * 5. - t * 4.5, v / w * 1.6)), beam = (exp(-pow(v / w, 2.)) * .75 * flow + exp(-pow(v / thin, 2.)) * 1.1) * smoothstep(1.32, .42, au) * smoothstep(.10, .24, au) * face * 1.1;
-  float s2 = v * v / max(r * r, 1e-4), sc = 2. * abs(u * v) / max(r * r, 1e-4), loop_ = 0.; float line = Raw > .5 ? .017 : .011; for (int k = 0; k < (Raw > .5 ? 4 : 2); k++) { float fk = float(k), R0 = Raw > .5 ? .46 + .29 * fk : .62 + .52 * fk, off = abs(r - R0 * s2) / sqrt(1. + R0 * R0 * sc * sc), move = pow(.5 + .5 * cos(atan(u, abs(v)) * 5. - t * 2.6 + fk * 2.1), 5.); loop_ += exp(-pow(off / line, 2.)) * (.30 + 1.1 * move) * (1. - .17 * fk); } loop_ *= smoothstep(rs, rs + .10, r);
-  vec2 S2 = normalize(S.xy), g = vec2(dot(p, vec2(-S2.y, S2.x)), dot(p, S2) / .30); float rr = length(g), wind = 0.; for (int k = 0; k < 3; k++) { float e = fract(t * .20 + float(k) / 3.); wind += exp(-pow((rr - .34 - 1.25 * e) / (.030 + .05 * e), 2.)) * (1. - e) * smoothstep(0., .15, e); }
-  float gasp = exp(-pow((rr - .82) / .34, 2.)) * smoothstep(.34, .80, fbm(vec2(abs(g.x), g.y) * 2.6 + vec2(4. - t * .10, 4.))) * .55, hid = 1. - step(r, rs);
-  vec3 c = violet * steps(gasp, 9.) * (Raw > .5 ? .8 : .35) + mix(violet, cyan, .45) * steps(wind * .8, 8.) * .85 + mix(blue, cyan, .55) * steps(loop_ * .7, 9.) * .95 + mix(mix(blue, cyan, .7), vec3(1.), smoothstep(.55, 1.5, beam)) * steps(beam * .6, Raw > .5 ? 14. : 90.) * 1.7;
-  float flash = pow(abs(ax.z), 3.); c += (mix(cyan, vec3(1.), .6) * exp(-max(0., r - rs) / .055) * 1.1 + (Raw > .5 ? mix(cyan, vec3(1.), .6) : blue * .8) * exp(-max(0., r - rs) / .20) * (.34 + .5 * flash)) * hid;
-  if (r < rs) { float z = sqrt(1. - r * r / (rs * rs)), cell = vn(p * 34. + vec2(t * 1.4, 0.)); c = mix(mix(cyan, vec3(1.), .35), vec3(1.), steps(z * 1.05 + (cell - .5) * .35, 5.)); return vec4(c, 1.); }
-  float fade = smoothstep(2.15, 1.35, r); return vec4(c * fade, clamp(gasp * .4 + wind * .3 + loop_ * .4 + beam * .7 + exp(-(r - rs) / .06), 0., .95) * fade);
-}
-
-vec4 celestial(int tier, vec2 p, float t) {
-  if (tier == 0) return comet(p, t); if (tier == 1) return forge(p, t); if (tier == 3) return eclipse(p, t); if (tier == 4) return pulsar(p, t); if (tier == 5) return singularity(p, t);
-  float cover; vec3 m = moon(p, t, cover); if (cover > .5) return vec4(m, 1.); float h = exp(-(length(p) - 1.) / .16) * .42; return vec4(mix(lin(A0), lin(A1), .45) * h, 0.);
+vec4 peak(vec2 p) {
+  vec2 at = floor(p / Scale + CELL * .5); if (any(lessThan(at, vec2(0.))) || any(greaterThanEqual(at, CELL))) return vec4(0.); vec3 s = texelFetch(Peaks, ivec2(at) + ivec2(CELL) * ivec2(Tier % 3, Tier / 3), 0).rgb;
+  float cover = floor(clamp(s.g + (fbm3(at / vec2(17., 7.) + vec2(T * .22, 0.)) - .5) * 2.2 * s.g * (1. - s.g), 0., 1.) * 9. + .5) / 9.;
+  vec3 dark = mix(vec3(.030, .045, .11), A0, .07), mid = mix(vec3(.30, .42, .68), A0, .14), high = mix(vec3(.96, .985, 1.), A1, .10), c = pow(mix(mix(lin(dark), lin(mid), smoothstep(0., .55, s.r)), lin(high), smoothstep(.42, .95, s.r)), vec3(1. / 2.2));
+  c = mix(mix(vec3(.22, .29, .62), A0, .3), c, smoothstep(0., .9, cover)); return vec4(c * cover + mix(A0, A1, .45) * s.b * .42 * (1. - cover), max(cover, s.b * .42));
 }
 
 void main() {
-  vec2 f = floor(vec2(gl_FragCoord.x - Left, Raw > .5 ? R.y - gl_FragCoord.y : gl_FragCoord.y)); vec4 s = vec4(0.); float solid = 0.; if (min(f.x, f.y) < 0. || max(f.x, f.y) >= R.x) discard;
-  for (int i = 0; i < 4; i++) { vec4 one = celestial(Tier, (f + (Tier == 2 ? vec2(.5) : vec2(i & 1, i >> 1) * .5 + .25) - R * .5) / Radius, T); s += .25 * one; solid += .25 * step(.99, one.a); if (Tier == 2) { s = one; solid = step(.99, one.a); break; } }
-  if (Raw < .5) { float out_ = length(f + .5 - R * .5) / (R.x * .5), near = smoothstep(1., min(.75, Radius / (R.x * .5)), out_), faint = max(0., 1. - .035 * out_ * out_ / max(max(s.r, max(s.g, s.b)), 1e-4)); s *= near * near * mix(faint * faint * faint, 1., solid); }
-  vec3 c = min(s.rgb, 1.); if (Raw > .5) { o = vec4(sqrt(max(c, 0.)), clamp(s.a, 0., 1.)); return; }
-  vec3 v = pow(max(c, 0.), vec3(1. / 2.2)); float a = max(solid, max(v.r, max(v.g, v.b))); o = vec4(v / max(a, 1e-4), a);
+  vec2 f = floor(vec2(gl_FragCoord.x - Left, Shrink > 0. ? float(Size.y) - gl_FragCoord.y : gl_FragCoord.y)); if (any(lessThan(f, vec2(0.))) || any(greaterThanEqual(f, vec2(Size)))) discard;
+  int many = Scale < 1. ? 4 : 1; vec4 s = vec4(0.); for (int i = 0; i < many * many; i++) s += peak(f + (vec2(i % many, i / many) + .5) / float(many) - vec2(Size) * .5 + vec2(0., Lift * Scale)); s /= float(many * many);
+  o = Shrink > 0. ? s : vec4(s.rgb / max(s.a, 1e-4), s.a);
 }
 
-#elif PASS == SHARDS
-const vec3 INK[4] = vec3[4](vec3(1.), vec3(.8627, .7961, 1.), vec3(.6471, .5216, 1.), vec3(.4510, .3137, .9333));
-
-int cell(ivec2 at) {
-  if (min(at.x, at.y) < 0 || max(at.x, at.y) > 40) return 0;
-  int i = at.y * 41 + at.x;
-  return int((Cells[i >> 4][(i >> 2) & 3] >> uint((i & 3) * 8)) & 255u);
-}
-bool landed(int cell) { return cell > 0 && T >= Flight[(cell & 31) - 1].x + .46; }
-void over(inout vec4 under, vec3 ink, float a) { under = vec4(ink * a, a) + under * (1. - a); }
-
-void main() {
-  vec2 dot_ = floor(vec2(gl_FragCoord.x, R.y - gl_FragCoord.y)) - floor(R * .5);
-  ivec2 at = ivec2(dot_) + 20; int here = cell(at); float t = T, since = t - Done; vec4 c = vec4(0.);
-  if (here == 0 && (landed(cell(at + ivec2(1, 0))) || landed(cell(at - ivec2(1, 0))) || landed(cell(at + ivec2(0, 1))) || landed(cell(at - ivec2(0, 1))) || landed(cell(at - ivec2(1, 1))))) over(c, vec3(.0275, .0431, .1216), 1.);
-  for (int i = 0; i < 20 && since < 0.; i++) {
-    vec4 f = Flight[i]; vec2 mid = Middle[i].xy - 20.; float now = (t - f.x) / .46; if (now < 0. || now >= 1.) continue;
-    for (int k = 6; k >= 0; k--) {
-      float u = clamp((t - float(k) * .014 - f.x) / .46, 0., 1.); if (k > 0 && u <= 0.) continue;
-      float far = 1. - u * u * u * .35 - u * .65, turn = f.w * far, cs = cos(turn), sn = sin(turn);
-      vec2 q = dot_ - floor(vec2(f.y * far, (f.z - 26. * sin(u * 3.14159265)) * far) + .5) - mid; if (dot(q, q) > 150.) continue;
-      int found = cell(ivec2(floor(vec2(q.x * cs + q.y * sn, q.y * cs - q.x * sn) + mid + 20.5))); if ((found & 31) != i + 1) continue;
-      vec3 ink = INK[found >> 5]; if (k > 0) { over(c, ink, .30 * (1. - float(k) / 7.)); continue; }
-      float lit = pow(.5 + .5 * cos(turn * 2. + float(found >> 5) * 1.571), 2.); over(c, mix(ink, vec3(1.), max(lit, smoothstep(.55, .95, u))), clamp(u * 6., 0., 1.));
-    }
-  }
-  if (landed(here)) {
-    over(c, INK[here >> 5], 1.); over(c, vec3(1.), max(exp(-(t - Flight[(here & 31) - 1].x - .46) * 9.), since >= 0. ? exp(-since * 6.) : 0.));
-    if (since > .9 && abs(float(at.x + at.y) / 82. - mod((since - .9) * .8, 2.2)) < .03) over(c, vec3(1.), .9);
-  }
-  for (int i = 0; i < 18 && since > 0. && since < .7; i++) {
-    float u = since / (.4 + .3 * Middle[i].z), a = float(i) * 2.39996, r = 16. + (22. + 26. * Middle[i].w) * ease(u);
-    if (u < 1. && dot_ == floor(vec2(cos(a) * r * 1.2, sin(a) * r) + vec2(-Shift, .5))) over(c, INK[i % 3], 1. - u);
-  }
-  o = c * (1. - Gone);
-}
-
-#else
-#if PASS == DIM
+#elif PASS == LAY
 uniform sampler2D Gas;
-uniform sampler2D BodyTex;
-#define CLEAR 1.
+
+void main() { o = textureLod(Gas, gl_FragCoord.xy / (R * Shrink), 0.); }
+
 #else
-#define CLEAR open_sky()
-uniform sampler2D World;
-uniform sampler2D Depth;
 uniform sampler2D Gas;
-uniform sampler2D BodyTex;
-#ifdef MODERN
-uniform sampler2D Clouds;
-float open_sky() { ivec2 at = ivec2(gl_FragCoord.xy); float d = texelFetch(Depth, at, 0).r; return max(Cover, max(step(d, 1e-6), step(abs(d - texelFetch(Clouds, at, 0).r), 1e-7))); }
-#else
-float open_sky() { return max(Cover, step(1. - texelFetch(Depth, ivec2(gl_FragCoord.xy), 0).r, 1e-6)); }
-#endif
-
-vec3 moonlit(vec2 px, float born) {
-  vec2 p = (px - C) / R.y; float dusk = ease(T / .8) * (1. - .15 * smoothstep(.4, 1., length(p))) * (Body > .5 ? 1. : .30) * (1. - Leave), fall = exp(-abs(p.x) * 1.5) * smoothstep(0., .5, born) * .75;
-  return lin(texelFetch(World, ivec2(gl_FragCoord.xy), 0).rgb) * mix(vec3(1.), vec3(.075, .125, .27) + lin(A1) * vec3(.10, .12, .14) * fall, dusk);
-}
-
-vec4 finish(vec3 col, vec2 px) {
-  col = pow(clamp(col, 0., 1.), vec3(1. / 2.2));
-  if (Body < .5) { ivec2 n = textureSize(BodyTex, 0), f = ivec2(floor((px - C) / D - vec2(Shift, Body * .5 - .5))) + n / 2; if (all(greaterThanEqual(f, ivec2(0))) && all(lessThan(f, n))) { vec4 m = texelFetch(BodyTex, ivec2(f.x, n.y - 1 - f.y), 0); col = col * (1. - m.a) + m.rgb; } }
-  col = mix(texelFetch(World, ivec2(gl_FragCoord.xy), 0).rgb, col, Fade);
-  return vec4(col + (h1(gl_FragCoord.xy + fract(T) * 61.) - .5) / 255., 1.);
-}
-#endif
-
-#if PASS == LAY
-void main() {
-  vec2 px = vec2(gl_FragCoord.x, R.y - gl_FragCoord.y); vec4 low = textureLod(Gas, gl_FragCoord.xy / R, 0.); float clear = open_sky();
-  o = finish(moonlit(px, Body > .5 ? T - .95 : -1.) * (1. - low.a * clear) + low.rgb * low.rgb * clear, px);
-}
-#else
-float unlit(int tier, vec2 p) { return tier == 5 ? step(length(p), .45) : tier == 3 ? step(length(p), .66) : 0.; }
+uniform sampler2D Body;
 
 void main() {
-  vec2 px = vec2(gl_FragCoord.x, R.y - gl_FragCoord.y), p = (px - C) / R.y; float t = T, born = Body > .5 ? t - .95 : -1., r = length(p), rb = B * D / R.y;
-  vec4 low = textureLod(Gas, gl_FragCoord.xy / R, 0.); float clear = CLEAR, night = low.a * clear;
-  vec2 dir = p / max(r, 1e-4); vec3 neb = low.rgb * low.rgb * (Body > .5 && Tier != 2 ? 1. - (Tier == 1 ? .60 : .82) * smoothstep(0., .6, born) * exp(-pow(r / (rb * 2.1), 2.)) : 1.), blue = lin(A0), cyan = lin(A1); float thick = smoothstep(.02, .30, max(neb.r, max(neb.g, neb.b)));
-  vec2 dot_ = floor((px - C) / D - vec2(Shift, Body * .5 - .5)); vec3 stars = vec3(0.);
-  if (night > .35) {
+  vec2 px = vec2(gl_FragCoord.x, R.y - gl_FragCoord.y), p = (px - C) / R.y; float t = T, born = t - Done, r = length(p); vec4 low = textureLod(Gas, gl_FragCoord.xy / R, 0.); float night = low.a; if (night <= 0.) { o = vec4(0.); return; }
+  vec3 neb = low.rgb * low.rgb, blue = lin(A0), cyan = lin(A1), stars = vec3(0.); float thick = smoothstep(.02, .30, max(neb.r, max(neb.g, neb.b))); vec2 dot_ = floor((px - C) / D);
+  if (night > .12) {
   for (int l = 0; l < 2; l++) {
     float cs = l == 0 ? 7. : 15.; vec2 c = floor(dot_ / cs), hh = h2(c + float(l) * 37.), at = floor(hh * cs), dd = dot_ - c * cs - at; float m = h1(c + 91. + float(l) * 13.);
     if (dd.x == 0. && dd.y == 0. && m > (l == 0 ? .52 : .35)) { float tw = .72 + .28 * sin(t * (1.2 + 2.5 * hh.x) + hh.y * 40.); stars += mix(vec3(1., .86, .72), mix(vec3(1.), cyan + .35, .5), hh.y) * pow(m, l == 0 ? 7. : 3.) * (l == 0 ? .55 : 1.1) * tw * (1. - .45 * thick); }
@@ -280,34 +235,14 @@ void main() {
   const vec3 GLINT[3] = vec3[3](vec3(-.60, -.135, 0.), vec3(.43, -.175, 2.1), vec3(.70, -.005, 4.2));
   for (int i = 0; i < 3; i++) { vec2 ce = floor(GLINT[i].xy * R.y / D), v = abs(dot_ - ce); float tw = .5 + .5 * sin(t * .9 + GLINT[i].z), len = 3.6 + 2. * tw, arm = max(v.y == 0. ? 1. - v.x / len : 0., v.x == 0. ? 1. - v.y / len : 0.); stars += (arm * arm * 1.4 + .09 * exp(-dot(v, v) / 20.)) * (.65 + .35 * tw) * mix(vec3(1.), cyan + .3, .45); }
   }
-  float seen = smoothstep(.35, .95, night) * smoothstep(rb * 1.02, rb * 1.5, r + (born > 0. ? 0. : 1.));
 
-  vec3 sky = neb + stars * seen; float shut = smoothstep(0., .5, Leave), grow = born > 0. ? (.12 + .88 * spring(born)) * (1. - shut) + .001 : 0.;
-  float seed = Body * smoothstep(.15, .9, t) * (1. - smoothstep(.95, 1.25, t)), pulse = born > 0. ? exp(-born * 6.5) : 0.;
-  float rr = max(0., r - rb * grow), halo = exp(-rr / (rb * .22)) * .42, wide = exp(-rr / (rb * 1.1)) * .22 * smoothstep(0., .25, born) * (1. - shut); halo *= (1. - shut) * smoothstep(0., .25, born) * (1. + .8 * dot(dir, vec2(-.75, -.66)) * .55);
-  sky += mix(cyan, vec3(1.), .3) * halo * (Tier == 2 ? 1. : 0.) + mix(blue, cyan, .25) * wide * (Tier == 2 ? 1. : .25);
-  float spike = exp(-abs(p.y) / .0016) * exp(-abs(p.x) / (.05 + .25 * pulse)) + exp(-abs(p.x) / .0016) * exp(-abs(p.y) / (.03 + .12 * pulse));
-  sky += lin(Warm) * Heat * (1. - Leave) * (exp(-r / .020) * .40 + exp(-r / .07) * .10);
-  sky += (exp(-r / (.006 + .030 * seed)) * 2.2 + spike * .9) * seed * mix(cyan, vec3(1.), .6) + pulse * (exp(-r / .055) * 2.4 * mix(cyan, vec3(1.), .6) + exp(-r / .20) * .9 * blue + spike * 1.6);
-
-  sky = sky / (1. + max(0., max(sky.r, max(sky.g, sky.b)) - .7) * .5);
-#if PASS == DIM
-  float all_ = night; sky *= night;
-#else
-  vec3 col = mix(moonlit(px, born), sky, night);
-#endif
-  if (born > 0. && Radius > .5) { ivec2 n = textureSize(BodyTex, 0), f = ivec2(floor((px - C) / D)) + n / 2; if (all(greaterThanEqual(f, ivec2(0))) && all(lessThan(f, n))) { vec4 m = texelFetch(BodyTex, ivec2(f.x, n.y - 1 - f.y), 0) * clear; m.rgb *= m.rgb; if (clear > 0.) m.rgb /= clear; m.rgb += pulse * (.25 + cyan * .9) * m.a * (1. - unlit(Tier, (vec2(f - n / 2) + .5) / Radius)); 
-#if PASS == DIM
-    sky = sky * (1. - m.a) + m.rgb; all_ = 1. - (1. - night) * (1. - m.a);
-#else
-    col = col * (1. - m.a) + m.rgb;
-#endif
-  } }
-#if PASS == DIM
-  o = vec4(sqrt(clamp(sky, 0., 1.)), all_);
-#else
-  o = finish(col, px);
-#endif
+  vec3 sky = neb + stars * 1.15 * smoothstep(.12, .62, night);
+  float seed = smoothstep(.15, .9, t) * (1. - smoothstep(.95, 1.25, t)), pulse = born > 0. ? exp(-born * 6.5)  : 0., spike = exp(-abs(p.y) / .0016) * exp(-abs(p.x) / (.05 + .25 * pulse)) + exp(-abs(p.x) / .0016) * exp(-abs(p.y) / (.03 + .12 * pulse));
+  vec3 white = mix(cyan, vec3(1.), .6), near = mix(white, blue * 1.3, smoothstep(.015, .10, r)); sky += (exp(-r / (.006 + .030 * seed)) * 2.2 * near + spike * .9 * white) * seed + pulse * (exp(-r / .055) * 2.4 * near + exp(-r / .20) * .9 * blue + spike * 1.6);
+  float most = max(sky.r, max(sky.g, sky.b)); sky /= max(most, 1. + max(0., most - .7) * .5);
+  vec4 sum = vec4(pow(clamp(sky, 0., 1.), vec3(1. / 2.2)) + (h1(gl_FragCoord.xy + fract(t) * 61.) - .5) / 255., 1.) * night; ivec2 n = textureSize(Body, 0), f = ivec2(dot_) + n / 2;
+  if (sum.a > 0. && f.x >= 0 && f.y >= 0 && f.x < n.x && f.y < n.y && Scale > 0.) { vec4 m = texelFetch(Body, ivec2(f.x, n.y - 1 - f.y), 0); m.rgb = min(m.rgb + pulse * .6 * m.a, vec3(m.a)); m *= smoothstep(0., .25, night); sum = sum * (1. - m.a) + m; }
+  o = sum * Fade;
 }
 #endif
 #endif

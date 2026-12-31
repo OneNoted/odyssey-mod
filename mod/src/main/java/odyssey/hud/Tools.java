@@ -1,12 +1,12 @@
 package odyssey.hud;
 
-import static odyssey.ui.Color.alpha;
 
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Set;
 import odyssey.ui.Icon;
 import odyssey.ui.Key;
+import odyssey.ui.Kit;
 import odyssey.ui.Motion;
 import odyssey.ui.Node;
 import odyssey.ui.Paint;
@@ -129,7 +129,6 @@ final class Tools {
 
     private boolean lit(Node node) { return view.ui().hovered(node) || view.ui().focused(node); }
     private int width(String text) { return view.ui().type().width(text, false) - 1; }
-    private static void ground(Paint p, int w, int h, double dark) { p.box(0, 0, w, h).cut(1).fill(alpha(Element.BLACK, p.theme.contrast ? 1 : dark)); }
 
     private Node strip(String key, Node... keys) {
         int wide = keys.length + 1;
@@ -206,7 +205,7 @@ final class Tools {
         int left = PAD + (icons ? 13 : 0);
         for (Row row : rows) wide = Math.max(wide, left + width(row.text) + PAD);
         int w = wide, h = rows.size() * ROW + 4;
-        Node list = Node.stack().size(w, h).key("list").modal().paint(p -> ground(p, w, h, .92));
+        Node list = Node.stack().size(w, h).key("list").modal().paint(p -> Kit.plate(p, w, h));
         for (int i = 0; i < rows.size(); i++) {
             Row row = rows.get(i);
             Node node = Node.stack().at(0, 2 + i * ROW).size(w, ROW).key("row " + row.text).says(row.text, "Button", "", "").ringed().act(() -> {
@@ -216,7 +215,7 @@ final class Tools {
             if (row.element != null) node.grip(view.grip(row.element));
             list.with(node.paint(p -> {
                 boolean hot = lit(node);
-                if (hot) p.box(2, 0, w - 4, ROW).cut(1).fill(alpha(Theme.WHITE, view.ui().pressed(node) ? .28 : .15));
+                if (hot) Kit.ground(p, 2, 0, w - 4, ROW, view.ui().pressed(node));
                 if (row.icon != null) p.mark(row.icon, PAD, (ROW - row.icon.tall) / 2, p.theme.icon(row.icon.hue));
                 p.text(row.text, left, 4, w, hot ? Theme.WHITE : p.theme.soft);
             }));
@@ -237,6 +236,6 @@ final class Tools {
         Box held = view.dragged();
         if (y < 1 || held != null && held.hits(new Box(name.box.x(), y * dot, wide * dot, 9 * dot))) y = name.box.bottom() / dot + 5;
         if (held != null && held.hits(new Box(name.box.x(), y * dot, wide * dot, 9 * dot))) return;
-        Element.text(p, name.text, Math.clamp(name.box.x() / dot, 2, Math.max(2, view.ui().wide() - wide - 2)), y, view.ui().wide(), name.strength < .5 ? Element.GREY : Theme.WHITE);
+        Element.text(p, name.text, Math.clamp(name.box.x() / dot, 2, Math.max(2, view.ui().wide() - wide - 2)), y, view.ui().wide(), name.strength < .5 ? p.theme.soft : Theme.WHITE);
     }
 }

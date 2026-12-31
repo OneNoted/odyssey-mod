@@ -4,7 +4,9 @@ import static odyssey.ui.Color.alpha;
 
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.function.Consumer;
 import odyssey.ui.Grip;
 import odyssey.ui.Key;
@@ -28,6 +30,7 @@ public final class HudView implements Ui.View {
     }
 
     private static final int REACH = 4, HANDLE = 9;
+    private static final float DUSK = .3f;
     private static final double CATCH = .8;
     private final Hud hud;
     private final Outside outside;
@@ -35,6 +38,7 @@ public final class HudView implements Ui.View {
     private final Drag[] drags;
     private final List<Integer> before = new ArrayList<>();
     private final List<Box> seen = new ArrayList<>();
+    private final Map<Integer, Float> dawns = new HashMap<>();
     private Box[] rest = {}, spots = {};
     private List<Box> taken = List.of();
     private List<Other> others = List.of();
@@ -370,9 +374,14 @@ public final class HudView implements Ui.View {
         seen.clear();
         for (int i = 0; i < shown.size(); i++) {
             Element element = shown.get(i);
-            if (!editing && (element.empty() || hud.covers(spots[i]))) continue;
-            drawn = true;
+            if (!editing && (element.empty() || hud.hides(element) || hud.covers(spots[i]))) continue;
             seen.add(spots[i]);
+            if (!editing && hud.darkens(spots[i])) {
+                dawns.put(element.code, Float.NaN);
+                continue;
+            }
+            dawns.computeIfPresent(element.code, (code, until) -> until.isNaN() ? (Float) (ui.now() + Motion.length(Motion.OUT)) : until < ui.now() ? null : until);
+            drawn = true;
             here.add(element.code);
             Node node = element(element, spots[i], editing);
             if (drag != null && drag.element == element) top = node;
@@ -380,10 +389,10 @@ public final class HudView implements Ui.View {
         }
         root.with(top);
         if (editing && drag == null && !tools.open() && chosen() != null) root.with(handle(chosen()));
-        if (!here.containsAll(before)) ui.quads.linger();
+        if (hud.alone() && !here.containsAll(before)) ui.quads.linger(before.stream().anyMatch(code -> !here.contains(code) && dawns.containsKey(code)) ? DUSK : Motion.length(Motion.IN));
         before.clear();
         before.addAll(here);
-        if (!drawn) quiet = ui.now() + .3f;
+        if (!drawn) quiet = hud.alone() ? ui.now() + .3f : ui.now();
         if (!editing) return root;
         tools.add(root);
         return root;
@@ -425,7 +434,7 @@ public final class HudView implements Ui.View {
         Place place = place(element);
         int unit = f.unit(place.percent());
         Node node = Node.stack().key("element " + element.code).at(box.x() / f.dot(), box.y() / f.dot()).size((box.w() + f.dot() - 1) / f.dot(), (box.h() + f.dot() - 1) / f.dot())
-            .pixels(box.x(), box.y(), unit).pace(!editing ? element.pace() : landing() ? Motion.GLIDE : Motion.NONE, before.contains(element.code), 0, 0).ringed();
+            .pixels(box.x(), box.y(), unit).pace(!editing ? dawns.containsKey(element.code) ? Motion.OUT : element.pace() : landing() ? Motion.GLIDE : Motion.NONE, before.contains(element.code) && !dawns.containsKey(element.code), 0, 0).ringed();
         if (!editing) return node.paint(element::draw);
         return node.says(element.name, "HUD element", place.says(), "").grip(grip(element)).second(() -> tools.menu(element)).twice(() -> settings(element)).paint(p -> {
             element.draw(p);
@@ -447,14 +456,14 @@ public final class HudView implements Ui.View {
     private void corner(Paint p, Element element, Box box) {
         Place place = place(element);
         int dot = f.dot(), x = place.across() == 2 ? box.x() - 3 * dot : box.right(), y = place.down() == 2 ? box.y() - 3 * dot : box.bottom();
-        p.pixels(x - dot, y - dot, 5 * dot, 5 * dot).fill(Element.BLACK);
+        p.pixels(x - dot, y - dot, 5 * dot, 5 * dot).fill(p.theme.night);
         p.pixels(x, y, 3 * dot, 3 * dot).fill(Theme.WHITE);
     }
 
     private void outline(Paint p, String name, Box box, double strength) {
         int dot = f.dot();
         p.part(90_000);
-        frame(p, box, dot, alpha(Element.BLACK, strength));
+        frame(p, box, dot, alpha(p.theme.night, strength));
         frame(p, box, 2 * dot, alpha(Theme.WHITE, strength));
         tools.name(name, box, strength);
     }
@@ -473,7 +482,7 @@ public final class HudView implements Ui.View {
             boolean up = guide.upright();
             int from = Math.max(0, guide.from()), to = Math.min(up ? f.h() : f.w(), guide.to()), at = Math.min(f.down(guide.at()), f.down((up ? f.w() : f.h()) - line)), beside = at < line ? at + line : at - line;
             p.part(up ? 1 : 2);
-            (up ? p.pixels(beside, from, line, to - from) : p.pixels(from, beside, to - from, line)).fill(Element.BLACK);
+            (up ? p.pixels(beside, from, line, to - from) : p.pixels(from, beside, to - from, line)).fill(p.theme.night);
             (up ? p.pixels(at, from, line, to - from) : p.pixels(from, at, to - from, line)).fill(Theme.WHITE);
         }
     }

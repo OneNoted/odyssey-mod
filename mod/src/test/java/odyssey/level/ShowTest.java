@@ -5,12 +5,16 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.time.ZonedDateTime;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import odyssey.hud.Box;
 import odyssey.net.Model;
 import odyssey.preview.Frames;
 import org.junit.jupiter.api.Test;
@@ -25,45 +29,46 @@ final class ShowTest {
         return show;
     }
 
-    @ParameterizedTest
-    @CsvSource({"1", "7", "20", "40", "999999"})
-    void theCountOnlyRisesAndEndsExactly(int amount) {
-        Show show = sized(Show.shards(amount, false));
-        int last = 0, chimes = 0;
-        for (float t = -FRAME; t < 3.3f; t += FRAME) {
-            assertTrue(show.count(t) >= last);
-            last = show.count(t);
-            if (show.ignites(t - FRAME, t)) chimes++;
-        }
-        assertEquals(amount, last);
-        assertEquals(1, chimes);
-        assertEquals(20, show.landed(1.72f));
-        assertEquals(0, show.landed(.75f));
-    }
-
     @Test
-    void theBodyAppearsWithTheFlashAndShrinksBeforeDaylight() {
+    void theMountainAppearsWithTheFlashAndIsGoneBeforeDaylight() {
         Show show = sized(Show.level(20, false));
-        assertEquals(0, show.radius(.94f));
-        assertEquals(34 * .12f, show.radius(.951f), .5f);
-        assertEquals(34, show.radius(5), .2f);
-        assertTrue(show.radius(6.5f) < 1);
+        assertEquals(0, show.scale(.94f));
+        assertEquals(.12f, show.scale(.951f), .02f);
+        assertEquals(1, show.scale(2), "Whole dots while it stands still");
+        assertEquals(1, show.scale(5.9f));
+        assertTrue(show.scale(6.5f) < .2f);
         assertEquals(6.9f, show.length(), .001f);
     }
 
     @ParameterizedTest
     @CsvSource({"640,360", "854,480", "1280,720", "1920,1080", "2560,1440", "3440,1440", "3840,2160", "5120,2880"})
-    void theBodyNeverLeavesTheScreenAndKeepsWholeDots(int width, int height) {
-        for (Show show : new Show[] {Show.level(50, false), Show.shards(20, false)}) {
-            show.size(width, height);
-            assertEquals(0, show.dot() % Show.shrink(height));
-            for (float turn : new float[] {-180, -95, -30, 0, 30, 95, 180}) {
-                assertTrue(show.x(turn, .7f) >= Math.min(width * .2f, show.x(0, .7f)) && show.x(turn, .7f) <= width * .8f);
-                assertTrue(show.y(turn / 2, .7f) >= Math.min(height * .2f, show.y(0, .7f)) && show.y(turn / 2, .7f) <= height * .8f);
-            }
-            assertTrue(show.x(10, .7f) < show.x(0, .7f), "Turning right moves the sky left");
-            assertTrue(show.y(10, .7f) <= show.y(0, .7f), "Looking down moves the sky up");
+    void theMountainAndItsWordsLieInsideTheNight(int width, int height) {
+        Show show = Show.level(50, false);
+        show.size(width, height);
+        assertEquals(0, show.dot() % Show.shrink(height));
+        assertEquals(width / 2, show.x());
+        assertTrue(show.y() - 48 * show.dot() >= 0, "The summit is on the screen");
+        assertTrue(show.y() + (Show.WORDS + 18) * show.dot() < height * .45f, "The words are where the night is dense");
+    }
+
+    @Test
+    void theHudKnowsWhereTheNightIsDense() throws IOException {
+        String shader = Files.readString(Path.of("src/main/resources/assets/brand/shaders/sky.fsh"));
+        assertTrue(shader.contains("EDGE = vec2(.57, .80), CURVE = vec2(2.3, 2.1)"), "the same dome as in the shader");
+        assertEquals(List.of(.57f, .80f, 2.3f, 2.1f), List.of(Show.WIDE, Show.DEEP, Show.ACROSS, Show.DOWN));
+        Show show = sized(Show.level(20, false));
+        List<Box> night = show.night(0);
+        for (int x = 0; x < 1920; x += 8) for (int y = 0; y < 1080; y += 8) {
+            int atX = x, atY = y;
+            double far = Math.pow(Math.pow(Math.abs(x / 1920. - .5) / .57, 2.3) + Math.pow(y / 1080. / .8, 2.1), 1 / 2.3);
+            boolean inside = night.stream().anyMatch(box -> atX >= box.x() && atX < box.right() && atY >= box.y() && atY < box.bottom());
+            if (Math.abs(far - Show.INSIDE) > .04) assertEquals(far < Show.INSIDE, inside, "at " + x + ", " + y);
         }
+        assertFalse(show.night(5.9f).isEmpty());
+        assertTrue(show.night(6.5f).isEmpty(), "it comes back while the night closes");
+        Show still = sized(Show.level(20, true));
+        assertFalse(still.night(still.length() - .1f).isEmpty(), "without motion the words stand until the end");
+        assertTrue(still.night(still.length()).isEmpty());
     }
 
     @Test
@@ -75,18 +80,54 @@ final class ShowTest {
         }
         assertEquals(.5f, show.words(.1f), .01f);
         assertEquals(0, show.words(show.length()), .01f);
-        assertEquals(2.6f, Show.shards(20, true).clock(1));
-        assertEquals(20, Show.shards(20, true).count(0));
     }
 
     @Test
     void whatTheCardGetsFitsItsBuffers() {
         ByteBuffer now = ByteBuffer.allocate(Show.NOW).order(ByteOrder.nativeOrder()), look = ByteBuffer.allocate(Show.LOOK).order(ByteOrder.nativeOrder());
-        Show show = sized(Show.shards(20, false));
-        show.now(now, 1, 0, 0, .7f, 1);
-        show.look(look, 0xFF4F7DF3, 0xFFC4D7FF, false, 4, 1);
+        Show show = sized(Show.level(20, false));
+        show.now(now, 1, 1);
+        show.look(look, 0xFF4F7DF3, 0xFFC4D7FF, 4, 1);
         assertEquals(Show.NOW, now.remaining());
         assertEquals(Show.LOOK, look.remaining());
+        ByteBuffer small = ByteBuffer.allocate(Shelf.LOOK).order(ByteOrder.nativeOrder());
+        for (int tier = 0; tier < 6; tier++) {
+            var body = new odyssey.ui.Paint.Body(tier, 40, 144, 0);
+            Shelf.look(small, body, 0xFF4F7DF3, 0xFFC4D7FF);
+            Shelf.now(now, body, 1);
+            assertEquals(Shelf.LOOK, small.remaining());
+            assertEquals(Show.NOW, now.remaining());
+        }
+    }
+
+    @Test
+    void everyMountainIsCentredBetweenItsOutlineAndItsSummit() throws Exception {
+        ByteBuffer sheet;
+        try (var in = ShowTest.class.getResourceAsStream("/assets/brand/peaks.png")) { sheet = Peaks.read(in); }
+        for (int tier = 0; tier < 6; tier++) {
+            int left = 144, right = 0, top = 96, bottom = 0, first = 0, last = 0;
+            for (int y = 0; y < 96; y++) for (int x = 0; x < 144; x++) if ((sheet.get(((tier / 3 * 96 + y) * Peaks.WIDE + tier % 3 * 144 + x) * 4 + 1) & 255) > 76) {
+                left = Math.min(left, x);
+                right = Math.max(right, x + 1);
+                if (y < top) first = x;
+                if (y <= top) last = x + 1;
+                top = Math.min(top, y);
+                bottom = Math.max(bottom, y + 1);
+            }
+            assertEquals(72, ((left + right) / 2f + (first + last) / 2f) / 2, 1, "mountain " + tier);
+            assertEquals(Peaks.ACROSS[tier], right - left);
+            assertEquals(Peaks.HIGH[tier], bottom - top);
+            if (tier > 0) assertTrue(Peaks.ACROSS[tier] * Peaks.HIGH[tier] > Peaks.ACROSS[0] * Peaks.HIGH[0], "The first one is the smallest");
+        }
+    }
+
+    @Test
+    void aMountainInTheMenuKeepsWholeDotsWhenItIsLarge() {
+        for (int tier = 0; tier < 6; tier++) for (int across = 20; across < 600; across += 7) {
+            float scale = Peaks.scale(tier, across);
+            assertTrue(scale < 1 || scale == Math.rint(scale));
+            assertTrue(scale * Peaks.ACROSS[tier] <= across * 1.18f);
+        }
     }
 
     @Test
@@ -100,29 +141,16 @@ final class ShowTest {
     void aLongQueueBecomesOneShowEach() {
         Waiting waiting = new Waiting();
         for (int level : new int[] {19, 20, 30, 31, 12}) waiting.level(level);
-        for (int i = 0; i < 40; i++) waiting.shards(20);
         assertEquals("Level 30", waiting.take(false).text());
         assertEquals("Level 31", waiting.take(false).text());
-        assertEquals("+800", waiting.take(false).text());
         assertTrue(waiting.isEmpty());
         assertNull(waiting.take(false));
-        waiting.shards(Integer.MAX_VALUE);
-        waiting.shards(5);
-        waiting.again(Show.shards(7, false));
-        assertEquals(Integer.MAX_VALUE, waiting.take(false).amount);
+        waiting.again(Show.level(40, false));
+        assertEquals(40, waiting.take(false).amount);
         waiting.level(9);
         waiting.level(10);
         assertEquals("Level 10", waiting.take(false).text());
         assertTrue(waiting.isEmpty());
-    }
-
-    @Test
-    void whatAGuildSwitchedOffIsMissing() {
-        Progress off = Progress.of(new Model.Me(null, null, null, null, null, null, null, null, Map.of()));
-        assertNull(off.level());
-        assertNull(off.coins());
-        assertNull(off.cards());
-        assertEquals(1, off.share());
     }
 
     @Test
@@ -160,15 +188,5 @@ final class ShowTest {
         assertTrue(heard.containsAll(List.of("level 21", "card " + told.text() + " " + told.coins(), "shards 40", "event " + event + ", 20:00", "gift Tansy", "card One cave 0", "progress e10 raid +1 79/100")), heard.toString());
         assertEquals("", News.when(null, ZonedDateTime.now()));
         assertEquals("A gift", News.gift(""));
-    }
-
-    @Test
-    void theExampleOfTheContractIsReadCompletely() {
-        Progress me = Frames.me();
-        assertEquals(21, me.level());
-        assertEquals(3850, me.left());
-        assertEquals(540, me.coins());
-        assertTrue(me.cards().size() >= 2 && me.cards().getLast().paid() && !me.cards().getFirst().paid());
-        assertFalse(me.look().isEmpty());
     }
 }

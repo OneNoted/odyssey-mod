@@ -2,6 +2,8 @@ package odyssey.ui;
 
 public enum Thing {
     POTION("....##....|...#bb#...|..#ikkk#..|...#ik#...|..#ikkk#..|.#irrrrk#.|#irrrrrsk#|#irrrrrsk#|#irrrrssk#|.#krsssk#.|..#kkkk#..|...####...", Icon.STALL),
+    CHAT("..########..|.#AAAAAAAA#.|#ABBBBBBBBC#|#ABiiBiiiBC#|#ABBBBBBBBC#|#ABiiiiBBBC#|#BBBBBBBBCC#|.#CBBCCCCC#.|..#BC#####..|..#C#.......|..##........", Icon.CHAT),
+    BELL("....##....|...#mn#...|..#mnno#..|.#mnnnno#.|.#mnnnno#.|.#mnnnno#.|#mnnnnnno#|#nnnnnnoo#|.########.|...#no#...|....##....", Icon.BELL),
     WEAPONSMITHING("..#########.|.#eeeeeeeee#|#eefffffffg#|.##gfffffg#.|...##fgg##..|....#fgg#...|...#ffggg#..|..#eeffggg#.|...#######..", Icon.ANVIL),
     DUNGEON(".##..##..##.|#ee##ff##gg#|#eeffffffgg#|#eff####ffg#|#ef#k##k#fg#|#ef#k##k#fg#|#ekkkkkkkkg#|#ef#k##k#fg#|#efSkSSkSfg#|#efRkRRkRfg#|.##########.", Icon.GATE),
     RAID(".#........#.|#r#......#s#|#rr######ss#|#rMMMMMMNNs#|.#MMMMMMNN#.|.#M##MM##N#.|.#M##MM##N#.|.#MMM##MNN#.|..#MMMMNN#..|..#M#M#NN#..|...######...", Icon.SKULL),
@@ -59,12 +61,12 @@ public enum Thing {
     ARROW_NORTHWEST(ARROW_NORTHEAST, 3, Icon.TO_NORTH_WEST);
 
     public static final int WIDE = 128, TOP = 128, MOST = 16;
-    private static final int CELL = MOST + 2, ACROSS = WIDE / CELL, LINE = 0xFFFFFFFF, DARK = 0xFF0C0A12;
+    private static final int CELL = MOST + 2, ACROSS = WIDE / CELL, LINE = 0xFFF6F6F7, CALM = 0xFF6F6A8C, DARK = 0xFF1B1830;
     static final int PLAIN = 0, LINED = 1, BARE = 2;
     private static final Thing[] ARROWS = {ARROW, ARROW_NORTHEAST, ARROW_EAST, ARROW_SOUTHEAST, ARROW_SOUTH, ARROW_SOUTHWEST, ARROW_WEST, ARROW_NORTHWEST};
     public static final int TALL = TOP + Math.ceilDiv(3 * values().length, ACROSS) * CELL;
 
-    public final int wide, tall;
+    public final int wide, tall, glow;
     public final Icon mark;
     private final String[] rows;
 
@@ -79,6 +81,7 @@ public enum Thing {
         wide = rows[0].length();
         tall = rows.length;
         this.mark = mark;
+        glow = glow();
     }
 
     private static String[] turn(String[] rows, int quarters) {
@@ -90,6 +93,19 @@ public enum Thing {
             out[y] = row.toString();
         }
         return turn(out, quarters - 1);
+    }
+
+    private int glow() {
+        double[] sum = new double[4];
+        for (int y = 0; y < tall; y++) for (int x = 0; x < wide; x++) {
+            int color = color(x, y), r = color >> 16 & 255, g = color >> 8 & 255, b = color & 255;
+            double much = color == 0 ? 0 : Math.pow((Math.max(r, Math.max(g, b)) - Math.min(r, Math.min(g, b))) / 255.0, 2);
+            sum[0] += r * much;
+            sum[1] += g * much;
+            sum[2] += b * much;
+            sum[3] += much;
+        }
+        return sum[3] < 2 ? 0 : 0xFF000000 | (int) (sum[0] / sum[3]) << 16 | (int) (sum[1] / sum[3]) << 8 | (int) (sum[2] / sum[3]);
     }
 
     public static Thing named(String name, Thing otherwise) {
@@ -106,45 +122,50 @@ public enum Thing {
         if (x < 0 || y < 0 || x >= wide || y >= tall) return 0;
         return switch (rows[y].charAt(x)) {
             case '#' -> DARK;
-            case 'a' -> 0xFFCF8A35;
-            case 'b' -> 0xFF9C5C1E;
-            case 'c' -> 0xFF6B3A10;
-            case 'd' -> 0xFF3D1F08;
-            case 'e' -> 0xFFC6C6CC;
-            case 'f' -> 0xFF8E8E96;
-            case 'g' -> 0xFF5A5A62;
-            case 'i' -> 0xFFFFFFFF;
-            case 'k' -> 0xFFA9A9B4;
-            case 'm' -> 0xFFFFF23D;
-            case 'n' -> 0xFFFFC400;
-            case 'o' -> 0xFFD07400;
-            case 'r' -> 0xFFE8140C;
-            case 's' -> 0xFF9E0A12;
-            case 'A' -> 0xFF6FE0FF;
-            case 'B' -> 0xFF0E9BFF;
-            case 'C' -> 0xFF0A50D0;
-            case 'E' -> 0xFFEFB0FF;
-            case 'F' -> 0xFFB03CFF;
-            case 'G' -> 0xFF6A10D0;
-            case 'M' -> 0xFFFFF1C2;
-            case 'N' -> 0xFFE6C67E;
-            case 'O' -> 0xFFA97C36;
-            case 'Q' -> 0xFFFFF36B;
-            case 'R' -> 0xFFFF9A00;
-            case 'S' -> 0xFFEA3E00;
-            case 't' -> 0xFF9BFF9E;
-            case 'u' -> 0xFF12D454;
-            case 'v' -> 0xFF067A35;
-            case 'p' -> 0xFFFFA6E4;
-            case 'q' -> 0xFFFF2FA8;
-            case 'w' -> 0xFFA00E6A;
-            case 'H' -> 0xFF3A0A78;
+            case 'a' -> 0xFFC6893D;
+            case 'b' -> 0xFF965D27;
+            case 'c' -> 0xFF693D19;
+            case 'd' -> 0xFF3E2410;
+            case 'e' -> 0xFFC0C1C7;
+            case 'f' -> 0xFF8C8C94;
+            case 'g' -> 0xFF5B5B63;
+            case 'i' -> 0xFFF6F6F7;
+            case 'k' -> 0xFFA5A5B0;
+            case 'm' -> 0xFFF5E948;
+            case 'n' -> 0xFFF3BE10;
+            case 'o' -> 0xFFC6740D;
+            case 'r' -> 0xFFD91C16;
+            case 's' -> 0xFF96121A;
+            case 'A' -> 0xFF72D8F4;
+            case 'B' -> 0xFF1997F1;
+            case 'C' -> 0xFF1351C4;
+            case 'E' -> 0xFFE5ADF4;
+            case 'F' -> 0xFFA941F0;
+            case 'G' -> 0xFF6818C4;
+            case 'M' -> 0xFFF5E9C0;
+            case 'N' -> 0xFFDDC181;
+            case 'O' -> 0xFFA37B3D;
+            case 'Q' -> 0xFFF5EA72;
+            case 'R' -> 0xFFF2980F;
+            case 'S' -> 0xFFDC430C;
+            case 't' -> 0xFF9BF49E;
+            case 'u' -> 0xFF1DCA59;
+            case 'v' -> 0xFF0F773A;
+            case 'p' -> 0xFFF3A4DC;
+            case 'q' -> 0xFFF036A3;
+            case 'w' -> 0xFF981669;
+            case 'H' -> 0xFF3C1174;
             default -> 0;
         };
     }
 
+    public int calm(int x, int y) {
+        int color = color(x, y);
+        return color == 0 || color == DARK ? color : Color.mix(color, CALM, .13);
+    }
+
     int color(int x, int y, int edge) {
-        int color = color(x, y), west = color(x - 1, y), east = color(x + 1, y), north = color(x, y - 1), south = color(x, y + 1);
+        int color = calm(x, y), west = color(x - 1, y), east = color(x + 1, y), north = color(x, y - 1), south = color(x, y + 1);
         if (edge == LINED && color == 0 && (west | east | north | south) != 0) return LINE;
         return edge == BARE && color == DARK && (west == 0 || east == 0 || north == 0 || south == 0) ? 0 : color;
     }

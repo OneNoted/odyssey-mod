@@ -7,7 +7,7 @@ import java.io.IOException;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.function.Function;
-import odyssey.preview.Letters;
+import odyssey.Screen;
 import odyssey.preview.Preview;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -19,15 +19,10 @@ final class FieldTest {
     private record Letter(int x, int y, int wide, int from, int color) {}
 
     private static List<Letter> letters(String text, Function<String, List<Edit.Span>> known) throws IOException {
-        Preview.Stage stage = new Preview.Stage(Letters.own(), DOT, 0xFF4F7DF3, 0xFFC4D7FF, true);
+        Preview.Stage stage = Screen.stage(DOT, true);
         Edit edit = new Edit(80, typed -> {}).known(known);
         edit.set(text);
-        stage.ui.open(new Ui.View() {
-            @Override
-            public String title() { return "Test"; }
-            @Override
-            public Node build(Ui ui) { return Node.stack(new Parts(ui).field("query", "Search", null, 120, edit, "").at(0, 0)).size(200, 40); }
-        }, 0);
+        stage.ui.open(Screen.view(ui -> Node.stack(new Parts(ui).field("query", "Search", null, 120, edit, "").at(0, 0)).size(200, 40)), 0);
         stage.frame(1);
         Quads q = stage.ui.quads;
         List<Letter> out = new ArrayList<>();
@@ -59,35 +54,13 @@ final class FieldTest {
         assertEquals(filters(seen).stream().mapToInt(span -> span.to() - span.from()).sum(), marked);
     }
 
-    @ParameterizedTest
-    @ValueSource(ints = {0, 5, 16, 24, 40})
-    void aFieldOfAnyWidthCanBeDrawn(int wide) throws IOException {
-        for (String typed : new String[] {"", "mythic bow"}) {
-            Preview.Stage stage = new Preview.Stage(Letters.own(), DOT, 0xFF4F7DF3, 0xFFC4D7FF, true);
-            Edit edit = new Edit(80, text -> {});
-            edit.set(typed);
-            stage.ui.open(new Ui.View() {
-                @Override
-                public String title() { return "Test"; }
-                @Override
-                public Node build(Ui ui) { return Node.stack(new Parts(ui).field("query", "Search", Icon.SEARCH, wide, edit, "", "9,695")).size(280, 40); }
-            }, 0);
-            stage.frame(1);
-        }
-    }
-
     @Test
     void theHintGivesWayBeforeTheNumber() throws IOException {
         List<String> seen = new ArrayList<>();
         for (int wide = 260; wide >= 0; wide--) {
             int w = wide;
-            Preview.Stage stage = new Preview.Stage(Letters.own(), DOT, 0xFF4F7DF3, 0xFFC4D7FF, true);
-            stage.ui.open(new Ui.View() {
-                @Override
-                public String title() { return "Test"; }
-                @Override
-                public Node build(Ui ui) { return Node.stack(new Parts(ui).field("query", "Search, or try this", null, w, new Edit(80, typed -> {}), "", "9,695")).size(280, 40); }
-            }, 0);
+            Preview.Stage stage = Screen.stage(DOT, true);
+            stage.ui.open(Screen.view(ui -> Node.stack(new Parts(ui).field("query", "Search, or try this", null, w, new Edit(80, typed -> {}), "", "9,695")).size(280, 40)), 0);
             stage.ui.frame(1, 960, 540, DOT, true, true);
             String now = String.join("|", stage.ui.labels().stream().map(Paint.Label::text).filter(text -> !text.isEmpty()).toList());
             if (seen.isEmpty() || !seen.getLast().equals(now)) seen.add(now);

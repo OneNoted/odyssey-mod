@@ -1,8 +1,11 @@
 package odyssey.game;
 
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
 import java.util.ArrayList;
 import java.util.List;
 import net.fabricmc.fabric.api.client.rendering.v1.hud.HudElementRegistry;
+import net.fabricmc.fabric.api.client.rendering.v1.hud.VanillaHudElements;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.screens.ChatScreen;
 import net.minecraft.network.chat.Component;
@@ -15,20 +18,24 @@ import odyssey.hud.Notices;
 import odyssey.hud.Spot;
 import odyssey.level.Corner;
 import odyssey.level.Dots;
-import odyssey.level.Progress;
-import odyssey.level.Show;
+import odyssey.level.Fall;
 import odyssey.level.Sign;
 import odyssey.platform.Canvas;
 import odyssey.platform.Client;
+import odyssey.platform.SkyGpu;
+import odyssey.platform.Stopwatch;
 import odyssey.settings.Settings;
 
 public final class Rewards {
     private static final Minecraft MC = Minecraft.getInstance();
-    private static final int ICON = 25;
+    private static final int ICON = 25, INK = 0x08091A;
+    private static final int[][] EDGES = {{-1, 0}, {0, -1}, {1, 0}, {0, 1}, {1, 1}};
     private static final float LOOK = .2f;
-    private static final Corner CORNER = new Corner(Brand.MAIN, Brand.ACCENT, Rewards::hear);
-    private static final Dots UNDER = new Dots(), OVER = new Dots();
+    private static final Corner CORNER = new Corner(Brand.MAIN, Brand.ACCENT, Sounds::hear);
+    private static final Dots UNDER = new Dots();
+    private static final ByteBuffer NIGHT = ByteBuffer.allocateDirect(Fall.SIZE).order(ByteOrder.nativeOrder());
     private static long epoch;
+    private static int fresh;
     private static float looked;
     private static int dot = 1;
     private static Box asked;
@@ -40,30 +47,29 @@ public final class Rewards {
 
     private Rewards() {}
 
-    private static void hear(Sign pop, double share, boolean done) {
-        if (pop == null) Sounds.hit(share, done);
-        else Sounds.pop();
-    }
-
     static void start() {
+        HudElementRegistry.attachElementAfter(VanillaHudElements.MISC_OVERLAYS, Identifier.fromNamespaceAndPath(Brand.ID, "night"), Canvas.hud(new Canvas(), Rewards::night));
         HudElementRegistry.addLast(Identifier.fromNamespaceAndPath(Brand.ID, "rewards"), Canvas.hud(CANVAS, Rewards::draw));
         Notices.listen(Rewards::finished);
         Util.backgroundExecutor().execute(Rewards::rehearse);
     }
 
     private static void rehearse() {
-        Corner tried = new Corner(Brand.MAIN, Brand.ACCENT, (pop, share, done) -> {});
-        Dots under = new Dots(), over = new Dots();
+        Corner tried = new Corner(Brand.MAIN, Brand.ACCENT, (sound, share) -> {});
+        Dots dots = new Dots();
+        ByteBuffer night = ByteBuffer.allocate(Fall.SIZE);
         Corner.Letters letters = Corner.letters(text -> text.length() * 6);
         for (int i = 0; i < 240; i++) {
-            if (i % 60 == 0) tried.progress("" + i, "raid", "Rehearsal", 1, 1, 2);
+            if (i % 60 == 0) tried.progress("" + i, "raid", "Rehearsal", 1, 2, 2);
+            if (i % 60 == 0) tried.pop(null, Sign.SHARD, "Rehearsal", "", 20);
             tried.tick(i / 60f, true, true);
-            tried.paint(under.clear(), over.clear(), letters, i / 60f, 427, 240, new Spot(2, false, 424, 3, 1, true), i / 60);
+            tried.paint(dots.clear(), letters, i / 60f, 427, 240, new Spot(2, false, 424, 3, 1, true), true);
+            tried.fall().write(night, 427, 240, 1, i / 60f, Brand.MAIN, Brand.ACCENT);
         }
     }
 
     static void progress(String id, String icon, String text, long by, long done, long goal) {
-        if (Settings.COMET.get()) CORNER.progress(id, icon, text, by, done, goal);
+        CORNER.progress(id, icon, text, by, done, goal);
     }
 
     static void card(String id, String text, int coins) { CORNER.card(id, text, coins, Settings.POPUPS.get()); }
@@ -72,13 +78,41 @@ public final class Rewards {
     public static void clear() { CORNER.clear(); }
     public static boolean showing() { return CORNER.showing(); }
 
-    private static void write(String text, int x, int y, int color, float seen) {
-        if (seen > .05f) CANVAS.text(Component.literal(text), x * dot, y * dot, dot, Math.round(255 * seen) << 24 | color & 0xFFFFFF);
+    static List<Box> under() { return !CORNER.showing() || spot == null || epoch == 0 ? List.of() : List.of(new Spot(spot.across(), spot.up(), spot.x() * dot, spot.y() * dot, dot, true).holds(asked)); }
+
+    private static void write(String text, int x, int y, int scale, int color, float seen) {
+        int alpha = Math.round(255 * seen);
+        if (alpha < 8) return;
+        Component word = Component.literal(text);
+        for (int[] at : EDGES) CANVAS.text(word, (x + at[0] * (at[0] == at[1] ? scale : 1)) * dot, (y + at[1] * (at[0] == at[1] ? scale : 1)) * dot, scale * dot, alpha << 24 | INK);
+        CANVAS.text(word, x * dot, y * dot, scale * dot, alpha << 24 | color & 0xFFFFFF);
+    }
+
+    private static void night(Canvas canvas) {
+        if (fresh <= 0 || CORNER.fall().isEmpty()) return;
+        canvas.begin(MC.getWindow().getGuiScale());
+        canvas.night();
+        canvas.end();
+    }
+
+    static void frame() {
+        if (fresh <= 0 || --fresh < 0 || CORNER.fall().isEmpty()) return;
+        int wide = MC.getWindow().getWidth(), tall = MC.getWindow().getHeight();
+        float now = (Stage.clock.getAsLong() - epoch) * 1e-9f;
+        if (!Sky.playing()) Sky.weigh(now);
+        CORNER.fall().step(Sky.isLight() ? 8 : 4);
+        CORNER.fall().write(NIGHT, wide, tall, dot, now, Brand.MAIN, Brand.ACCENT);
+        SkyGpu.fall(NIGHT, CORNER.fall().area(wide, tall), wide, tall, dot, CORNER.fall().step());
     }
 
     private static void draw(Canvas canvas) {
         if (CORNER.isEmpty()) {
+            if (epoch != 0) {
+                SkyGpu.closeFall();
+                if (!Sky.playing()) Stopwatch.close();
+            }
             epoch = 0;
+            fresh = 0;
             return;
         }
         if (MC.player == null) return;
@@ -86,13 +120,15 @@ public final class Rewards {
         if (epoch == 0) {
             epoch = clock;
             looked = -1;
+            Sky.fresh();
         }
         float now = (clock - epoch) * 1e-9f;
         int wide = MC.getWindow().getWidth(), tall = MC.getWindow().getHeight();
         Spot chosen = Overhead.hud().rewards(wide, tall, MC.getWindow().getGuiScale());
-        CORNER.ways(!Settings.MOTION.get(), Integer.parseInt(Settings.HUD_NOTICES.get().split(" ")[0]));
+        CORNER.ways(!Settings.MOTION.get(), !Settings.COMET.get(), MC.options.highContrast().get(), Integer.parseInt(Settings.HUD_NOTICES.get().split(" ")[0]));
         CORNER.tick(now, (Client.shown() == null || Client.shown() instanceof ChatScreen) && !Client.loading() && !Sky.playing(), chosen.shown());
-        if (!CORNER.showing()) return;
+        if (!CORNER.showing() && CORNER.fall().isEmpty()) return;
+        fresh = 2;
         dot = chosen.dot();
         Box room = CORNER.room(LETTERS);
         if (looked < 0 || now - looked > LOOK || !room.equals(asked) || !chosen.equals(home)) {
@@ -103,11 +139,10 @@ public final class Rewards {
             spot = new Spot(free.across(), free.up(), Math.floorDiv(free.x(), dot), Math.floorDiv(free.y(), dot), 1, true);
         }
         WORDS.clear();
-        CORNER.paint(UNDER.clear(), OVER.clear(), LETTERS, now, wide / dot, tall / dot, spot, Progress.current() == null || Progress.current().level() == null ? 0 : Show.tier(Progress.current().level()));
+        CORNER.paint(UNDER.clear(), LETTERS, now, wide / dot, tall / dot, spot, Sky.falls());
         canvas.begin(MC.getWindow().getGuiScale());
         canvas.dots(UNDER, dot);
         WORDS.forEach(Runnable::run);
-        canvas.dots(OVER, dot);
         canvas.end();
     }
 

@@ -5,18 +5,19 @@ import java.nio.ByteOrder;
 import java.util.Arrays;
 
 public final class Quads {
-    public static final int BOX = 0, SOFT = 1, GLYPH = 2, ICON = 3, BACK = 4, TILE = 5, DOTS = 6, CHART = 7, ITEM = TILE | 1 << 16;
-    public static final int BYTES = 80, MAX = 3200, LAYERS = 8, SHELF = LAYERS * 2 - 1, PICTURE = 13;
+    public static final int BOX = 0, GLYPH = 2, ICON = 3, BACK = 4, TILE = 5, DOTS = 6, CHART = 7, ITEM = TILE | 1 << 16;
+    public static final int BYTES = 80, MAX = 8000, SPARE = 2000, LAYERS = 8, SHELF = LAYERS * 2 - 1, PICTURE = 13;
     static final int AT = 0, SIZE = 4, CLIP = 8, START = 16, CURVE = 20, MOVE = 24, GROW = 28, MOVING = 32, GROWING = 36, FLAGS = 40, EXTRA = 44, FILL = 48;
     static final int FACE = 1 << 13;
-    private static final int FADE = 1 << 14, ACROSS = 1 << 16, SMOOTH = 1 << 17, GRAY = 1 << 7, OUTLINE = 1 << 15, HATCH = 1 << 28, SAME = 1 << 30, LINGERS = 1 << 31;
-    private ByteBuffer data = ByteBuffer.allocateDirect(BYTES * MAX).order(ByteOrder.nativeOrder());
-    private ByteBuffer old = ByteBuffer.allocateDirect(BYTES * MAX).order(ByteOrder.nativeOrder());
+    private static final int FADE = 1 << 14, ACROSS = 1 << 16, SMOOTH = 1 << 17, GRAY = 1 << 7, OUTLINE = 1 << 15, SAME = 1 << 30, LINGERS = 1 << 31;
+    private ByteBuffer data = ByteBuffer.allocateDirect(BYTES * (MAX + 1)).order(ByteOrder.nativeOrder());
+    private ByteBuffer old = ByteBuffer.allocateDirect(BYTES * (MAX + 1)).order(ByteOrder.nativeOrder());
     private long[] ids = new long[MAX], oldIds = new long[MAX];
     private final boolean[] kept = new boolean[MAX];
     private final int[] first = new int[LAYERS + 1], pair = new int[LAYERS];
     private final int[] moved = new int[MAX];
     private boolean regrouped, lingers;
+    private float leaves;
     private static final int CHART_ENDED = -2;
     private int count, oldCount, at, layers, chart;
     private boolean full, crowded;
@@ -41,26 +42,29 @@ public final class Quads {
         count = 0;
     }
 
-    public void linger() {
+    public void linger() { linger(Motion.length(Motion.IN)); }
+
+    public void linger(float seconds) {
+        leaves = seconds;
         lingers = true;
         for (int i = 0; i < count; i++) data.putInt(i * BYTES + FLAGS, data.getInt(i * BYTES + FLAGS) | LINGERS);
     }
     public void forget() { count = 0; }
 
     void trim(int to) { count = to; }
+    private static int room(int kind) { return kind == ITEM ? MAX - SPARE : MAX; }
 
     Quads add(long id, int kind, int x, int y, int w, int h, int clip0, int clip1) {
-        if (count == MAX) {
-            count--;
-            full = true;
+        full |= count >= room(kind);
+        if (count >= room(kind)) at = MAX * BYTES;
+        else {
+            ids[count] = id;
+            at = count++ * BYTES;
         }
-        ids[count] = id;
-        at = count++ * BYTES;
         for (int i = 0; i < BYTES; i += 4) data.putInt(at + i, 0);
         return put(AT, pair(x, y)).put(SIZE, pair(w, h)).put(CLIP, clip0).put(CLIP + 4, clip1).put(FLAGS, kind).put(CURVE, segment(Motion.NONE, 0, 255, 255));
     }
 
-    public Quads cut(int dots) { return flag(dots << 3); }
     public Quads fill(int color) { return fill(color, color); }
     public Quads fill(int top, int bottom) { return put(FILL, top).put(FILL + 4, bottom); }
     public Quads across(int left, int right) { return fill(left, right).flag(ACROSS); }
@@ -69,10 +73,6 @@ public final class Quads {
     Quads fade() { return flag(FADE); }
     Quads same() { return glide().flag(SAME); }
     Quads unit(int pixels) { return flag(pixels << 23); }
-    public Quads hatch() { return flag(HATCH); }
-    public Quads shoot(int dx, int dy, int dw, int dh) {
-        return put(CURVE, segment(Motion.OUT, Motion.length(Motion.OUT), 255, 255)).put(MOVE, eighths(dx, dy)).put(GROW, eighths(dw, dh));
-    }
     Quads gait(int curve, boolean known, int pushX, int pushY) {
         return put(CURVE, segment(curve, Motion.length(curve), known ? 255 : 0, 255)).put(MOVING, pair(pushX, pushY));
     }
@@ -95,9 +95,6 @@ public final class Quads {
     }
 
     public Quads glide() { return put(CURVE, segment(Motion.GLIDE, Motion.length(Motion.GLIDE), 255, 255)); }
-    Quads pour(float seconds, float dx, float dw) {
-        return put(CURVE, segment(Motion.OUT, seconds, 255, 255)).put(MOVE, eighths(dx, 0)).put(GROW, eighths(dw, 0));
-    }
     Quads light(float wait) { return put(CURVE, segment(Motion.OUT, .12f, 1, 255)).put(START, Float.floatToRawIntBits(wait)); }
     Quads loop(float dx) { return put(CURVE, segment(Motion.LOOP, Motion.length(Motion.LOOP), 255, 255)).put(MOVE, eighths(dx, 0)); }
 
@@ -169,7 +166,7 @@ public final class Quads {
         ids[count++] = oldIds[i];
         if (leaving) return true;
         put(START, Float.floatToRawIntBits(now));
-        put(CURVE, segment(Motion.IN, Motion.length(Motion.IN), Math.round((had >>> 16 & 255) * (1 - k) + (had >>> 24) * k), 0));
+        put(CURVE, segment(Motion.IN, leaves, Math.round((had >>> 16 & 255) * (1 - k) + (had >>> 24) * k), 0));
         carry(was, AT, MOVE, MOVING, curve, t, d);
         carry(was, SIZE, GROW, GROWING, curve, t, d);
         return true;
@@ -259,6 +256,10 @@ public final class Quads {
     public int flags(int quad) { return data.getInt(quad * BYTES + FLAGS); }
     public int unit(int quad, int dot) { return (flags(quad) >> 23 & 31) == 0 ? dot : flags(quad) >> 23 & 31; }
     public int color(int quad, int slot) { return data.getInt(quad * BYTES + FILL + slot * 4); }
+    public boolean rises(int quad, float now) {
+        int curve = data.getInt(quad * BYTES + CURVE);
+        return visible(quad) && (curve >>> 16 & 255) < 255 && now - data.getFloat(quad * BYTES + START) < (curve >>> 4 & 0xFFF) / 1000f;
+    }
     public boolean visible(int quad) { return data.getInt(quad * BYTES + CURVE) >>> 24 > 0; }
     public float factor(int quad) { return (short) data.getInt(quad * BYTES + EXTRA) / 16384f; }
     public int left(int quad) { return (short) data.getInt(quad * BYTES + AT); }

@@ -2,6 +2,7 @@ package odyssey.preview;
 
 import odyssey.ui.Edit;
 import odyssey.ui.Icon;
+import odyssey.ui.Kit;
 import odyssey.ui.Node;
 import odyssey.ui.Parts;
 import odyssey.ui.Theme;
@@ -24,10 +25,9 @@ public final class PartsView implements Ui.View {
             parts.toggle("Locked", "", true, on -> {}).lock("Locked"), parts.slider("Volume", "", 84, .6, "60%", .1, v -> {}), parts.select("Sound", "", 88, "Two bells", () -> {}, way -> {})).gap(14).center();
         Node fields = Node.row(parts.field("empty", "Search", Icon.SEARCH, 98, new Edit(8, text -> {}), ""), parts.field("full", "Search", Icon.SEARCH, 98, full, ""),
             parts.field("wrong", "Name", null, 98, wrong, "One word only")).gap(10);
-        Node more = Node.row(parts.button("Saving", Icon.TICK, Parts.Kind.MAIN, () -> {}).busy(), parts.meter(5, .64, false).width(120), parts.loading().width(98)).gap(14).center();
-        Node notices = Node.row(parts.notice(Icon.WARN, 0xFFFFC77D, "Reconnecting", "", 160, () -> {}), parts.notice(Icon.CLOSE, Theme.DANGER, "Not sent", "Try again", 160, () -> {})).gap(10);
-        return parts.window(448, 248, parts.tabs().at(10, 6),
+        Node more = Node.row(parts.button("Saving", Icon.TICK, Parts.Kind.MAIN, () -> {}).busy(), Kit.thin(120, .64, false), parts.loading().width(98)).gap(14).center();
+        return parts.window(
             Node.row(Node.text("Level 20", Theme.TEXT).scale(2), Node.text("Bold for what matters", Theme.TEXT).bold()).gap(20).center().at(16, 36),
-            Node.column(buttons, switches, fields).gap(10).at(16, 62), more.at(16, 156), notices.at(16, 208));
+            Node.column(buttons, switches, fields).gap(10).at(16, 62), more.at(16, 156));
     }
 }

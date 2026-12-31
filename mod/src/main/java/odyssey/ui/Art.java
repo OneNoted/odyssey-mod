@@ -6,25 +6,28 @@ import java.util.List;
 public final class Art {
     record Plane(char key, int top, int middle, int bottom) {}
 
-    static final Art SHARD = new Art("....1....|...113...|...123...|..11233..|..12233..|..22234..|...234...|...234...|....4....");
+    static final Art EDEL = new Art("....kk...|...kwmk..|..kwhmk..|..khhmdk.|.kkhhmdk.|kwmkhmdk.|khmkcmdk.|kcdkcddk.|.kkkkkk..");
     static final Art[] MARKS = {
-        new Art(".a..b..a.|.a..b..a.|..a.b.a..|..abbba..|...bwb...|..bwwwb..|..bwwwb..|...bwb...|........."),
-        new Art(".........|...ddd...|..dbddd..|.ddbbdbd.|aadwbbdaa|.a.dbdd.a|..aaaaaa.|.........|........."),
-        new Art("..bwwb...|.bwwwwb..|bwwbwwba.|wwwwwwba.|wwbwwbaa.|bwwwwbaa.|.bwbbaa..|..aaaa...|........."),
-        new Art("...aba...|.abwwwba.|.bwkkkwb.|awkkkkkwa|bwkkkkkwb|awkkkkkwa|.bwkkkwb.|.abwwwba.|...aba..."),
-        new Art("......ab.|......b..|.aa..b...|a..www..a|a..www..a|a..www..a|...b..aa.|..b......|.ba......"),
-        new Art(".........|...bbb...|..bwwwb..|.bwkkkwb.|.bkkkkkb.|awwwwwwwa|aabbbbbaa|...bab...|.........")};
-    static int shard(int key) {
+        new Art(".........|.........|.........|....w....|...wbd...|..wbbad..|.wbabaad.|.........|........."),
+        new Art(".........|.........|.....w...|....wbd..|..wwbbdd.|.wbbwbadd|wbabbaadd|.........|........."),
+        new Art(".........|.........|...www...|..wbadd..|.wwbaddw.|wwbbadddw|wbbaaddda|.........|........."),
+        new Art(".........|....w....|....wd...|...wbd...|..wbbdd..|..wbaddd.|wwbabaddd|.........|........."),
+        new Art("....w....|....wd...|...wwd...|...wwdd..|..wwbdd..|..wwbddd.|.wwbadddd|wwbaaaddd|........."),
+        new Art("....w....|...wwd...|...wbdd..|..wwbddw.|.wwbbadww|wwbwbaddd|wbbabaddd|.........|.........")};
+    public static int edel(int key) {
         return switch (key) {
-            case '1' -> 0xFFFFFFFF;
-            case '2' -> 0xFFDCCBFF;
-            case '3' -> 0xFFA585FF;
-            case '4' -> 0xFF7A55F2;
+            case 'k' -> 0xFF2A1766;
+            case 'd' -> 0xFF5A35C8;
+            case 'm' -> 0xFF9270EE;
+            case 'l' -> 0xFFC39BFF;
+            case 'c' -> 0xFF8CCBEE;
+            case 'h' -> 0xFFD5E2FA;
+            case 'w' -> 0xFFF3F1FF;
             default -> 0;
         };
     }
 
-    public static int shard(int x, int y) { return shard(SHARD.key(x, y)); }
+    public static int edel(int x, int y) { return edel(EDEL.key(x, y)); }
 
     int key(int x, int y) {
         if (x < 0 || y < 0 || x >= 9 || y >= 9) return 0;

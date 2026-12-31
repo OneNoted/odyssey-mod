@@ -13,7 +13,7 @@ public final class Chart {
     public final Lens lens;
     private ByteBuffer data = ByteBuffer.allocateDirect(MAX * Quads.BYTES).order(ByteOrder.nativeOrder());
     private final BitSet dirty = new BitSet(MAX / BLOCK + 1);
-    private int pair, near, away;
+    private int pair, near, away, roamNear, roamAway;
     private int count = FIRST, kept = FIRST, at, band = ALWAYS;
 
     public Chart(Lens lens) {
@@ -21,11 +21,11 @@ public final class Chart {
         for (int i = 1; i < FIRST; i++) start(i, Quads.BOX | WORLD, 0, 0, 0, 0);
     }
 
-    void frame(int x, int y, int w, int h, int cut) {
+    void frame(int x, int y, int w, int h) {
         at = 0;
         int from = Quads.pair(Math.max(0, x), Math.max(0, y)), to = Quads.pair(x + w, y + h);
-        if (data.getInt(0) == cut && data.getInt(Quads.CLIP) == from && data.getInt(Quads.CLIP + 4) == to) return;
-        put(0, cut).put(Quads.CLIP, from).put(Quads.CLIP + 4, to);
+        if (data.getInt(Quads.CLIP) == from && data.getInt(Quads.CLIP + 4) == to) return;
+        put(Quads.CLIP, from).put(Quads.CLIP + 4, to);
         dirty.set(0);
     }
 
@@ -77,10 +77,15 @@ public final class Chart {
     public void always() {
         band = ALWAYS;
         extent(0, 0, 0, 0);
+        roam(0, 0, 0, 0);
     }
     public void extent(int left, int top, int right, int bottom) {
         near = Quads.pair(left, top);
         away = Quads.pair(right, bottom);
+    }
+    public void roam(int left, int up, int right, int down) {
+        roamNear = Quads.pair(-left, -up);
+        roamAway = Quads.pair(right, down);
     }
 
     private Chart start(int index, int flags, int x, int y, int w, int h) {
@@ -122,7 +127,7 @@ public final class Chart {
         add(Quads.DOTS | WORLD | (falling ? FALLING : 0), Math.min(x0, x1), Math.min(y0, y1), Math.abs(x1 - x0), Math.abs(y1 - y0)).fill(color);
     }
 
-    private Chart pin(int kind, int worldX, int worldY, int x, int y, int w, int h) { return add(kind | PINNED, x, y, w, h).put(Quads.CLIP + 4, Quads.pair(worldX, worldY)).put(Quads.MOVING, near).put(Quads.GROWING, away); }
+    private Chart pin(int kind, int worldX, int worldY, int x, int y, int w, int h) { return add(kind | PINNED, x, y, w, h).put(Quads.CLIP + 4, Quads.pair(worldX, worldY)).put(Quads.MOVING, near).put(Quads.GROWING, away).put(Quads.MOVE, roamNear).put(Quads.GROW, roamAway); }
     public Chart box(int worldX, int worldY, int x, int y, int w, int h) { return pin(Quads.BOX, worldX, worldY, x, y, w, h); }
     public Chart cut(int dots) { return put(Quads.FLAGS, data.getInt(at + Quads.FLAGS) | dots << 3); }
     public void icon(int worldX, int worldY, Icon icon, int x, int y, int dot, int color) { icon(worldX, worldY, icon.top, icon.middle, icon.bottom, x, y, dot, color); }

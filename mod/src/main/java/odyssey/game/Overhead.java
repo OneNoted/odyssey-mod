@@ -9,7 +9,10 @@ import net.fabricmc.fabric.api.client.rendering.v1.hud.HudElementRegistry;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.components.ChatComponent;
 import net.minecraft.client.gui.screens.ChatScreen;
+import net.minecraft.client.gui.screens.Screen;
 import net.minecraft.client.gui.screens.inventory.AbstractContainerScreen;
+import net.minecraft.client.gui.screens.inventory.CreativeModeInventoryScreen;
+import net.minecraft.client.gui.screens.inventory.InventoryScreen;
 import net.minecraft.resources.Identifier;
 import net.minecraft.world.entity.player.Inventory;
 import net.minecraft.world.item.ItemStack;
@@ -76,7 +79,7 @@ public final class Overhead implements HudView.Outside {
         Stage.hud().put(view);
     }
 
-    private static boolean here() { return everywhere || Painter.wynncraft(); }
+    private static boolean here() { return everywhere || Wynncraft.address(); }
 
     private static boolean editing() { return Stage.hud().open(); }
 
@@ -102,6 +105,7 @@ public final class Overhead implements HudView.Outside {
         around.seconds = Stage.clock.getAsLong() * 1e-9;
         if (ticks++ % 5 == 0 && !Goals.all().isEmpty()) carry(MC.player.getInventory());
         hud.cover(Client.shown() instanceof ChatScreen ? talking() : beside());
+        hud.dark(Stream.concat(Sky.night().stream(), Rewards.under().stream()).toList());
         hud.tick(around);
     }
 
@@ -129,9 +133,17 @@ public final class Overhead implements HudView.Outside {
     }
 
     private void draw(Canvas canvas) {
-        if (editing() || !Settings.HUD.get() || !here() || view.asleep(Stage.hud().now())) return;
+        if (editing() || !Settings.HUD.get() || !here()) return;
+        hud.over(over());
+        if (view.asleep(Stage.hud().now())) return;
         ready();
         Stage.hud().draw(canvas);
+    }
+
+    private static Hud.Over over() {
+        Screen shown = Client.shown();
+        if (shown == null || shown instanceof ChatScreen) return Hud.Over.WORLD;
+        return shown instanceof AbstractContainerScreen<?> && !(shown instanceof InventoryScreen) && !(shown instanceof CreativeModeInventoryScreen) ? Hud.Over.CONTAINER : Hud.Over.SCREEN;
     }
 
     @Override

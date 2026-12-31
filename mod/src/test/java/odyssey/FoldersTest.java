@@ -69,7 +69,7 @@ final class FoldersTest {
             if (method.isSynthetic() || method.getReturnType() != Path.class || method.getParameterCount() > 0) continue;
             Path path = (Path) method.invoke(folders);
             boolean made = MADE_BY_THE_PLAYER.contains(method.getName());
-            Path wanted = game.resolve(made ? "config" : "." + Brand.ID + (method.getName().equals("painted") ? "-map" : "-cache"));
+            Path wanted = game.resolve(made ? "config" : "." + Brand.ID + "-cache");
             assertTrue(path.startsWith(wanted), method.getName() + " is " + path + ", not in " + wanted);
             if (!made) caches++;
         }

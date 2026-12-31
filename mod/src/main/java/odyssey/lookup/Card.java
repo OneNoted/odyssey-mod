@@ -1,7 +1,5 @@
 package odyssey.lookup;
 
-import static odyssey.ui.Color.alpha;
-import static odyssey.ui.Color.mix;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -17,12 +15,11 @@ import odyssey.map.World;
 import odyssey.map.WorldMap;
 import odyssey.settings.Settings;
 import odyssey.ui.Icon;
+import odyssey.ui.Kit;
 import odyssey.ui.Node;
-import odyssey.ui.Paint;
 import odyssey.ui.Parts;
 import odyssey.ui.Theme;
 import odyssey.ui.Turn;
-import odyssey.ui.Type;
 import odyssey.ui.Ui;
 
 public final class Card {
@@ -82,10 +79,9 @@ public final class Card {
         Node model = Node.stack().grow(1).key("view").grip(turn).says(all.name(id), "Model", "", "Drag to turn, scroll to zoom");
         model.paint(p -> p.model(picture(all, id), 0, 0, model.width(), model.height(), turn));
         Node view = Node.stack(model).pad(1, 1).grow(1);
-        view.paint(p -> p.box(0, 0, view.width(), view.height()).cut(1).fill(mix(t.ink, 0xFF000000, .3), mix(t.ink, tint, .24)).ring(mix(t.ink, tint, .5)));
-        Node size = parts.key(large ? Icon.CLOSE : Icon.CUBE, large ? "Smaller" : "Larger", false, () -> large = !large), card = Node.column().width(WIDE).key("card").gap(5).tall(Integer.MAX_VALUE);
+        Node size = parts.key(large ? Icon.CLOSE : Icon.CUBE, large ? "Smaller" : "Larger", false, () -> large = !large), card = Kit.framed(Node.column().pad(6, 6).width(WIDE + 12).key("card").gap(6).tall(Integer.MAX_VALUE));
         if (large) return card.with(view, Node.row(Node.space(), size).fill());
-        card.with(Node.row(Node.stack(view).size(74, CASE), head(all, d, id, tint).fill(), parts.tower(size, pin(all, d, spots, id))).gap(7).fill());
+        card.with(Node.row(Node.stack(view).size(74, CASE).paint(p -> Kit.nook(p, 0, 0, 74, CASE, tint)), head(all, d, id, tint).fill(), parts.tower(size, pin(all, d, spots, id))).gap(7).fill());
         List<Line> facts = facts(all, links, d, id), story = story(d, tint);
         List<Page> pages = new ArrayList<>();
         if (!facts.isEmpty()) pages.add(Page.FACTS);
@@ -211,7 +207,7 @@ public final class Card {
             }
             if (lines.size() <= most) return;
             int thumb = room * most / lines.size();
-            p.box(WIDE - 3, (room - thumb) * from / (lines.size() - most), 3, thumb).cut(1).fill(t.bar);
+            p.box(WIDE - 3, (room - thumb) * from / (lines.size() - most), 3, thumb).fill(t.line);
         });
     }
 
@@ -225,13 +221,13 @@ public final class Card {
         Node map = Node.stack().grow(1).key("map").says("Map", "Map", where, "Click to copy the coordinates").act(() -> ui.copy(first.x() + " " + first.y() + " " + first.z())).grip(atlas.view);
         return map.paint(p -> {
             int w = map.width(), h = map.height();
-            atlas.paint(p, 0, 0, w, h, 3);
+            atlas.paint(p, 0, 0, w, h);
             atlas.guide(spots.stream().map(spot -> new World.Spot(id, spot.name(), spot.type(), World.Layer.QUESTS, spot.x(), spot.y(), spot.z())).toList());
-            p.box(0, 0, w, h).cut(3).ring(alpha(t.trimLit, .8));
+            p.box(0, 0, w, h).ring(t.line);
             int wide = Math.min(w - 10, p.width(where) + 8);
             atlas.cover(0, map.left() + 4, map.top() + h - 16, wide, 12);
             p.part(6000);
-            p.box(4, h - 16, wide, 12).cut(1).fill(alpha(t.ink, .86));
+            p.box(4, h - 16, wide, 12).fill(t.panelled);
             p.text(where, 8, h - 14, wide - 8, Theme.TEXT);
         });
     }

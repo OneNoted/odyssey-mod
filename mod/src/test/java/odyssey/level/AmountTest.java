@@ -6,9 +6,9 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import java.io.IOException;
 import java.util.List;
 import java.util.Map;
+import odyssey.Screen;
 import odyssey.net.Model;
 import odyssey.preview.Errands;
-import odyssey.preview.Letters;
 import odyssey.preview.Preview.Stage;
 import org.junit.jupiter.api.Test;
 
@@ -22,7 +22,7 @@ final class AmountTest {
     @Test
     void aGuildGoalInBillionsIsDrawnWithItsWholeName() throws IOException {
         Errands all = new Errands().quests(new Model.Quest("g1", "guild", "guild", "Earn guild XP together", 4_199_999_999L, 5_000_000_000L, null, 12, null, "open", 40, null), Errands.raids(5_000_000_000L, "open"));
-        Stage stage = new Stage(Letters.own(), 2, 0xFF4F7DF3, 0xFFC4D7FF, true);
+        Stage stage = Screen.stage(2, true);
         stage.ui.open(new QuestsView(all, all), 0);
         stage.ui.frame(1, 960, 540, 2, true, true);
         List<String> texts = stage.ui.labels().stream().map(odyssey.ui.Paint.Label::text).toList();

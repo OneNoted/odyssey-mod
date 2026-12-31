@@ -1,6 +1,5 @@
 import base64
 import hashlib
-import json
 import os
 import random
 import struct
@@ -50,11 +49,11 @@ def quests():
         dict(id="d41", kind="daily", icon="raid", text="Complete 2 guild raids", done=1, goal=2, coins=10, note="Counts within two minutes"),
         dict(id="d42", kind="daily", icon="guild", text="Earn 950M guild XP", done=310000000, goal=950000000, coins=10, note="Counts within two minutes"),
         dict(id="d43", kind="daily", icon="cave", text="Explore a cave", done=1, goal=1, coins=10, state="paid"),
-        dict(id="w12", kind="weekly", icon="lootrun", text="Finish 8 lootruns", done=5, goal=8, coins=80, other=dict(text="Be around on 4 days", done=1, goal=4)),
+        dict(id="w12", kind="weekly", icon="world", text="Finish 8 world events", done=5, goal=8, coins=80, other=dict(text="Be around on 4 days", done=1, goal=4)),
         dict(id="g12", kind="guild", icon="war", text="Fight 100 wars together", done=78, goal=100, coins=40, people=12, note="Everyone who was active this week gets it")]
     out = []
     for row in rows:
-        row = {"state": "open", **row, "ends_at": ends[row["kind"]].isoformat().replace("+00:00", "Z"), **wallet["quests"].get(row["id"], {})}
+        row = {"state": "open", **row, "ends_at": ends[row["kind"]].isoformat().replace("+00:00", "Z")}
         if row["id"] == wallet["swapped"]:
             row.update(id="d52", icon="dungeon", text="Finish 2 dungeons")
         elif row["kind"] == "daily" and row["state"] == "open" and row["done"] == 0 and not wallet["swapped"]:
@@ -123,22 +122,6 @@ async def serve(req):
             if row.get("files"):
                 await live["ws"].send_json(dict(type="gone", id=row["id"]))
         return web.Response()
-    if req.path == "/as/visitor":
-        people = [person(i, 40) for i in range(48)]
-        for one in people + [mine := dict(myself(), guest=True, role=None)]:
-            for account in one["accounts"]:
-                account["online"] = account.pop("world", None) is not None
-        await live["ws"].send_json(dict(type="access", state="guest", person=ME, accounts=mine["accounts"][:1], guild_chat=True))
-        await live["ws"].send_json(dict(type="people", full=True, set=[mine] + people))
-        await live["ws"].send_json(me())
-        return web.Response()
-    if req.path.startswith("/quest/"):
-        _, _, quest, done, state = req.path.split("/")
-        wallet["quests"][quest] = dict(done=int(done), state=state)
-        if state == "paid":
-            wallet["coins"] += next(row["coins"] for row in quests() if row["id"] == quest)
-        await live["ws"].send_json(me())
-        return web.Response()
     if req.path.startswith("/as/"):
         state = req.path.split("/")[-1]
         frame = dict(type="access", state="none", person=ME, accounts=[]) if state != "unlinked" else dict(type="access", state="unlinked", link="https://discord.gg/example")
@@ -165,7 +148,7 @@ async def serve(req):
     await ws.prepare(req)
     await ws.receive_json()
     live["ws"] = ws
-    wallet.update(coins=540, owned=["name-dawn", "name-pine"], look={"name": "name-dawn"}, swapped=None, joined=[], tries=0, quests={})
+    wallet.update(coins=540, owned=["name-dawn", "name-pine"], look={"name": "name-dawn"}, swapped=None, joined=[], tries=0)
     await ws.send_json(bridge.server[0])
     await ws.send_json(dict(type="people", full=True, set=[myself(), kestrel()] + [person(i, 80) for i in range(80)]))
     await ws.send_json(me())
@@ -192,18 +175,6 @@ def head(account):
     return base64.b64encode(struct.pack(">64i", *dots)).decode()
 
 
-def film():
-    wide, tall, frames = 160, 120, 12
-    colors = bytes(v for i in range(128) for v in ((i * 53) % 256, (i * 97) % 256, (i * 151) % 256))
-    out = b"GIF89a" + struct.pack("<HHBBB", wide, tall, 0xF6, 0, 0) + colors + b"\x21\xff\x0bNETSCAPE2.0\x03\x01\x00\x00\x00"
-    for frame in range(frames):
-        dots = [1 + frame if (x + y * wide // tall - frame * 13) % wide < 30 else 100 + y // 20 for y in range(tall) for x in range(wide)]
-        codes = b"".join(b"\x80" + bytes(dots[i:i + 120]) for i in range(0, len(dots), 120)) + b"\x81"
-        out += b"\x21\xf9\x04\x04" + struct.pack("<H", 20) + b"\x00\x00\x2c" + struct.pack("<HHHHB", 0, 0, wide, tall, 0) + b"\x07"
-        out += b"".join(bytes([len(codes[i:i + 255])]) + codes[i:i + 255] for i in range(0, len(codes), 255)) + b"\x00"
-    return out + b"\x3b"
-
-
 if __name__ == "__main__":
     if len(sys.argv) == 2:
         accounts = [a["uuid"] for a in OWN] + [uuid(100 + i) for i in range(600) if i % 9]
@@ -212,7 +183,7 @@ if __name__ == "__main__":
         (folder / "heads.txt").write_text("".join("%s %s %s\n" % (a, "0" * 40, head(a)) for a in accounts[:500]))
         (folder / "pictures").mkdir(exist_ok=True)
         for link in {file["url"] for row in bridge.server for file in row.get("files", [])}:
-            (folder / "pictures" / hashlib.sha256(link.encode()).hexdigest()).write_bytes(film())
+            (folder / "pictures" / hashlib.sha256(link.encode()).hexdigest()).write_bytes(bridge.film())
         raise SystemExit()
     from aiohttp import web
     bridge.web = web

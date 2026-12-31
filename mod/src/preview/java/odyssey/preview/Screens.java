@@ -27,7 +27,6 @@ public final class Screens {
     }
 
     public static final List<Size> SIZES = List.of(new Size(320, 240, 1), new Size(640, 480, 1), new Size(640, 480, 2), new Size(854, 480, 2), new Size(912, 512, 2), new Size(1280, 720, 3), new Size(1920, 1080, 1), new Size(1920, 1080, 4), new Size(3440, 1440, 1), new Size(3440, 1440, 6));
-    private static final int MOVED = 5;
     private static final Size RESTED = new Size(1920, 1080, 4);
     private static final Map<String, Consumer<Stage>> PAGES = new LinkedHashMap<>();
 
@@ -107,7 +106,7 @@ public final class Screens {
     private static void open(Stage stage, Supplier<Ui.View> view) {
         Stage.library();
         Map<String, Supplier<Ui.View>> tabs = new LinkedHashMap<>();
-        for (String other : new String[] {"Home", "Level", "Quests", "Shop"}) tabs.put(other, view);
+        for (String other : Preview.TABS.subList(0, 4)) tabs.put(other, view);
         tabs.put("Lookup", () -> new LookupView(""));
         tabs.put("Map", MapView::new);
         tabs.put("Settings", () -> new SettingsView(() -> {}));
@@ -118,105 +117,88 @@ public final class Screens {
 
     private static Stage stage(Type type, Size size) { return new Stage(type, size.scale, 0xFF4F7DF3, 0xFFC4D7FF, true, size.width / size.scale, size.height / size.scale); }
 
-    private static String pointed(Map.Entry<String, Consumer<Stage>> page, Type type) {
-        Stage stage = stage(type, RESTED);
-        page.getValue().accept(stage);
-        float[] now = {1};
-        Audit audit = new Audit(stage.ui, () -> stage.settle(now[0] += 1));
-        audit.rest(3);
-        return audit.said();
-    }
-
-    private static String keyed(Map.Entry<String, Consumer<Stage>> page, Type type, int row, Key... keys) {
-        Stage stage = stage(type, RESTED);
-        page.getValue().accept(stage);
-        float[] now = {1};
-        Audit audit = new Audit(stage.ui, () -> stage.settle(now[0] += 1));
-        if (row >= 0) audit.rest(row == MOVED ? 0 : row);
-        if (stage.sidebar != null) {
-            stage.sidebar.find();
-            stage.settle(now[0] += 1);
-            for (int i = 0; i < 9 && !stage.ui.focus().equals("grid"); i++) stage.keys(Key.TAB);
-        }
-        stage.keys(keys);
-        stage.settle(now[0] += 1);
-        if (row == MOVED) {
-            audit.rest(3);
-            return audit.said();
-        }
-        return (stage.room == null ? "" : "opened " + stage.room.opened + "\n") + audit.picture();
-    }
-
-    private static void entered(Map.Entry<String, Consumer<Stage>> page, Type type, Consumer<String> report) {
-        for (boolean inside : new boolean[] {false, true}) for (int row : new int[] {-1, 4}) {
-            Walk walk = new Walk(page, type);
-            if (row >= 0) walk.audit.rest(row);
-            if (inside || walk.stage.sidebar != null) walk.enter();
-            walk.keys(Key.DOWN, Key.DOWN, Key.RIGHT);
-            String before = walk.audit.list();
-            walk.keys(Key.ENTER);
-            if (!before.equals(walk.audit.list())) report.accept("Enter changes which item is chosen" + (inside ? " when the list has the focus" : ""));
-        }
-    }
-
-    private static void left(Map.Entry<String, Consumer<Stage>> page, Type type, Consumer<String> report) {
-        Walk used = new Walk(page, type), fresh = new Walk(page, type);
-        used.enter();
-        used.keys(Key.DOWN, Key.DOWN);
-        for (Walk one : List.of(used, fresh)) {
-            one.stage.ui.point(one.stage.ui.width() / 2.0, one.stage.ui.height() / 2.0);
-            one.stage.sidebar.press(false);
-            one.settle();
-        }
-        if (used.stage.sidebar.chosen() >= 0) report.accept("after a click beside it, the keys still act on its item");
-        if (!used.audit.picture().equals(fresh.audit.picture())) report.accept("after a click beside it, it still looks chosen");
-    }
-
-    private static void results(Map.Entry<String, Consumer<Stage>> page, Type type, Consumer<String> report) {
-        Walk away = new Walk(page, type);
-        away.keys(Key.DOWN, Key.DOWN);
-        String wanted = away.audit.picture();
-        Walk resting = new Walk(page, type);
-        resting.audit.rest("result 4");
-        resting.keys(Key.DOWN, Key.DOWN);
-        if (!wanted.equals(resting.audit.picture())) report.accept("with the pointer resting on a result, two look chosen");
-        for (String how : List.of("Tab", "the mouse after a key")) {
-            Walk walk = new Walk(page, type);
-            if (how.equals("Tab")) for (int i = 0; i < 40 && !walk.stage.ui.focus().equals("result 2"); i++) walk.keys(Key.TAB);
-            else {
-                walk.keys(Key.DOWN);
-                walk.audit.rest("result 2");
-            }
-            String name = walk.audit.name("result 2");
-            walk.keys(Key.ENTER);
-            String opened = String.valueOf(odyssey.map.WorldMap.get().chosen());
-            if (name.isEmpty() || !opened.contains(name)) report.accept("after " + how + " chose \"" + name + "\", Enter opens " + opened);
-        }
-    }
-
     private static final class Walk {
         final Stage stage;
         final Audit audit;
         private float now = 1;
 
-        Walk(Map.Entry<String, Consumer<Stage>> page, Type type) {
+        Walk(Consumer<Stage> page, Type type, int row) {
             stage = stage(type, RESTED);
-            page.getValue().accept(stage);
+            page.accept(stage);
             audit = new Audit(stage.ui, this::settle);
             settle();
+            if (row >= 0) audit.rest(row);
+        }
+
+        Walk enter() {
+            if (stage.sidebar != null) stage.sidebar.find();
+            settle();
+            for (int i = 0; i < 40 && !List.of("grid", "people").contains(stage.ui.focus()); i++) stage.keys(Key.TAB);
+            return this;
         }
 
         void settle() { stage.settle(now += 1); }
 
-        void enter() {
-            if (stage.sidebar != null) stage.sidebar.find();
-            settle();
-            for (int i = 0; i < 40 && !List.of("grid", "people").contains(stage.ui.focus()); i++) stage.keys(Key.TAB);
-        }
-
-        void keys(Key... keys) {
+        Walk keys(Key... keys) {
             stage.keys(keys);
             settle();
+            return this;
+        }
+
+        String picture() { return (stage.room == null ? "" : "opened " + stage.room.opened + "\n") + audit.picture(); }
+
+        String said(int row) {
+            audit.rest(row);
+            return audit.said();
+        }
+
+        Walk leave() {
+            stage.ui.point(stage.ui.width() / 2.0, stage.ui.height() / 2.0);
+            stage.sidebar.press(false);
+            settle();
+            return this;
+        }
+    }
+
+    private static Walk walk(Consumer<Stage> page, Type type, int row) {
+        Walk walk = new Walk(page, type, row);
+        return walk.stage.sidebar == null ? walk : walk.enter();
+    }
+
+    private static void list(Consumer<Stage> page, Type type, Consumer<String> report) {
+        Key[] way = {Key.DOWN, Key.DOWN, Key.RIGHT};
+        for (int more = 0; more < 2; more++) {
+            Walk away = walk(page, type, -1).keys(way), resting = walk(page, type, 4).keys(way);
+            if (more == 1) for (Walk one : List.of(away, resting)) one.keys(Key.ENTER);
+            if (!away.picture().equals(resting.picture())) report.accept("with the pointer resting on the list, the keys act on something else than it shows");
+        }
+        String moved = walk(page, type, 0).keys(Key.DOWN, Key.DOWN).said(3), only = new Walk(page, type, -1).said(3);
+        if (!moved.equals(only)) report.accept("after the mouse moves, the list says \"" + moved + "\" and not \"" + only + "\"");
+        for (boolean inside : new boolean[] {false, true}) for (int row : new int[] {-1, 4}) {
+            Walk walk = (inside ? new Walk(page, type, row).enter() : walk(page, type, row)).keys(way);
+            String before = walk.audit.list();
+            if (!before.equals(walk.keys(Key.ENTER).audit.list())) report.accept("Enter changes which item is chosen" + (inside ? " when the list has the focus" : ""));
+        }
+        Walk used = walk(page, type, -1);
+        if (used.stage.sidebar == null) return;
+        used.keys(Key.DOWN, Key.DOWN).leave();
+        if (used.stage.sidebar.chosen() >= 0) report.accept("after a click beside it, the keys still act on its item");
+        if (!used.audit.picture().equals(new Walk(page, type, -1).leave().audit.picture())) report.accept("after a click beside it, it still looks chosen");
+    }
+
+    private static void results(Consumer<Stage> page, Type type, Consumer<String> report) {
+        String wanted = walk(page, type, -1).keys(Key.DOWN, Key.DOWN).audit.picture();
+        Walk resting = walk(page, type, -1);
+        resting.audit.rest("result 4");
+        if (!wanted.equals(resting.keys(Key.DOWN, Key.DOWN).audit.picture())) report.accept("with the pointer resting on a result, two look chosen");
+        for (String how : List.of("Tab", "the mouse after a key")) {
+            Walk walk = walk(page, type, -1);
+            if (how.equals("Tab")) for (int i = 0; i < 40 && !walk.stage.ui.focus().equals("result 2"); i++) walk.keys(Key.TAB);
+            else walk.keys(Key.DOWN).audit.rest("result 2");
+            String name = walk.audit.name("result 2");
+            walk.keys(Key.ENTER);
+            String opened = String.valueOf(odyssey.map.WorldMap.get().chosen());
+            if (name.isEmpty() || !opened.contains(name)) report.accept("after " + how + " chose \"" + name + "\", Enter opens " + opened);
         }
     }
 
@@ -245,20 +227,9 @@ public final class Screens {
                 stage.keys(Key.ESCAPE);
                 stage.settle(now[0] += 1);
                 if (!audit.has("handle")) report.accept("Escape does not fold it again");
-            } else if (size.equals(RESTED) && !contrast && audit.has("grid") | audit.has("people")) {
-                for (Key[] keys : new Key[][] {{Key.DOWN, Key.DOWN, Key.RIGHT}, {Key.DOWN, Key.DOWN, Key.RIGHT, Key.ENTER}}) {
-                    String away = keyed(page, type, -1, keys), resting = keyed(page, type, 4, keys);
-                    if (!away.equals(resting)) report.accept("with the pointer resting on the list, the keys act on something else than it shows");
-                }
-            }
-            if (size.equals(RESTED) && !contrast && audit.has("grid") | audit.has("people") && !page.getKey().equals("sidebar folded")) {
-                String moved = keyed(page, type, MOVED, Key.DOWN, Key.DOWN), only = pointed(page, type);
-                if (!moved.equals(only)) report.accept("after the mouse moves, the list says \"" + moved + "\" and not \"" + only + "\"");
-            }
-            if (size.equals(RESTED) && !contrast) {
-                if (audit.has("grid") | audit.has("people") && !page.getKey().equals("sidebar folded")) entered(page, type, report);
-                if (stage.sidebar != null && !page.getKey().equals("sidebar folded")) left(page, type, report);
-                if (page.getKey().equals("map search")) results(page, type, report);
+            } else if (size.equals(RESTED) && !contrast) {
+                if (audit.has("grid") || audit.has("people")) list(page.getValue(), type, report);
+                if (page.getKey().equals("map search")) results(page.getValue(), type, report);
             }
             boolean beside = page.getKey().startsWith("sidebar") || page.getKey().equals("hud");
             for (int i = 0; i < 6 && !stage.closed && !beside; i++) stage.keys(Key.ESCAPE);

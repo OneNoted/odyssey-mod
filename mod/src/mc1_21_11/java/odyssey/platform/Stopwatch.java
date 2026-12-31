@@ -5,10 +5,10 @@ import com.mojang.blaze3d.systems.RenderSystem;
 import java.util.OptionalLong;
 
 public final class Stopwatch {
-    public static final long[] SPENT = new long[SkyGpu.PASSES + 1];
-    public static final int[] RUNS = new int[SkyGpu.PASSES + 1];
-    private static final int[] KINDS = new int[SkyGpu.PASSES + 1];
-    private static final GpuQuery[] QUERIES = new GpuQuery[SkyGpu.PASSES + 1];
+    public static final long[] SPENT = new long[SkyGpu.PASSES];
+    public static final int[] RUNS = new int[SkyGpu.PASSES];
+    private static final int[] KINDS = new int[SkyGpu.PASSES];
+    private static final GpuQuery[] QUERIES = new GpuQuery[SkyGpu.PASSES];
     private static int laps;
     private static boolean running, busy;
 

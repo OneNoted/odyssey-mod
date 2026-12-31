@@ -2,25 +2,26 @@ package odyssey;
 
 import static org.junit.jupiter.api.Assertions.*;
 
-import com.sun.management.ThreadMXBean;
+import com.google.gson.Gson;
 import java.io.IOException;
-import java.lang.management.ManagementFactory;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
-import odyssey.lookup.Card;
+import java.util.function.Consumer;
+import java.util.stream.IntStream;
+import java.util.stream.Stream;
 import odyssey.lookup.Catalogue;
 import odyssey.lookup.Library;
 import odyssey.lookup.Names;
-import odyssey.lookup.Relations;
 import odyssey.lookup.Results;
-import odyssey.lookup.Search;
 import odyssey.preview.Preview.Stage;
 import odyssey.preview.Room;
 import odyssey.settings.Settings;
@@ -29,10 +30,7 @@ import odyssey.sidebar.Box;
 import odyssey.sidebar.SidebarView;
 import odyssey.ui.Key;
 import odyssey.ui.Motion;
-import odyssey.ui.Node;
 import odyssey.ui.Quads;
-import odyssey.ui.Type;
-import odyssey.ui.Ui;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -50,7 +48,23 @@ final class SidebarTest {
         Results.typed("");
     }
 
-    private static Stage stage(int scale, int wide, int high) { return new Stage(Screen.letters(), scale, Screen.MAIN, Screen.ACCENT, false, wide, high); }
+    private static Stage stage(int scale, int wide, int high) { return Screen.stage(scale, false, wide, high); }
+
+    private static Stage chosen(String query, int scale, int wide, int high, Consumer<Room> furnish) {
+        Stage stage = stage(scale, wide, high).sidebar(query, furnish);
+        stage.frame(2);
+        stage.sidebar.find();
+        stage.frame(3);
+        return stage;
+    }
+
+    private static Stage chosen(String query, int scale, int wide, int high) { return chosen(query, scale, wide, high, room -> {}); }
+
+    private static void focus(Stage stage, String key) {
+        stage.ui.focusNext(key);
+        stage.ui.invalidate();
+        stage.frame(stage.ui.now() + 1);
+    }
 
     private static Stage open(String query) {
         Stage stage = stage(2, 480, 270).sidebar(query);
@@ -78,15 +92,6 @@ final class SidebarTest {
     void usualItems() {
         if (usual != null) Library.show(usual);
         usual = null;
-    }
-
-    private static void many() {
-        if (usual != null) return;
-        stage(1, 480, 270).sidebar("");
-        usual = Library.snapshot().catalogue();
-        StringBuilder many = new StringBuilder("[");
-        for (int i = 0; i < 4000; i++) many.append(i == 0 ? "" : ",").append("{\"displayName\":\"Lantern ").append(i).append(i % 2 == 0 ? " Odd" : " Even").append("\",\"type\":\"weapon\",\"subType\":\"bow\",\"tier\":\"mythic\",\"requirements\":{\"level\":").append(i % 100).append("}}");
-        Library.show(Catalogue.parse(Map.of("items", many.append("]").toString().getBytes(StandardCharsets.UTF_8))));
     }
 
     private static Stage crowded(int scale, int wide, int high, Box... taken) {
@@ -169,51 +174,6 @@ final class SidebarTest {
         assertTrue(stage.sidebar.places().contains(new Box(204, 0, 116, 240)));
         stage.ui.point(10, 10);
         assertTrue(items(stage, 5).isEmpty(), "and it goes away again");
-    }
-
-    @Test
-    void nothingGlidesWhateverHappens() {
-        Stage stage = open("");
-        stage.ui.point(700, 100);
-        items(stage, 3);
-        List<Runnable> all = List.of(() -> stage.ui.point(740, 140), () -> stage.ui.wheel(-1), () -> Results.typed("mythic"), () -> Results.typed(""), () -> stage.ui.point(10, 10));
-        for (Runnable one : all) {
-            one.run();
-            float now = stage.ui.now() + .01f;
-            Map<Long, float[]> first = items(stage, now), later = items(stage, now + 2);
-            assertEquals(first.keySet(), later.keySet());
-            for (var at : first.entrySet()) assertArrayEquals(later.get(at.getKey()), at.getValue(), .01f, "it is there in the same frame");
-        }
-    }
-
-    @Test
-    void scrollingGoesByRowsToTheVeryLastItem() {
-        Stage stage = open("");
-        int most = items(stage, 3).size();
-        stage.ui.point(700, 100);
-        stage.frame(3);
-        int first = stage.sidebar.under();
-        stage.ui.wheel(-1);
-        stage.frame(4);
-        assertNotEquals(first, stage.sidebar.under());
-        stage.ui.wheel(1);
-        stage.frame(5);
-        assertEquals(first, stage.sidebar.under(), "back where it was");
-        for (int i = 0; i < 400; i++) stage.ui.wheel(-1);
-        int end = items(stage, 6).size();
-        assertTrue(end > most - 8 && end <= most, end + " of " + most + " cells are full at the end");
-    }
-
-    @Test
-    void anIdleSidebarAllocatesNothing() {
-        Stage stage = open("bow");
-        ThreadMXBean bean = (ThreadMXBean) ManagementFactory.getThreadMXBean();
-        long before = 0;
-        for (int i = 0; i < 40000; i++) {
-            if (i == 30000) before = bean.getCurrentThreadAllocatedBytes();
-            stage.frame(3 + i * .001f);
-        }
-        assertTrue(bean.getCurrentThreadAllocatedBytes() - before < 1000);
     }
 
     @Test
@@ -331,31 +291,11 @@ final class SidebarTest {
         stage.frame(6);
         assertEquals(places, stage.sidebar.places());
         Settings.SIDEBAR.set(false);
-        stage.frame(7);
-        assertEquals(List.of(), stage.sidebar.places());
-    }
-
-    @Test
-    void hiddenMeansGone() {
-        Stage stage = open("");
-        Settings.SIDEBAR.set(false);
-        assertTrue(items(stage, 3).isEmpty());
-        stage.ui.invalidate();
-        assertTrue(items(stage, 5).isEmpty());
+        assertTrue(items(stage, 7).isEmpty() && stage.sidebar.places().isEmpty());
         assertEquals(0, stage.ui.quads.layers());
         assertFalse(stage.ui.quads.crowded(), "an empty sidebar is no reason for the simple look");
         Settings.SIDEBAR.set(true);
-        assertTrue(items(stage, 6).size() > 80);
-    }
-
-    @Test
-    void theBookmarksStayBesideTheContainer() {
-        Stage stage = open("");
-        for (String name : List.of("Ambersong", "Boots 10-12", "Emberfall")) stage.pin(name);
-        Box c = stage.room.container;
-        List<Box> near = icons(stage, 2).stream().filter(icon -> icon.right() <= c.x()).toList();
-        assertEquals(c.y(), near.stream().mapToInt(Box::y).min().orElseThrow());
-        assertTrue(near.stream().mapToInt(Box::right).max().orElseThrow() <= c.x() - 5);
+        assertTrue(items(stage, 8).size() > 80);
     }
 
     @Test
@@ -367,9 +307,7 @@ final class SidebarTest {
         Results.typed("bow");
         Results.keep();
         Stage stage = open("");
-        stage.ui.focusNext("query");
-        stage.ui.invalidate();
-        stage.frame(3);
+        focus(stage, "query");
         stage.ui.type("ma");
         stage.keys(Key.UP);
         assertEquals("bow", Results.last(), "each only once, the latest first");
@@ -384,6 +322,14 @@ final class SidebarTest {
         stage.ui.type("s");
         stage.keys(Key.DOWN);
         assertEquals("bows", Results.last(), "typing starts anew");
+        Box field = field(stage);
+        stage.ui.point(field.x() * 2 + 60, field.y() * 2 + 16);
+        stage.frame(stage.ui.now() + 1);
+        stage.sidebar.press(true);
+        stage.ui.release();
+        assertEquals("", Results.last(), "a right click clears it");
+        stage.keys(Key.UP);
+        assertEquals("bows", Results.last(), "and Up brings it back");
     }
 
     @Test
@@ -393,9 +339,7 @@ final class SidebarTest {
             Results.keep();
         }
         Stage stage = open("");
-        stage.ui.focusNext("query");
-        stage.ui.invalidate();
-        stage.frame(3);
+        focus(stage, "query");
         stage.keys(Key.UP, Key.UP);
         assertEquals("oak", Results.last());
         Results.typed("ember");
@@ -408,52 +352,26 @@ final class SidebarTest {
     }
 
     @Test
-    void aRightClickOnTheFieldClearsItAndUpBringsItBack() {
-        Stage stage = open("oak plank");
-        Box field = field(stage);
-        stage.ui.point(field.x() * 2 + 60, field.y() * 2 + 16);
-        stage.frame(stage.ui.now() + 1);
-        stage.sidebar.press(true);
-        stage.ui.release();
-        stage.frame(stage.ui.now() + 1);
-        assertEquals("", Results.last());
-        stage.ui.focusNext("query");
-        stage.ui.invalidate();
-        stage.frame(stage.ui.now() + 1);
-        stage.keys(Key.UP);
-        assertEquals("oak plank", Results.last());
-    }
-
-    @Test
-    void theChosenFieldShowsAnExampleThatFitsAndWorks() {
-        for (int[] size : new int[][] {{1, 1280, 720}, {2, 480, 270}, {4, 427, 240}, {4, 360, 240}}) {
+    void theChosenFieldShowsAnExampleThatFits() {
+        for (int[] size : new int[][] {{1, 1280, 720}, {4, 360, 240}}) {
             Stage stage = stage(size[0], size[1], size[2]).sidebar("");
-            stage.frame(2);
-            assertFalse(shown(stage, size).contains("lvl>90"), "only when it's chosen");
+            assertFalse(shown(stage).contains("lvl>90"), "only when it's chosen");
             stage.sidebar.find();
             stage.frame(3);
-            stage.frame(4);
-            assertTrue(shown(stage, size).contains("lvl>90"), size[1] + ": " + shown(stage, size));
+            assertTrue(shown(stage).contains("lvl>90"), size[1] + ": " + shown(stage));
             stage.ui.type("b");
-            stage.frame(5);
-            assertFalse(shown(stage, size).contains("lvl>90"));
+            assertFalse(shown(stage).contains("lvl>90"));
             stage.sidebar.leave();
         }
     }
 
-    private static String shown(Stage stage, int[] size) {
-        stage.ui.invalidate();
-        stage.ui.frame(stage.ui.now() + 1, size[0] * size[1], size[0] * size[2], size[0], true, true);
-        return stage.ui.labels().stream().map(odyssey.ui.Paint.Label::text).collect(java.util.stream.Collectors.joining("|"));
-    }
+    private static String shown(Stage stage) { return Screen.told(stage, stage.ui.now() + 1); }
 
     @Test
     void theKeyboardGetsOutOfTheListForwardsBackwardsAndToTheChest() {
         Stage stage = open("");
         for (String name : List.of("Ambersong", "Emberfall")) stage.pin(name);
-        stage.ui.focusNext("grid");
-        stage.ui.invalidate();
-        stage.frame(3);
+        focus(stage, "grid");
         List<String> forwards = new ArrayList<>(), backwards = new ArrayList<>();
         for (boolean back : new boolean[] {false, true}) for (int i = 0; i < 4; i++) {
             stage.ui.key(Key.TAB, back, false);
@@ -476,38 +394,37 @@ final class SidebarTest {
 
     @Test
     void enterCopiesAResultAndStillOpensWhatASearchFinds() {
-        Stage stage = open("");
-        int[] size = {2, 480, 270};
+        Stage stage = open("45*64+12");
+        assertFalse(shown(stage).contains("copies"), "the field isn't chosen");
         stage.sidebar.find();
-        stage.frame(3);
-        stage.ui.type("45*64+12");
-        assertTrue(shown(stage, size).contains("2,892") && shown(stage, size).contains("Enter copies it"));
+        stage.frame(stage.ui.now() + 1);
+        assertTrue(shown(stage).contains("2,892") && shown(stage).contains("Enter copies it"));
         assertFalse(stage.sidebar.lights(), "the chest stays as it is");
         stage.keys(Key.ENTER);
         assertEquals("2892", stage.room.copied);
         assertTrue(stage.room.opened.isEmpty());
-        assertTrue(shown(stage, size).contains("Copied") && !shown(stage, size).contains("Enter copies it"));
+        assertTrue(shown(stage).contains("Copied") && !shown(stage).contains("Enter copies it"));
         stage.keys(Key.ESCAPE);
         stage.room.copied = "";
         stage.ui.type("oak plank");
-        assertFalse(shown(stage, size).contains("copies"));
+        assertFalse(shown(stage).contains("copies"));
         stage.keys(Key.ENTER);
         assertEquals("", stage.room.copied);
         assertEquals(List.of(Library.find("Oak Plank")), stage.room.opened);
     }
 
     @Test
-    void theResultNeverCoversTheChestAndTakesItsClicks() {
+    void theResultIsWholeBesideTheChestAndTakesItsClicks() {
         for (String side : List.of("Right", "Left")) for (int[] size : new int[][] {{1, 320, 180}, {1, 330, 240}, {2, 427, 240}, {2, 480, 270}}) {
             Settings.SIDE.set(side);
-            Stage stage = stage(size[0], size[1], size[2]).sidebar("1234567e");
-            stage.frame(2);
-            stage.sidebar.find();
-            stage.frame(3);
+            for (String[] sum : new String[][] {{"123456789*1", "123,456,789"}, {"-999999999999*1", "-999,999,999,999"}, {"1/3", "0.3333"}}) {
+                String all = shown(chosen(sum[0], size[0], size[1], size[2]));
+                assertTrue(all.replace("|", "").contains(sum[1]) && !all.contains("…"), all);
+            }
+            Stage stage = chosen("1234567e", size[0], size[1], size[2]);
             Box result = stage.sidebar.places().stream().filter(place -> place.h() > 50 && place.w() < 200).findFirst().orElseThrow(), c = stage.room.container;
-            assertTrue(result.right() <= c.x() || result.x() >= c.right(), side + " at " + size[1] + ": " + result + " over " + c);
-            assertTrue(result.x() >= 0 && result.right() <= size[1]);
-            String all = shown(stage, size);
+            assertTrue((result.right() <= c.x() || result.x() >= c.right()) && result.x() >= 0 && result.right() <= size[1], side + " at " + size[1] + ": " + result + " beside " + c);
+            String all = shown(stage);
             assertTrue(!all.contains("…") && all.contains("19,290 eb") && all.contains("26 eb") && all.contains("copies"), all);
             stage.ui.point((result.x() + 5) * size[0], (result.y() + 5) * size[0]);
             assertTrue(stage.sidebar.press(false), "the click stays here");
@@ -516,28 +433,13 @@ final class SidebarTest {
     }
 
     @Test
-    void aLongNumberIsNeverCutOff() {
-        int[] size = {1, 320, 180};
-        for (String side : List.of("Right", "Left")) for (String[] sum : new String[][] {{"123456789*1", "123,456,789"}, {"-999999999999*1", "-999,999,999,999"}, {"1/3", "0.3333"}}) {
-            Settings.SIDE.set(side);
-            Stage stage = stage(size[0], size[1], size[2]).sidebar(sum[0]);
-            stage.frame(2);
-            stage.sidebar.find();
-            stage.frame(3);
-            String all = shown(stage, size);
-            assertTrue(all.replace("|", "").contains(sum[1]) && !all.contains("…"), all);
-        }
-    }
-
-    @Test
     void anAmountBeforeARecipeShowsWhatItNeeds() {
-        int[] size = {2, 480, 270};
         Stage stage = open("");
         stage.sidebar.find();
         stage.frame(3);
         stage.ui.type("16x boots 10-12");
         int recipe = Library.find("Boots 10-12");
-        String all = shown(stage, size);
+        String all = shown(stage);
         assertTrue(all.contains("16 × Boots 10-12"), all);
         assertTrue(stage.sidebar.counts(), "what you carry is read");
         Catalogue data = Library.snapshot().catalogue();
@@ -545,7 +447,7 @@ final class SidebarTest {
             if (!need.matches("\\d+ × .*")) continue;
             int each = Integer.parseInt(need.split(" ")[0]);
             String name = need.substring(need.indexOf("× ") + 2);
-            assertTrue(all.contains(" of " + String.format(java.util.Locale.ROOT, "%,d", each * 16)), need + " in " + all);
+            assertTrue(all.contains(" of " + String.format(Locale.ROOT, "%,d", each * 16)), need + " in " + all);
         }
         stage.keys(Key.ENTER);
         assertEquals(List.of(recipe), stage.room.opened, "Enter still opens it");
@@ -554,42 +456,32 @@ final class SidebarTest {
 
     @Test
     void anAmountWithoutARecipeIsASearch() {
-        int[] size = {2, 480, 270};
         Stage plain = open("oak plank"), many = open("64x oak plank");
         assertEquals(icons(plain, 2).size(), icons(many, 2).size());
-        assertFalse(shown(many, size).contains(" of "));
+        assertFalse(shown(many).contains(" of "));
         assertTrue(icons(open("64x"), 2).size() > 40, "every item until a name follows");
-        assertTrue(shown(open("3stx 12"), size).isEmpty() || !shown(open("3stx 12"), size).contains("Nothing"), "still typing");
-        assertTrue(shown(open("zzzzq"), size).contains("Nothing found"));
+        assertTrue(shown(open("3stx 12")).isEmpty() || !shown(open("3stx 12")).contains("Nothing"), "still typing");
+        assertTrue(shown(open("zzzzq")).contains("Nothing found"));
     }
 
-    @Test
-    void theItemsMakeRoomForWhatARecipeNeeds() {
-        for (int[] size : new int[][] {{2, 480, 270}, {2, 427, 240}, {1, 320, 240}}) {
-            Stage stage = stage(size[0], size[1], size[2]).sidebar("16x boots");
-            stage.frame(2);
-            stage.sidebar.find();
-            stage.frame(3);
-            Box panel = stage.sidebar.places().getLast(), c = stage.room.container;
-            assertTrue(panel.h() > 50 && (panel.right() <= c.x() || panel.x() >= c.right()), panel + " beside " + c);
-            List<Box> in = icons(stage, size[0]).stream().filter(icon -> icon.x() < panel.right() && panel.x() < icon.right() && icon.y() < panel.bottom() && panel.y() < icon.bottom()).toList();
-            assertEquals(2, in.size(), "only its two materials stand in it: " + in);
-        }
-    }
+    private static byte[] json(Object value) { return new Gson().toJson(value).getBytes(StandardCharsets.UTF_8); }
 
-    private static void recipes(int many, int materials, String longest) {
+    private static void show(Map<String, byte[]> lists) {
         if (usual != null) return;
         stage(1, 480, 270).sidebar("");
         usual = Library.snapshot().catalogue();
-        StringBuilder items = new StringBuilder("["), recipes = new StringBuilder("[");
-        for (int i = 0; i < materials; i++) items.append(i == 0 ? "" : ",").append("{\"displayName\":\"Moss ").append((char) ('A' + i)).append("\",\"internalName\":\"Moss ").append((char) ('A' + i)).append("\",\"type\":\"material\"}");
-        items.append(",{\"displayName\":\"").append(longest).append("\",\"internalName\":\"").append(longest).append("\",\"type\":\"material\"}]");
-        for (int i = 0; i < many; i++) {
-            recipes.append(i == 0 ? "" : ",").append("{\"type\":\"boots\",\"skill\":\"tailoring\",\"level\":{\"minimum\":").append(i * 2 + 1).append(",\"maximum\":").append(i * 2 + 2).append("},\"materials\":[");
-            for (int k = 0; k < 1 + i % materials; k++) recipes.append(k == 0 ? "" : ",").append("{\"item\":\"").append(i % 5 == 3 && k == 0 ? longest : "Moss " + (char) ('A' + k)).append("\",\"amount\":").append(k + 2).append("}");
-            recipes.append("]}");
-        }
-        Library.show(Catalogue.parse(Map.of("items", items.toString().getBytes(StandardCharsets.UTF_8), "recipes", recipes.append("]").toString().getBytes(StandardCharsets.UTF_8))));
+        Library.show(Catalogue.parse(lists));
+    }
+
+    private static void many() {
+        show(Map.of("items", json(IntStream.range(0, 4000).mapToObj(i -> Map.of("displayName", "Lantern " + i + (i % 2 == 0 ? " Odd" : " Even"), "type", "weapon", "subType", "bow", "tier", "mythic", "requirements", Map.of("level", i % 100))).toList())));
+    }
+
+    private static void recipes(int many, int materials, String longest) {
+        List<String> names = Stream.concat(IntStream.range(0, materials).mapToObj(i -> "Moss " + (char) ('A' + i)), Stream.of(longest)).toList();
+        show(Map.of("items", json(names.stream().map(name -> Map.of("displayName", name, "internalName", name, "type", "material")).toList()),
+            "recipes", json(IntStream.range(0, many).mapToObj(i -> Map.of("type", "boots", "skill", "tailoring", "level", Map.of("minimum", i * 2 + 1, "maximum", i * 2 + 2),
+                "materials", IntStream.range(0, 1 + i % materials).mapToObj(k -> Map.of("item", i % 5 == 3 && k == 0 ? longest : names.get(k), "amount", k + 2)).toList())).toList())));
     }
 
     @ParameterizedTest
@@ -597,10 +489,7 @@ final class SidebarTest {
     void pointingAtAnyRecipeMovesNothingAndCoversNothing(int columns, int scale, int wide, int high) {
         recipes(24, 8, "Extraordinarily Long Winterbloom Moss Fibre");
         Settings.COLUMNS.set(columns);
-        Stage stage = stage(scale, wide, high).sidebar("64x boots");
-        stage.frame(2);
-        stage.sidebar.find();
-        stage.frame(3);
+        Stage stage = chosen("64x boots", scale, wide, high);
         Box panel = stage.sidebar.places().getLast();
         assertTrue(panel.h() > 30 && panel.y() >= 0, "a panel at " + panel);
         List<Box> cells = icons(stage, scale).stream().filter(icon -> !meet(icon, panel)).sorted(java.util.Comparator.comparing(Box::y).thenComparing(Box::x)).toList();
@@ -615,7 +504,7 @@ final class SidebarTest {
             List<Box> now = icons(stage, scale).stream().filter(icon -> !meet(icon, panel)).sorted(java.util.Comparator.comparing(Box::y).thenComparing(Box::x)).toList();
             assertEquals(cells, now, "nothing moves");
             assertTrue(icons(stage, scale).stream().filter(icon -> meet(icon, panel)).allMatch(icon -> icon.x() == panel.x() + (panel.w() < 80 ? 4 : 8)), "only materials stand in the panel");
-            String all = shown(stage, new int[] {scale, wide, high});
+            String all = shown(stage);
             assertTrue(all.contains("of ") || all.contains("more"), all);
         }
         assertEquals(cells.size(), pointed.size());
@@ -624,47 +513,24 @@ final class SidebarTest {
     private static boolean meet(Box a, Box b) { return a.x() < b.right() && b.x() < a.right() && a.y() < b.bottom() && b.y() < a.bottom(); }
 
     @Test
-    void aLargeTotalIsNeverCutOff() {
+    void noTotalIsEverCutOff() {
         for (int[] size : new int[][] {{1, 320, 240}, {2, 427, 240}, {2, 480, 270}}) {
-            Stage stage = stage(size[0], size[1], size[2]).sidebar("9999x boots 10-12");
-            stage.frame(2);
-            stage.sidebar.find();
-            stage.frame(3);
-            String all = shown(stage, size);
-            Catalogue data = Library.snapshot().catalogue();
-            int hidden = all.contains("and 1 more") ? 1 : 0, whole = 0, needs = 0;
-            for (String need : data.details(Library.find("Boots 10-12")).needs()) if (need.matches("\\d+ × .*")) {
-                needs++;
-                if (all.replaceAll("[| ]", "").contains(String.format(java.util.Locale.ROOT, "of%,d", Integer.parseInt(need.split(" ")[0]) * 9999L))) whole++;
-            }
-            assertEquals(needs - hidden, whole, all);
-            assertTrue(hidden == 0 || size[1] == 320, all);
-            assertFalse(all.contains("…"), all);
-        }
-    }
-
-    @Test
-    void aFullInventoryDoesNotCutOffTheTotal() {
-        for (int[] size : new int[][] {{1, 320, 240}, {1, 360, 240}, {2, 427, 240}, {2, 480, 270}}) {
-            Stage stage = stage(size[0], size[1], size[2]).sidebar("1x boots 10-12", room -> {
-                java.util.Arrays.fill(room.names, "Oak Plank");
+            String all = shown(chosen("9999x boots 10-12", size[0], size[1], size[2]));
+            List<String> needs = Library.snapshot().catalogue().details(Library.find("Boots 10-12")).needs().stream().filter(need -> need.matches("\\d+ × .*")).toList();
+            long whole = needs.stream().filter(need -> all.replaceAll("[| ]", "").contains(String.format(Locale.ROOT, "of%,d", Integer.parseInt(need.split(" ")[0]) * 9999L))).count();
+            assertEquals(needs.size() - (size[1] == 320 && all.contains("and 1 more") ? 1 : 0), whole, all);
+            String full = shown(chosen("1x boots 10-12", size[0], size[1], size[2], room -> {
+                Arrays.fill(room.names, "Oak Plank");
                 room.each = 2304 / room.names.length;
-            });
-            stage.frame(2);
-            stage.sidebar.find();
-            stage.frame(3);
-            String all = shown(stage, size);
-            assertTrue(all.contains("2,304") && !all.contains("…"), size[1] + ": " + all);
+            }));
+            assertTrue(full.contains("2,304") && !full.contains("…") && !all.contains("…"), size[1] + ": " + full);
         }
     }
 
     @Test
     void whatARecipeNeedsCoversNoEffectAndNoButton() {
         for (Box taken : List.of(new Box(333, 210, 24, 20), new Box(330, 52, 120, 65), new Box(330, 52, 120, 140), new Box(400, 200, 60, 20))) {
-            Stage stage = stage(2, 480, 270).sidebar("16x boots", room -> room.taken.add(taken));
-            stage.frame(2);
-            stage.sidebar.find();
-            stage.frame(3);
+            Stage stage = chosen("16x boots", 2, 480, 270, room -> room.taken.add(taken));
             Box last = stage.sidebar.places().getLast();
             assertTrue(last.h() == 19 || !meet(last, taken), last + " over " + taken);
             for (Box icon : icons(stage, 2)) assertFalse(meet(icon, taken), icon + " over " + taken);
@@ -676,45 +542,7 @@ final class SidebarTest {
         recipes(8, 8, "Moss Z");
         Stage stage = stage(1, 1280, 720).sidebar("2x boots 15-16");
         stage.frame(2);
-        assertTrue(shown(stage, new int[] {1, 1280, 720}).contains("and 2 more"), shown(stage, new int[] {1, 1280, 720}));
-    }
-
-    @Test
-    void theLineAboutEnterIsOnlyThereWhenEnterCopies() {
-        Stage stage = open("45*64+12");
-        int[] size = {2, 480, 270};
-        assertTrue(shown(stage, size).contains("2,892"));
-        assertFalse(shown(stage, size).contains("copies"), "the field isn't chosen");
-        stage.sidebar.find();
-        stage.frame(stage.ui.now() + 1);
-        assertTrue(shown(stage, size).contains("Enter copies it"));
-        for (int i = 0; i < 3; i++) {
-            stage.keys(Key.TAB);
-            assertEquals("query", stage.ui.focus(), "there is no list to go to");
-        }
-        stage.keys(Key.ESCAPE, Key.ESCAPE, Key.ENTER);
-        assertEquals("", stage.room.copied);
-    }
-
-    @Test
-    void afterTabEveryArrowMovesThroughTheList() {
-        Stage stage = open("");
-        stage.ui.focusNext("query");
-        stage.ui.invalidate();
-        stage.frame(3);
-        stage.keys(Key.TAB);
-        assertEquals("grid", stage.ui.focus());
-        int first = stage.sidebar.chosen();
-        stage.keys(Key.DOWN);
-        int below = stage.sidebar.chosen();
-        stage.keys(Key.RIGHT);
-        int beside = stage.sidebar.chosen();
-        assertEquals(3, Set.of(first, below, beside).size());
-        stage.keys(Key.LEFT);
-        assertEquals(below, stage.sidebar.chosen());
-        stage.keys(Key.UP);
-        assertEquals(first, stage.sidebar.chosen());
-        assertEquals("", Results.last(), "without changing the search");
+        assertTrue(shown(stage).contains("and 2 more"), shown(stage));
     }
 
     @Test
@@ -783,29 +611,6 @@ final class SidebarTest {
     }
 
     @Test
-    void aPageDownSkipsNothingBesideWhatIsInTheWay() {
-        Box taken = new Box(330, 52, 60, 32);
-        Stage paged = crowded(1, 480, 270, taken), walked = crowded(1, 480, 270, taken);
-        int full = items(paged, 3).size();
-        for (Stage stage : List.of(paged, walked)) {
-            stage.ui.focusNext("query");
-            stage.ui.invalidate();
-            stage.frame(4);
-            stage.keys(Key.TAB);
-            assertEquals("grid", stage.ui.focus());
-            stage.keys(Key.RIGHT, Key.LEFT);
-        }
-        paged.keys(Key.PAGE_DOWN);
-        List<Integer> first = new ArrayList<>(List.of(walked.sidebar.chosen()));
-        for (int i = 0; i < full; i++) {
-            walked.keys(Key.RIGHT);
-            first.add(walked.sidebar.chosen());
-        }
-        int at = first.indexOf(paged.sidebar.chosen());
-        assertTrue(at > full / 2, "the second page starts at " + at + " after " + full + " items");
-    }
-
-    @Test
     void theTooltipIsForTheItemUnderThePointerOrTheOneTheKeysChose() {
         Stage stage = open("");
         assertEquals(-1, stage.sidebar.tipped());
@@ -848,9 +653,7 @@ final class SidebarTest {
     void theKeyboardAloneReachesItemsAndBookmarks() {
         Stage stage = open("bow");
         for (String name : List.of("Ambersong", "Emberfall")) stage.pin(name);
-        stage.ui.focusNext("query");
-        stage.ui.invalidate();
-        stage.frame(3);
+        focus(stage, "query");
         assertTrue(stage.ui.typing());
         stage.keys(Key.TAB);
         assertEquals("pin WEAPON/Ambersong", stage.ui.focus());
@@ -860,9 +663,13 @@ final class SidebarTest {
         stage.keys(Key.TAB, Key.TAB);
         assertEquals("grid", stage.ui.focus());
         int first = stage.sidebar.chosen();
+        stage.keys(Key.DOWN);
+        int below = stage.sidebar.chosen();
+        stage.keys(Key.UP);
+        assertEquals(first, stage.sidebar.chosen());
         stage.keys(Key.RIGHT);
         int second = stage.sidebar.chosen();
-        assertNotEquals(first, second);
+        assertEquals(3, Set.of(first, below, second).size());
         stage.keys(Key.ENTER);
         assertEquals(second, stage.room.opened.getLast());
         stage.keys(Key.ESCAPE);

@@ -35,7 +35,7 @@ public final class Notices extends Element {
 
     @Override
     protected void paint(Paint p) {
-        Dots dots = example.draw(side, wide, p::width, (text, x, y, color, seen) -> p.text(text, x, y, wide, color));
+        Dots dots = example.draw(side, wide, p::width, (text, x, y, scale, color, seen) -> p.text(text, x, y, wide, color, color, scale));
         for (int i = 0; i < dots.count(); i++) p.box(dots.get(i, 0), dots.get(i, 1), dots.get(i, 2), dots.get(i, 3)).fill(dots.get(i, 4));
         example.words();
     }

@@ -8,7 +8,7 @@ import java.io.IOException;
 import java.util.Arrays;
 import java.util.List;
 import java.util.stream.IntStream;
-import odyssey.preview.Letters;
+import odyssey.Screen;
 import odyssey.preview.PartsView;
 import odyssey.preview.Preview;
 import org.junit.jupiter.api.Test;
@@ -21,7 +21,7 @@ final class KeyTest {
     @ParameterizedTest
     @ValueSource(booleans = {false, true})
     void touchingLightsAKeyAndPressingSinksIt(boolean contrast) throws IOException {
-        Preview.Stage stage = new Preview.Stage(Letters.own(), DOT, 0xFF4F7DF3, 0xFFC4D7FF, true);
+        Preview.Stage stage = Screen.stage(DOT, true);
         stage.ui.theme(new Theme(0xFF4F7DF3, 0xFFC4D7FF, contrast));
         stage.ui.open(new PartsView(), 0);
         stage.frame(1);
@@ -33,7 +33,7 @@ final class KeyTest {
         assertTrue(Color.contrast(hot[2], 0xFF000000) > Color.contrast(rest[2], 0xFF000000) + .2, "touching does not show");
         stage.ui.press();
         stage.frame(1.002f);
-        assertEquals(rest[0] + 2 * DOT, sign(stage.ui)[0]);
+        assertEquals(rest[0] + DOT, sign(stage.ui)[0]);
         stage.ui.release();
         stage.ui.point(0, 0);
         stage.frame(1.003f);
@@ -42,7 +42,7 @@ final class KeyTest {
 
     @Test
     void anIconSaysItsNameTheMomentItIsTouched() throws IOException {
-        Preview.Stage stage = new Preview.Stage(Letters.own(), DOT, 0xFF4F7DF3, 0xFFC4D7FF, true);
+        Preview.Stage stage = Screen.stage(DOT, true);
         stage.ui.open(new PartsView(), 0);
         stage.frame(1);
         int[] key = sign(stage.ui);
@@ -55,13 +55,8 @@ final class KeyTest {
 
     @Test
     void inTheSimpleLookNothingShowsThroughAName() throws IOException {
-        Preview.Stage stage = new Preview.Stage(Letters.own(), DOT, 0xFF4F7DF3, 0xFFC4D7FF, true);
-        stage.ui.open(new Ui.View() {
-            @Override
-            public String title() { return "Test"; }
-            @Override
-            public Node build(Ui ui) { return Node.stack(Node.text("Under", Theme.TEXT).at(50, 40), Node.text("Beside", Theme.TEXT).at(150, 40), new Parts(ui).key(Icon.PLAY, "Play", false, () -> {}).at(50, 54)).size(448, 248); }
-        }, 0);
+        Preview.Stage stage = Screen.stage(DOT, true);
+        stage.ui.open(Screen.view(ui -> Node.stack(Node.text("Under", Theme.TEXT).at(50, 40), Node.text("Beside", Theme.TEXT).at(150, 40), new Parts(ui).key(Icon.PLAY, "Play", false, () -> {}).at(50, 54)).size(448, 248)), 0);
         assertEquals(List.of("Under", "Beside"), names(stage.ui, 1));
         stage.point(58, 62);
         assertEquals(List.of("Beside", "Play"), names(stage.ui, 1.001f));
@@ -69,7 +64,7 @@ final class KeyTest {
 
     @Test
     void inAScrolledListOnlyWhatIsUnderTheNameGoes() throws IOException {
-        Preview.Stage stage = new Preview.Stage(Letters.own(), DOT, 0xFF4F7DF3, 0xFFC4D7FF, true);
+        Preview.Stage stage = Screen.stage(DOT, true);
         stage.ui.open(new Ui.View() {
             @Override
             public String title() { return "Test"; }

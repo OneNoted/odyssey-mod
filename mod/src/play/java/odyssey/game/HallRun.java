@@ -21,6 +21,7 @@ import odyssey.net.Model;
 import odyssey.net.Server;
 import odyssey.net.Wire;
 import odyssey.platform.Client;
+import odyssey.ui.Told;
 
 @SuppressWarnings("UnstableApiUsage")
 public final class HallRun {
@@ -35,7 +36,6 @@ public final class HallRun {
     private boolean quoted, requestedImage, replayedGuest, pinged;
     private int ended;
     private boolean refused;
-    private final boolean extended = Boolean.getBoolean("play.extended");
     private volatile long started;
 
     public HallRun(ClientGameTestContext game, Consumer<String> shot) {
@@ -158,7 +158,7 @@ public final class HallRun {
             shot.accept("hall-guest");
             step("revoke");
             access("none");
-            if (extended) await(() -> ended == 1);
+            await(() -> ended == 1);
             checkDraft("Unfinished draft");
             shot.accept("hall-revoked");
             erase("Unfinished draft");
@@ -171,85 +171,75 @@ public final class HallRun {
             await(() -> Model.current().access().accounts().stream().anyMatch(a -> accounts[1].uuid().toString().equals(a.uuid())));
             if (!owner.equals(Model.current().access().person())) throw new AssertionError("Person changed");
             send("Before restart", 2);
-            if (extended) {
-                game.runOnClient(mc -> {
-                    int reads = odyssey.play.Run.ChatFault.reads;
-                    LocalChat.item();
-                    if (odyssey.play.Run.ChatFault.reads != reads + 1 || GuardRun.relays != 1) throw new AssertionError("Expected only the member item to be relayed");
-                });
-                await(() -> requestedImage);
-                System.out.println("[play] member item read and relayed once");
-                step("item");
-                String draft = odyssey.chat.Lines.reply("missing") + "Unsent reply";
-                type(draft);
-                input.pressKey(InputConstants.KEY_RETURN);
-                input.holdKey(InputConstants.KEY_W);
-                try {
-                    await(() -> refused);
-                    game.waitTicks(4);
-                    if (!game.computeOnClient(mc -> Client.shown() == null)) throw new AssertionError("Refusal interrupted walking");
-                } finally { input.releaseKey(InputConstants.KEY_W); }
-                input.pressKey(InputConstants.KEY_T);
-                game.waitTicks(3);
-                if (!game.computeOnClient(mc -> ChatBar.guard(draft))) throw new AssertionError("Missing refused reply");
-                shot.accept("hall-refused");
-                erase(draft);
-                type("Restart draft");
-                shot.accept("hall-before");
-            }
+            game.runOnClient(mc -> {
+                int reads = odyssey.play.Run.ChatFault.reads;
+                LocalChat.item();
+                if (odyssey.play.Run.ChatFault.reads != reads + 1 || GuardRun.relays != 1) throw new AssertionError("Expected only the member item to be relayed");
+            });
+            await(() -> requestedImage);
+            System.out.println("[play] member item read and relayed once");
+            step("item");
+            String draft = odyssey.chat.Lines.reply("missing") + "Unsent reply";
+            type(draft);
+            input.pressKey(InputConstants.KEY_RETURN);
+            input.holdKey(InputConstants.KEY_W);
+            try {
+                await(() -> refused);
+                game.waitTicks(4);
+                if (!game.computeOnClient(mc -> Client.shown() == null)) throw new AssertionError("Refusal interrupted walking");
+            } finally { input.releaseKey(InputConstants.KEY_W); }
+            input.pressKey(InputConstants.KEY_T);
+            game.waitTicks(3);
+            if (!game.computeOnClient(mc -> ChatBar.guard(draft))) throw new AssertionError("Missing refused reply");
+            shot.accept("hall-refused");
+            erase(draft);
+            type("Restart draft");
+            shot.accept("hall-before");
             int before = sessions;
             step("restart");
-            if (extended) {
-                await(() -> !Chat.connection().online());
-                checkDraft("Restart draft");
-                shot.accept("hall-restart");
-            }
+            await(() -> !Chat.connection().online());
+            checkDraft("Restart draft");
+            shot.accept("hall-restart");
             await(() -> sessions > before && Chat.reading() && Chat.connection().online());
-            if (extended) {
-                await(() -> messages.contains(DEPARTED));
-                if (!replayedGuest || !game.computeOnClient(mc -> LocalChat.contains("Lark: " + DEPARTED)))
-                    throw new AssertionError("Missing author on replay after the guest left");
-                System.out.println("[play] Lark absent from people, author and rendered name preserved after restart");
-                shot.accept("hall-resumed");
-                erase("Restart draft");
-            }
+            await(() -> messages.contains(DEPARTED));
+            if (!replayedGuest || !game.computeOnClient(mc -> LocalChat.contains("Lark: " + DEPARTED)))
+                throw new AssertionError("Missing author on replay after the guest left");
+            System.out.println("[play] Lark absent from people, author and rendered name preserved after restart");
+            shot.accept("hall-resumed");
+            erase("Restart draft");
             step("after");
             await(() -> messages.contains("Welcome back"));
-            if (extended && !quoted) throw new AssertionError("No quote on Discord reply");
-            send("After restart", extended ? 4 : 3);
-            if (extended) {
-                await(() -> messages.stream().anyMatch(text -> text.contains("<:wave:")));
-                input.pressKey(InputConstants.KEY_T);
-                game.waitTicks(12);
-                if (!pinged || !game.computeOnClient(mc -> LocalChat.contains("Ready @Warden"))) throw new AssertionError("Missing role ping");
-                shot.accept("hall-chat");
-                if (!game.computeOnClient(mc -> LocalChat.underlined("@Warden"))) throw new AssertionError("The ping isn't marked, its message came before the roles");
-                game.runOnClient(mc -> LocalChat.picture());
-                game.waitTicks(14);
-                await(LocalChat::pictureReady);
-                shot.accept("hall-picture");
-                input.pressKey(InputConstants.KEY_ESCAPE);
-            }
+            if (!quoted) throw new AssertionError("No quote on Discord reply");
+            send("After restart", 4);
+            await(() -> messages.stream().anyMatch(text -> text.contains("<:wave:")));
+            input.pressKey(InputConstants.KEY_T);
+            game.waitTicks(12);
+            if (!pinged || !game.computeOnClient(mc -> LocalChat.contains("Ready @Warden"))) throw new AssertionError("Missing role ping");
+            shot.accept("hall-chat");
+            if (!game.computeOnClient(mc -> LocalChat.underlined("@Warden"))) throw new AssertionError("The ping isn't marked, its message came before the roles");
+            game.runOnClient(mc -> LocalChat.picture());
+            game.waitTicks(14);
+            await(LocalChat::pictureReady);
+            shot.accept("hall-picture");
+            input.pressKey(InputConstants.KEY_ESCAPE);
             game.waitTicks(10);
             shot.accept("hall-reconnected");
             if (java.util.Collections.frequency(messages, "Welcome back") != 1) throw new AssertionError("Repeated message");
-            if (extended && java.util.Collections.frequency(messages, DEPARTED) != 1) throw new AssertionError("Repeated guest replay");
-            if (extended && ended != 1) throw new AssertionError("Guest expiry notice repeated");
+            if (java.util.Collections.frequency(messages, DEPARTED) != 1) throw new AssertionError("Repeated guest replay");
+            if (ended != 1) throw new AssertionError("Guest expiry notice repeated");
             if (messages.contains("Guild only")) throw new AssertionError("Late guild text reached the guest");
-            if (extended) {
-                if (game.computeOnClient(mc -> Client.shown() instanceof ChatScreen)) input.pressKey(InputConstants.KEY_ESCAPE);
-                input.setCursorPos(960, 540);
-                game.runOnClient(mc -> LocalChat.home());
-                game.waitTicks(16);
-                await(() -> Stage.main().open() && "Home".equals(Stage.main().ui().title()) && !odyssey.ui.PictureProof.unlink(Stage.main().ui()));
-                shot.accept("hall-linked");
-                var screen = game.computeOnClient(mc -> Client.shown());
-                step("unlink");
-                access("unlinked");
-                await(() -> Client.shown() == screen && !LocalChat.tabs().contains("Shop") && odyssey.ui.PictureProof.unlink(Stage.main().ui()));
-                shot.accept("hall-unlinked");
-                System.out.println("[play] role ping received, Home changed in place after unlink");
-            }
+            if (game.computeOnClient(mc -> Client.shown() instanceof ChatScreen)) input.pressKey(InputConstants.KEY_ESCAPE);
+            input.setCursorPos(960, 540);
+            game.runOnClient(mc -> LocalChat.show("Home"));
+            game.waitTicks(16);
+            await(() -> Stage.main().open() && "Home".equals(Stage.main().ui().title()) && !Told.of(Stage.main().ui()).contains("Link your account"));
+            shot.accept("hall-linked");
+            var screen = game.computeOnClient(mc -> Client.shown());
+            step("unlink");
+            access("unlinked");
+            await(() -> Client.shown() == screen && !LocalChat.tabs().contains("Shop") && Told.of(Stage.main().ui()).contains("Link your account"));
+            shot.accept("hall-unlinked");
+            System.out.println("[play] role ping received, Home changed in place after unlink");
             step("done");
         } catch (Exception failed) {
             throw new AssertionError(failed);

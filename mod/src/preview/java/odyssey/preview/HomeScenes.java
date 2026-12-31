@@ -16,7 +16,6 @@ import odyssey.net.Standing;
 import odyssey.preview.Preview.Stage;
 import odyssey.shop.ShopView;
 import odyssey.ui.Key;
-import odyssey.ui.Node;
 import odyssey.ui.Ui;
 
 public final class HomeScenes {
@@ -94,7 +93,7 @@ public final class HomeScenes {
 
     public static void play(String scene, Stage stage) { ALL.get(scene).accept(stage); }
 
-    private static void person(Stage stage) { if (stage.ui.wide() >= stage.ui.pageWide()) stage.press("Bartholomew of the Seventeen Quiet Lanterns"); }
+    private static void person(Stage stage) { if (stage.ui.wide() >= 432) stage.press("Bartholomew of the Seventeen Quiet Lanterns"); }
 
     private static void tabs(Stage stage, Asks asks) {
         Map<String, Supplier<Ui.View>> tabs = new LinkedHashMap<>();

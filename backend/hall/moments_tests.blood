@@ -14,7 +14,7 @@ test "A private preview reaches both games without changing any record" {
         }
         let menu = signed(svc,"jump")
         let page = press(mut db,mut svc,menu,["progression"])?
-        assert page.contains("Preview") && page.contains("Shards")
+        assert page.contains("Preview") && page.contains("Edels")
         let id = signed(svc,"demo")
         let _ = press(mut db,mut svc,id,["level"],"","1","0")?
         let _ = press(mut db,mut svc,id,["level"],"","2")?

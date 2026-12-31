@@ -1,61 +1,91 @@
 package odyssey.game;
 
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Optional;
+import java.util.Set;
 import java.util.UUID;
+import net.minecraft.SharedConstants;
 import net.minecraft.client.Minecraft;
+import net.minecraft.client.gui.components.EditBox;
+import net.minecraft.client.gui.screens.ChatScreen;
+import net.minecraft.network.chat.ClickEvent;
 import net.minecraft.network.chat.Component;
-import net.minecraft.network.chat.HoverEvent;
+import net.minecraft.network.chat.Style;
 import net.minecraft.network.protocol.game.ClientboundSystemChatPacket;
+import net.minecraft.resources.Identifier;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.Items;
+import odyssey.Brand;
+import odyssey.chat.Film;
+import odyssey.level.LevelView;
+import odyssey.level.Progress;
+import odyssey.level.Sign;
 import odyssey.net.Bridge;
 import odyssey.net.Server;
+import odyssey.net.Standing;
+import odyssey.net.Wire;
 import odyssey.platform.Client;
 import odyssey.platform.mixin.ChatComponentMixin;
+import odyssey.play.Secret;
+import odyssey.play.mixin.ChatClick;
 import odyssey.play.mixin.ChatRows;
+import odyssey.ui.Ui;
 
 public final class LocalChat {
     private LocalChat() {}
 
-    public static odyssey.ui.Ui.View level() { return new odyssey.level.LevelView(odyssey.level.Progress::current, Home.DOOR); }
+    public static void connect() { connect(58482); }
 
-    public static void clear() { Client.chat().clearMessages(true); }
+    public static void connect(int port) {
+        var user = new Server.Player(UUID.fromString("b7a22000-0000-4000-8000-00000000000b"), "Brannoc", proof -> {
+            if (!proof.matches("[0-9a-f]{40}")) throw new AssertionError("Invalid local proof");
+        });
+        Chat.bridge = new Bridge(new Server("http://127.0.0.1:" + port, true), user, SharedConstants.getCurrentVersion().name());
+    }
 
-    private static java.util.List<?> rows() { return ((ChatRows) Client.chat()).play$rows(); }
+    public static void kick() { Chat.close(); }
 
+    public static Ui.View level() { return new LevelView(Progress::current, Home.DOOR); }
+    public static Set<String> tabs() { return Commands.tabs().keySet(); }
+    public static void show(String tab) { Stage.main().open(Commands.tabs().get(tab).get()); }
+    public static Standing standing() { return Home.shown(); }
+    public static boolean remembered() { return java.nio.file.Files.exists(Mod.FOLDERS.home()); }
+
+    public static void popups() {
+        Rewards.progress("shown", "raid", "Complete 2 guild raids", 1, 1, 2);
+        Rewards.pop(Sign.SHARD, "Boat race", "", 40);
+    }
+
+    public static int shopPage() {
+        Object view = Stage.main().ui().view();
+        return (int) Secret.get(view.getClass(), view, "page");
+    }
+
+    private static List<?> rows() { return ((ChatRows) Client.chat()).play$rows(); }
     public static int lines() { return rows().size(); }
 
-    private static String rendered(Object row) {
+    private static String rendered(Object row, boolean marked) {
         var text = new StringBuilder();
         TestItem.content(row).accept((index, style, value) -> {
-            text.appendCodePoint(value);
+            if (!marked || style.isUnderlined()) text.appendCodePoint(value);
             return true;
         });
         return text.toString();
     }
 
-    public static boolean contains(String text) {
-        return rows().stream().anyMatch(row -> rendered(row).contains(text));
-    }
-
-    public static boolean underlined(String text) {
-        return rows().stream().anyMatch(row -> {
-            var marked = new StringBuilder();
-            TestItem.content(row).accept((at, style, point) -> {
-                if (style.isUnderlined()) marked.appendCodePoint(point);
-                return true;
-            });
-            return marked.toString().equals(text);
-        });
-    }
+    public static boolean contains(String text) { return rows().stream().anyMatch(row -> rendered(row, false).contains(text)); }
+    public static boolean underlined(String text) { return rows().stream().anyMatch(row -> rendered(row, true).equals(text)); }
+    public static boolean deleted() { return rendered(rows().getFirst(), false).contains("Message deleted"); }
+    public static boolean faces() { return contains("■"); }
+    public static boolean labels() { return contains(":wave:") && !faces(); }
+    public static boolean unread() { return ((ChatComponentMixin) Client.chat()).odyssey$unread(); }
 
     public static String top() {
         var chat = Client.chat();
-        return rendered(rows().get(((ChatComponentMixin) chat).odyssey$scroll() + chat.getLinesPerPage() - 1));
+        return rendered(rows().get(((ChatComponentMixin) chat).odyssey$scroll() + chat.getLinesPerPage() - 1), false);
     }
-
-    public static boolean unread() { return ((ChatComponentMixin) Client.chat()).odyssey$unread(); }
-    public static boolean latest() { return ((ChatComponentMixin) Client.chat()).odyssey$scroll() == 0 && !unread(); }
-    public static boolean deleted() { return rendered(rows().getFirst()).contains("Message deleted"); }
 
     public static void scroll() {
         var chat = Client.chat();
@@ -63,117 +93,52 @@ public final class LocalChat {
         chat.scrollChat(6);
     }
 
-    public static void leaves() {
-        try {
-            var popup = Class.forName("com.seqwawa.seq.ui.unlock.UnlockPopup");
-            var overlay = Class.forName("com.seqwawa.seq.ui.unlock.UnlockOverlay");
-            var data = new com.google.gson.JsonObject();
-            data.addProperty("leaf", 27);
-            data.addProperty("detail", "Old Mill");
-            data.addProperty("source", "war");
-            var reward = popup.getMethod("fromEvent", String.class, data.getClass()).invoke(null, "leaf_earned", data);
-            overlay.getMethod("enqueue", popup).invoke(overlay.getMethod("getInstance").invoke(null), reward);
-        } catch (ReflectiveOperationException changed) { throw new AssertionError(changed); }
-    }
-
-    public static boolean once(String text) {
-        return rows().stream().filter(row -> rendered(row).contains(text)).count() == 1;
-    }
-
-    public static void guild(String text) { guild(Component.literal(" " + text)); }
-
-    public static boolean labels() { return contains(":wave:") && !faces(); }
-    public static boolean faces() { return contains("■"); }
-
     public static void evict() {
         String wave = "<:wave:910000000000000055>";
-        var row = new odyssey.net.Wire.Chat(1, "crowd", "discord", "guest", null, null, null, wave, null, null, null, null, null);
-        Pictures.append(Component.empty(), wave.repeat(256), row, net.minecraft.network.chat.Style.EMPTY);
+        var row = new Wire.Chat(1, "crowd", "discord", "guest", null, null, null, wave, null, null, null, null, null);
+        Pictures.append(Component.empty(), wave.repeat(256), row, Style.EMPTY);
     }
 
-    public static void kick() { Chat.close(); }
-
-    public static void connect() { connect(58482); }
-
-    public static java.util.Set<String> tabs() { return Commands.tabs().keySet(); }
-    public static void show(String tab) { Stage.main().open(Commands.tabs().get(tab).get()); }
-    public static void home() { Stage.main().open(Commands.tabs().get("Home").get()); }
-    public static odyssey.net.Standing standing() { return Home.shown(); }
-    public static boolean remembered() { return java.nio.file.Files.exists(Mod.FOLDERS.home()); }
-    public static void settings() { Stage.main().open(Commands.settings()); }
-    public static int shopPage() {
-        try {
-            Object view = Stage.main().ui().view();
-            var page = view.getClass().getDeclaredField("page");
-            page.setAccessible(true);
-            return page.getInt(view);
-        } catch (ReflectiveOperationException changed) { throw new AssertionError(changed); }
+    public static long emoji() {
+        long bytes = 0;
+        int count = 0;
+        for (var entry : ((Map<?, ?>) Secret.get(Emoji.class, null, "icons")).entrySet()) {
+            Object icon = entry.getValue();
+            if (icon == null || !entry.getKey().toString().endsWith(".gif")) continue;
+            var film = (Film.Timing) Secret.get(icon.getClass(), icon, "timing");
+            if (film.ends().length != 12) throw new AssertionError("Animation truncated");
+            bytes += 4L * film.width() * film.height() * film.columns() * film.rows();
+            count++;
+        }
+        return count == 50 ? bytes : 0;
     }
 
-    public static int frame() {
-        try {
-            var field = Pictures.class.getDeclaredField("large");
-            field.setAccessible(true);
-            Object large = field.get(null);
-            var frame = large.getClass().getDeclaredMethod("frame");
-            frame.setAccessible(true);
-            return (int) frame.invoke(large);
-        } catch (ReflectiveOperationException changed) { throw new AssertionError(changed); }
+    public static String draft(ChatScreen screen) {
+        for (var child : screen.children()) if (child instanceof EditBox box) return box.getValue();
+        return "";
     }
 
     public static boolean large() { return Pictures.open(); }
     public static boolean pictureReady() { return Pictures.page() != null; }
 
-    public static boolean caption(String expected) {
-        return Pictures.page() != null && odyssey.ui.PictureProof.shows(Stage.overlay().ui(), expected);
-    }
-
-    public static String draft(net.minecraft.client.gui.screens.ChatScreen screen) {
-        for (var child : screen.children()) if (child instanceof net.minecraft.client.gui.components.EditBox box) return box.getValue();
-        return "";
-    }
-
-    public static void warm(net.fabricmc.fabric.api.client.gametest.v1.context.ClientGameTestContext game) {
-        game.runOnClient(mc -> home());
-        game.waitTicks(30);
-        game.runOnClient(mc -> odyssey.platform.Client.show(null));
-        game.waitTicks(20);
-    }
-
-    public static void connect(int port) {
-        var user = new Server.Player(UUID.fromString("b7a22000-0000-4000-8000-00000000000b"), "Brannoc", proof -> {
-            if (!proof.matches("[0-9a-f]{40}")) throw new AssertionError("Invalid local proof");
-        });
-        Chat.bridge = new Bridge(new Server("http://127.0.0.1:" + port, true), user, net.minecraft.SharedConstants.getCurrentVersion().name());
-    }
-
-    public static boolean confirm() {
-        return Chat.link(net.minecraft.network.chat.Style.EMPTY.withClickEvent(Chat.LINK));
+    public static int frame() {
+        Object large = Secret.get(Pictures.class, null, "large");
+        return (int) Secret.call(large.getClass(), large, "frame");
     }
 
     public static void picture() {
-        for (String id : java.util.List.of(odyssey.Brand.ID, "other")) {
-            var key = new net.minecraft.network.chat.ClickEvent.Custom(net.minecraft.resources.Identifier.fromNamespaceAndPath(id, "picture/expired"), java.util.Optional.empty());
-            if (Pictures.click(net.minecraft.network.chat.Style.EMPTY.withClickEvent(key)) != id.equals(odyssey.Brand.ID))
-                throw new AssertionError("Wrong custom click owner");
+        for (String id : List.of(Brand.ID, "other")) {
+            var key = new ClickEvent.Custom(Identifier.fromNamespaceAndPath(id, "picture/expired"), Optional.empty());
+            if (Pictures.click(Style.EMPTY.withClickEvent(key)) != id.equals(Brand.ID)) throw new AssertionError("Wrong custom click owner");
         }
-        try {
-            var field = Pictures.class.getDeclaredField("links");
-            field.setAccessible(true);
-            var map = (java.util.LinkedHashMap<?, ?>) field.get(null);
-            var click = (net.minecraft.network.chat.ClickEvent) map.lastEntry().getKey();
-            var screen = (odyssey.play.mixin.ChatClick) odyssey.platform.Client.shown();
-            var style = net.minecraft.network.chat.Style.EMPTY.withClickEvent(click);
-            if (!screen.play$click(style, false) || !Pictures.escape() || !screen.play$click(style, false) || ReleaseRun.clicks != 0)
-                throw new AssertionError("Picture click was swallowed or reached the server");
-        } catch (ReflectiveOperationException failed) { throw new AssertionError(failed); }
+        var links = (LinkedHashMap<?, ?>) Secret.get(Pictures.class, null, "links");
+        var style = Style.EMPTY.withClickEvent((ClickEvent) links.lastEntry().getKey());
+        var screen = (ChatClick) Client.shown();
+        if (!screen.play$click(style, false) || !Pictures.escape() || !screen.play$click(style, false) || ReleaseRun.clicks != 0)
+            throw new AssertionError("Picture click was swallowed or reached the server");
     }
 
-    public static void item() {
-        var item = new ItemStack(Items.APPLE);
-        var body = Component.literal(" [fruit]").withStyle(s -> s.withHoverEvent(TestItem.hover(item)));
-        guild(body);
-    }
+    public static void item() { guild(Component.literal(" [fruit]").withStyle(style -> style.withHoverEvent(TestItem.hover(new ItemStack(Items.APPLE))))); }
 
     static void guild(Component body) {
         var line = Component.empty().withColor(5636095).append("\ue000").append(" ")

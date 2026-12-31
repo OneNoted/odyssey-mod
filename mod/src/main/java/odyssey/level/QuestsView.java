@@ -12,6 +12,7 @@ import odyssey.net.Model;
 import odyssey.ui.Icon;
 import odyssey.ui.Node;
 import odyssey.ui.Parts;
+import odyssey.ui.Kit;
 import odyssey.ui.Theme;
 import odyssey.ui.Ui;
 
@@ -62,63 +63,67 @@ public final class QuestsView implements Ui.View {
         if (before != 0 && before != minute) source.read();
         Model.Me me = now.data().me();
         List<Quests.Group> groups = Quests.groups(me, now.live() ? events : null, source.guest(), time);
-        Node purse = parts.purse(me == null ? null : me.coins());
         if (groups.isEmpty()) {
             boolean on = me != null && (me.quests() != null || me.cards() != null);
-            return parts.page(purse, Where.instead(ui, door, me == null, on ? new Where("No quests right now", "") : new Where("Quests aren't on yet", "")), null);
+            return parts.page(null, Where.instead(ui, door, me == null, on ? new Where("No quests right now", "") : new Where("Quests aren't on yet", "")), null);
         }
-        if (ui.focus().startsWith(ROW)) choose(ui.focus().substring(ROW.length()));
         List<Quest> all = groups.stream().flatMap(group -> group.quests().stream()).toList();
-        Quest shown = all.stream().filter(quest -> quest.id().equals(pick)).findFirst().orElse(all.get(Math.min(place, all.size() - 1)));
-        place = all.indexOf(shown);
-        pick = shown.id();
-        Node list = Node.column().gap(7);
+        if (!pick.isEmpty() && all.stream().noneMatch(quest -> quest.id().equals(pick))) pick = all.get(Math.min(place, all.size() - 1)).id();
+        for (int i = 0; i < all.size(); i++) if (all.get(i).id().equals(pick)) place = i;
+        Node page = Node.column().gap(2).fill();
         for (Quests.Group group : groups) {
-            Node[] rows = group.quests().stream().map(quest -> row(quest, quest == shown)).toArray(Node[]::new);
-            list.with(Node.column(Node.row(Node.text(group.name(), t.soft), Node.space(), Node.text(group.time(), t.quiet)).pad(4, 0).fill(), parts.list(group.quests().indexOf(shown), rows).fill()).gap(5).fill());
+            Node[] facts = facts(Node.text(group.time(), t.bare), null, null, null, null);
+            page.with(Node.row(Node.stack().width(ICON), Node.text(group.name(), t.b), Node.space()).with(facts).gap(GAP).pad(EDGE, 0).center().height(17).fill().key("group " + group.name()));
+            for (Quest quest : group.quests()) page.with(open(quest));
+            page.with(Node.stack().height(3));
         }
-        return parts.page(purse, parts.split(side(shown), list), Where.foot(ui, door));
+        if (!trouble.isEmpty() && all.stream().noneMatch(quest -> quest.id().equals(pick) && more(quest) != null)) page.with(Node.row(Node.stack().width(ICON), Node.text(trouble, Theme.BAD)).gap(GAP).pad(EDGE, 0));
+        return parts.page(null, page.scroll().rail(-9).grow(1), Where.foot(ui, door));
     }
 
-    private void choose(String quest) {
-        if (!quest.equals(pick)) trouble = "";
-        pick = quest;
+    private static final int ICON = 24, GAP = 8, EDGE = 6;
+
+    private Node[] facts(Node time, Node count, Node bar, Node pay, Node end) {
+        boolean wide = ui.wide() >= 560;
+        return new Node[] {wide ? Node.row(time).width(104) : null, Node.row(Node.space(), count).width(wide ? 74 : 62), Node.row(bar).center().width(wide ? 80 : 44), Node.row(Node.space(), pay).width(34), Node.row(Node.space(), end).center().width(9)};
     }
 
-    private Node row(Quest quest, boolean on) {
-        String state = quest.over() ? "" : quest.goal() > 0 ? Quests.count(quest.done(), quest.goal()) : quest.side();
-        Node words = Node.column(Node.row(Node.text(quest.told(), on ? Theme.WHITE : quest.over() ? t.quiet : t.soft), Node.space(), Node.text(state, t.quiet)).gap(6).fill()).gap(3).fill();
-        if (quest.goal() > 0 && !quest.over()) words.with(parts.meter(3, quest.share(), false));
-        Node tick = quest.over() ? Node.stack().size(Icon.TICK.wide, Icon.TICK.tall).paint(p -> p.mark(Icon.TICK, 0, 0, t.icon(Icon.TICK.hue))) : null;
-        return Node.row(parts.thing(quest.thing(), ui.roomy() ? 2 : 1, quest.over() ? .55 : 1), words, tick, Node.row(Node.space(), coins(quest, quest.over() && !on)).width(26)).gap(8).pad(6, 0).center().height(ui.roomy() ? 31 : 23).fill()
-            .key(ROW + quest.id()).says(quest.told(), "Quest", quest.over() ? word(quest) : state, quest.note()).act(() -> choose(quest.id()));
+    private Node open(Quest quest) {
+        Node more = more(quest);
+        boolean on = quest.id().equals(pick) && more != null, over = quest.over(), wide = ui.wide() >= 560;
+        Node state = over || quest.state() == Quest.State.JOINED ? Node.text(word(quest), t.icon(Icon.TICK.hue)) : quest.goal() > 0 ? Node.text(Quests.count(quest.done(), quest.goal()), t.soft) : quest.note().isEmpty() ? null : Node.text(quest.note(), t.soft);
+        Node bar = quest.goal() > 0 ? Kit.thin(wide ? 80 : 44, over ? 1 : quest.share(), over) : quest.state() == Quest.State.JOIN ? parts.button("Join", null, Parts.Kind.MAIN, () -> source.join(quest.id(), this::told)).fill() : null;
+        Node arrow = more == null ? null : Kit.arrow(on);
+        Node name = Node.text(quest.told(), over ? t.quiet : Theme.WHITE);
+        Node line = Node.row(parts.nook(quest.thing(), 2, over ? .55 : 1), wide || quest.side().isEmpty() ? name : Node.column(name, Node.text(quest.side(), t.quiet)).gap(4), Node.space())
+            .with(facts(quest.side().isEmpty() ? null : Node.text(quest.side(), t.quiet), state, bar, quest.coins() > 0 ? Kit.edels(ui, quest.coins(), "+", over ? t.quiet : Theme.WHITE, over ? .75 : 1) : null, arrow)).gap(GAP).pad(EDGE, 0).center().height(28).fill();
+        Node row = Node.column(line).fill().key(ROW + quest.id()).says(quest.told(), "Quest", over ? word(quest) : quest.goal() > 0 ? Quests.count(quest.done(), quest.goal()) : quest.side(), "");
+        if (more != null) row.act(() -> {
+            trouble = "";
+            pick = on ? "" : quest.id();
+        });
+        if (on) row.with(more);
+        return Kit.card(ui, row, on);
     }
 
-    private Node side(Quest quest) {
-        boolean roomy = ui.roomy();
-        Node side = Node.column(parts.thing(quest.thing(), roomy ? 12 : 6, quest.over() ? .55 : 1).yields(), Node.words(quest.told(), Theme.WHITE).center()).center().gap(8).key("side");
-        if (quest.goal() > 0) side.with(Node.text(Quests.count(quest.done(), quest.goal()), Theme.WHITE).scale(roomy ? 3 : 2), parts.meter(roomy ? 7 : 5, quest.over() ? 1 : quest.share(), quest.over()));
-        Node more = Node.column().center().gap(4).fill();
-        if (quest.other().isEmpty()) for (String line : new String[] {quest.side(), quest.note()}) more.with(line.isEmpty() ? null : Node.words(line, t.quiet).center());
-        else more.with(Node.row(Node.text("or " + quest.all() + " days", t.quiet), parts.meter(3, (double) quest.days() / quest.all(), false), Node.text(Quests.count(quest.days(), quest.all()), t.quiet)).gap(6).center().fill());
-        return side.with(more.isEmpty() ? null : more, Node.space(), Node.column(trouble.isEmpty() ? coins(quest, quest.over()) : Node.words(trouble, Theme.BAD).center(), Node.row(buttons(quest)).gap(4).center().height(19).fill()).center().gap(6).fill());
-    }
-
-    private Node[] buttons(Quest quest) {
-        if (quest.over() || quest.state() == Quest.State.JOINED) return new Node[] {Node.space(), Node.text(word(quest), t.soft), Node.space()};
-        if (quest.state() == Quest.State.JOIN) return new Node[] {parts.button("Join", null, Parts.Kind.MAIN, () -> source.join(quest.id(), this::told)).fill()};
-        if (quest.state() == Quest.State.COUNTS) return new Node[0];
-        boolean kept = Tracked.id().equals(quest.id());
-        return new Node[] {parts.button(kept ? "Hide from HUD" : "Show on HUD", null, Parts.Kind.PLAIN, () -> Tracked.keep(kept ? null : quest.id())).fill(),
-            quest.swaps() && now.live() ? parts.button("Swap", null, Parts.Kind.PLAIN, () -> source.swap(quest.id(), this::told)) : null};
+    private Node more(Quest quest) {
+        Node more = Node.column().gap(8).fill();
+        if (!quest.other().isEmpty() && !quest.over()) more.with(Node.row(Node.stack().width(ICON), Node.text("or " + quest.other().substring(0, 1).toLowerCase(java.util.Locale.ROOT) + quest.other().substring(1), t.soft), Node.space())
+            .with(facts(null, Node.text(Quests.count(quest.days(), quest.all()), t.soft), Kit.thin(ui.wide() >= 560 ? 80 : 44, quest.days() / (double) quest.all(), false), null, null)).gap(GAP).pad(EDGE, 0).center().fill());
+        Node keys = Node.row(Node.stack().width(ICON)).gap(GAP).center().pad(EDGE, 0).height(19).fill();
+        if (quest.state() == Quest.State.OPEN) {
+            boolean kept = Tracked.id().equals(quest.id());
+            keys.with(parts.button(kept ? "Hide from HUD" : "Show on HUD", null, Parts.Kind.PLAIN, () -> Tracked.keep(kept ? null : quest.id())), quest.swaps() && now.live() ? parts.button("Swap", null, Parts.Kind.PLAIN, () -> source.swap(quest.id(), this::told)) : null);
+        }
+        if (quest.goal() > 0 && !quest.note().isEmpty()) keys.with(Node.text(quest.note(), t.quiet));
+        if (!trouble.isEmpty() && quest.id().equals(pick)) keys.with(Node.text(trouble, Theme.BAD));
+        return keys.kids().size() > 1 || !more.isEmpty() ? more.with(keys.kids().size() > 1 ? keys : null, Node.stack().height(0)).gap(6) : null;
     }
 
     private void told(String refusal) {
         trouble = refusal == null ? "" : Asks.reason(refusal);
         ui.invalidate();
     }
-
-    private Node coins(Quest quest, boolean quiet) { return quest.coins() > 0 ? parts.shards(quest.coins(), quiet) : null; }
 
     private static String word(Quest quest) {
         return switch (quest.state()) {

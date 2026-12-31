@@ -7,15 +7,18 @@ import java.nio.ByteBuffer;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.TreeMap;
 import java.util.concurrent.CompletableFuture;
 import java.util.function.Consumer;
+import java.util.function.Supplier;
 import odyssey.hud.Around;
 import odyssey.hud.Goals;
 import odyssey.hud.Hud;
 import odyssey.hud.HudView;
+import odyssey.hud.Other;
 import odyssey.hud.Tracked;
 import odyssey.level.LevelView;
 import odyssey.level.Progress;
@@ -25,7 +28,6 @@ import odyssey.lookup.Library;
 import odyssey.lookup.LookupView;
 import odyssey.lookup.Results;
 import odyssey.map.MapView;
-import odyssey.map.Painted;
 import odyssey.map.Pins;
 import odyssey.map.Worker;
 import odyssey.map.WorldMap;
@@ -36,8 +38,6 @@ import odyssey.sidebar.Bookmarks;
 import odyssey.sidebar.Box;
 import odyssey.sidebar.SidebarView;
 import odyssey.ui.Host;
-import odyssey.ui.Icon;
-import odyssey.ui.Icon;
 import odyssey.ui.Key;
 import odyssey.ui.Theme;
 import odyssey.ui.Tray;
@@ -47,11 +47,12 @@ import odyssey.ui.Ui;
 public final class Preview {
     public record Shot(Ui ui, int width, int height) {}
 
+    static final List<String> TABS = List.of("Home", "Level", "Quests", "Shop", "Lookup", "Map", "Settings");
+
     private record Scene(Consumer<Stage> play, float at) {}
 
     private static final Map<String, Scene> SCENES = new TreeMap<>(Map.ofEntries(
         Map.entry("settings", new Scene(stage -> stage.hover("Roles"), 1)),
-        Map.entry("settings-search", new Scene(stage -> stage.ui.type("so"), 1)),
         Map.entry("settings-menu", new Scene(stage -> stage.press("Sound"), 1)),
         Map.entry("lookup", new Scene(stage -> stage.lookup("", 70, 105), 1)),
         Map.entry("lookup-large", new Scene(stage -> {
@@ -66,42 +67,19 @@ public final class Preview {
         }, 1.2f)),
         Map.entry("level-next", new Scene(stage -> stage.level(Invented.progress()).press("Level 40"), 1.2f)),
         Map.entry("quests", new Scene(stage -> stage.quests(Errands.day()), 1.2f)),
-        Map.entry("quests-wordy", new Scene(stage -> stage.quests(Errands.wordy()), 1.2f)),
         Map.entry("quests-old", new Scene(stage -> stage.quests(Errands.day().standing(Standing.UNREACHABLE, "As of 14:05")), 1.2f)),
         Map.entry("quests-swap", new Scene(stage -> stage.quests(Errands.morning(false)).press("Finish 3 world events"), 1.2f)),
-        Map.entry("quests-weekly", new Scene(stage -> stage.quests(Errands.day()).press("Finish 8 lootruns"), 1.2f)),
-        Map.entry("quests-none", new Scene(stage -> stage.quests(new Errands().me(new odyssey.net.Model.Me(null, null, null, null, null, null, null, null, Map.of()))), 1.2f)),
+        Map.entry("quests-weekly", new Scene(stage -> stage.quests(Errands.day()).press("Finish 8 world events"), 1.2f)),
+        Map.entry("quests-none", new Scene(stage -> stage.quests(new Errands().me(new Model.Me(null, null, null, null, null, null, null, null, Map.of()))), 1.2f)),
         Map.entry("sidebar", new Scene(stage -> stage.sidebar(""), 1)),
-        Map.entry("sidebar-hover", new Scene(stage -> stage.sidebar("").point(330, 64), 1)),
-        Map.entry("sidebar-words", new Scene(stage -> {
-            stage.sidebar("am bow lvl>10 -fire").sidebar.find();
-            stage.frame(.6f);
-        }, 1)),
-        Map.entry("sidebar-example", new Scene(stage -> {
-            stage.sidebar("").sidebar.find();
-            stage.frame(.6f);
-        }, 1)),
         Map.entry("sidebar-sum", new Scene(stage -> {
             stage.sidebar("45*64+12").sidebar.find();
             stage.frame(.6f);
         }, 1)),
-        Map.entry("sidebar-emeralds", new Scene(stage -> {
-            stage.sidebar("835904e").sidebar.find();
-            stage.frame(.6f);
-        }, 1)),
-        Map.entry("sidebar-amounts", new Scene(stage -> {
-            stage.sidebar("16x boots").sidebar.find();
-            stage.frame(.6f);
-        }, 1)),
-        Map.entry("sidebar-search", new Scene(stage -> stage.sidebar("bow"), 1)),
         Map.entry("sidebar-bookmarks", new Scene(stage -> {
             stage.sidebar("");
             for (String name : new String[] {"Ambersong", "Emberfall", "Boots 10-12", "Frostbite"}) stage.pin(name);
             stage.frame(.5f);
-        }, 1)),
-        Map.entry("sidebar-folded", new Scene(stage -> {
-            stage.sidebar("").room.container = new Box(110, 24, 330, 222);
-            stage.room.version++;
         }, 1)),
         Map.entry("settings-contrast", new Scene(stage -> stage.ui.theme(new Theme(0xFF4F7DF3, 0xFFC4D7FF, true)), 1)),
         Map.entry("parts-press", new Scene(stage -> {
@@ -114,28 +92,20 @@ public final class Preview {
             stage.hud(true);
             stage.point(60, 40);
         }, 1)),
-        Map.entry("hud-magnet", new Scene(stage -> {
-            stage.hud(true);
-            stage.point(60, 20);
-            stage.ui.press();
-            stage.point(228, 163);
-        }, 1)),
-        Map.entry("hud-room", new Scene(stage -> {
-            stage.hud(true);
-            stage.point(60, 20);
-            stage.ui.press();
-            stage.point(400, 34);
-        }, 1)),
-        Map.entry("hud-hidden", new Scene(stage -> {
-            stage.hud(true);
-            stage.keys(Key.TAB, Key.TAB, Key.DELETE, Key.TAB);
-        }, 1)),
         Map.entry("hud-quest", new Scene(stage -> stage.pinned(Errands.raids(1, "open")), 1)),
-        Map.entry("hud-quest-done", new Scene(stage -> stage.pinned(Errands.raids(2, "paid")), 1)),
         Map.entry("things", new Scene(stage -> stage.ui.open(new ThingsView(), 0), 1)),
         Map.entry("marks", new Scene(stage -> stage.ui.open(new MarksView(), 0), 1)),
         Map.entry("map", new Scene(stage -> stage.map(0, 0, -99), 1)),
-        Map.entry("map-at", new Scene(stage -> stage.map(Integer.getInteger("at.x", 0), Integer.getInteger("at.z", -3000), Double.parseDouble(System.getProperty("at.far", "-3"))), 1)),
+        Map.entry("map-at", new Scene(stage -> stage.menu(() -> {
+            Stage.every = true;
+            odyssey.settings.Settings.MAP_LIST.write(System.getProperty("at.list", "shut,gathering"));
+            stage.map(Integer.getInteger("at.x", 0), Integer.getInteger("at.z", -3000), Double.parseDouble(System.getProperty("at.far", "-3")));
+            stage.settle(0);
+            if (System.getProperty("at.press") != null) for (String name : System.getProperty("at.press").split(",")) stage.press(name);
+            if (System.getProperty("at.type") != null) stage.ui.type(System.getProperty("at.type"));
+            if (Boolean.getBoolean("at.click")) stage.click(224, 124);
+            stage.settle(3);
+        }), 4)),
         Map.entry("map-guilds", new Scene(stage -> {
             Stage.guilds = true;
             stage.map(-700, -2420, -2.2);
@@ -163,6 +133,16 @@ public final class Preview {
             stage.point(370, 66);
             stage.settle(.5f);
         }, 1)),
+        Map.entry("menu-home", new Scene(stage -> stage.menu(() -> HomeScenes.home(stage, () -> Folk.gather(12, 4))), 1)),
+        Map.entry("menu-level", new Scene(stage -> stage.menu(() -> HomeScenes.page(stage, "Level", () -> Folk.gather(12, 4))), 1.2f)),
+        Map.entry("menu-quests", new Scene(stage -> stage.menu(() -> stage.quests(Errands.day()).press("Finish 8 world events")), 1.2f)),
+        Map.entry("menu-lookup", new Scene(stage -> stage.menu(() -> stage.lookup("", -60, -40)), 1)),
+        Map.entry("menu-map", new Scene(stage -> stage.menu(() -> {
+            Stage.every = true;
+            stage.map(480, -1592, -.2);
+            stage.settle(0);
+        }), 1)),
+        Map.entry("menu-settings", new Scene(stage -> stage.menu(() -> stage.frame(0)), 1)),
         Map.entry("map-start", new Scene(stage -> stage.start(-880, -2010), 1)),
         Map.entry("map-resting", new Scene(stage -> {
             stage.map(-600, -2300, -1.6);
@@ -171,8 +151,9 @@ public final class Preview {
             stage.point(360, 71);
         }, 1)),
         Map.entry("map-near", new Scene(stage -> {
+            Stage.guilds = true;
             stage.map(-600, -2300, -.6);
-            stage.click(250, 130);
+            stage.click(310, 170);
         }, 1)),
         Map.entry("map-search", new Scene(stage -> {
             stage.map(-600, -2300, -1.6);
@@ -187,13 +168,12 @@ public final class Preview {
         private final Type type;
         private final int width, height, scale;
         private final boolean still;
-        private static Painted land;
         private static WorldMap.Player player;
         private static boolean guilds;
         static boolean every;
         private String clipboard = "";
         public boolean closed, plain, living = true;
-        public String asked = "";
+        public final Yard yard = new Yard();
         public Room room;
         public SidebarView sidebar;
         private final Shapes shapes;
@@ -207,7 +187,11 @@ public final class Preview {
             shapes = new Shapes(16 * scale);
             width = wide * scale;
             height = high * scale;
-            ui = new Ui(this, new Theme(main, accent, false));
+            ui = new Ui(this, new Theme(main, accent, Boolean.getBoolean("contrast")));
+            ui.coins(() -> {
+                odyssey.level.Progress me = odyssey.level.Progress.of(Model.current().me());
+                return me == null ? null : me.coins();
+            });
             ui.open(new SettingsView(() -> {}), 0);
             frame(0);
         }
@@ -246,22 +230,10 @@ public final class Preview {
             hud.tick(around);
             Pins.all().forEach(Pins::remove);
             Goals.all().forEach(Goals::toggle);
-            HudView view = new HudView(hud, new HudView.Outside() {
-                @Override
-                public List<odyssey.hud.Box> taken() { return List.of(new odyssey.hud.Box(149 * scale, 202 * scale, 182 * scale, 68 * scale), new odyssey.hud.Box(149 * scale, 2 * scale, 182 * scale, 46 * scale), new odyssey.hud.Box(0, 150 * scale, 160 * scale, 80 * scale)); }
-
-                @Override
-                public int scale() { return scale; }
-
-                @Override
-                public List<odyssey.hud.Other> others() { return List.of(new odyssey.hud.Other("Another mod: Its list", new odyssey.hud.Box(380 * scale, 140 * scale, 90 * scale, 40 * scale))); }
-
-                @Override
-                public void done() {}
-
-                @Override
-                public void settings(String about) { asked = about; }
-            });
+            yard.scale = scale;
+            yard.taken = List.of(new odyssey.hud.Box(149 * scale, 202 * scale, 182 * scale, 68 * scale), new odyssey.hud.Box(149 * scale, 2 * scale, 182 * scale, 46 * scale), new odyssey.hud.Box(0, 150 * scale, 160 * scale, 80 * scale));
+            yard.others = List.of(new Other("Another mod: Its list", new odyssey.hud.Box(380 * scale, 140 * scale, 90 * scale, 40 * scale)));
+            HudView view = new HudView(hud, yard);
             ui.calm();
             ui.open(view, 0);
             if (arrange) view.shown();
@@ -293,8 +265,7 @@ public final class Preview {
 
         public static void library() {
             if (Library.snapshot().catalogue() == null) Library.show(System.getProperty("lookup") == null ? Invented.catalogue() : read(Path.of(System.getProperty("lookup"))));
-            if (land == null) land = Invented.land();
-            WorldMap.begin(land, player);
+            WorldMap.begin(player);
             WorldMap.owned(guilds ? Invented.owners() : odyssey.map.Owners.NONE);
             guilds = false;
             if (System.getProperty("owners") != null) try {
@@ -302,7 +273,7 @@ public final class Preview {
             } catch (IOException missing) {
                 throw new UncheckedIOException(missing);
             }
-            if (System.getProperty("land") != null) odyssey.map.Terrain.preview(Path.of(System.getProperty("land")));
+            if (System.getProperty("land") != null) odyssey.map.Terrain.open(Path.of(System.getProperty("land")).resolveSibling("built"));
             player = null;
         }
 
@@ -331,10 +302,8 @@ public final class Preview {
 
         public void map(double x, double z, double far) {
             library();
-            Map<String, java.util.function.Supplier<Ui.View>> tabs = new java.util.LinkedHashMap<>();
-            for (String name : every ? new String[] {"Home", "Level", "Quests", "Shop", "Lookup", "Map", "Settings"} : new String[] {"Lookup", "Map", "Settings"}) tabs.put(name, MapView::new);
+            tabs(every ? TABS : TABS.subList(4, 7), MapView::new);
             every = false;
-            ui.tabs(tabs);
             ui.open(new MapView(), 0);
             settle(0);
             if (far > -20) WorldMap.get().view.fly(x, z, far, -9);
@@ -342,9 +311,7 @@ public final class Preview {
 
         public void lookup(String query, int x, int y) {
             library();
-            Map<String, java.util.function.Supplier<Ui.View>> tabs = new java.util.LinkedHashMap<>();
-            for (String tab : new String[] {"Home", "Level", "Quests", "Shop", "Lookup", "Map", "Settings"}) tabs.put(tab, () -> new LookupView(query));
-            ui.tabs(tabs);
+            tabs(TABS, () -> new LookupView(query));
             ui.open(new LookupView(query), 0);
             frame(0);
             ui.focusNext("query");
@@ -354,14 +321,27 @@ public final class Preview {
             settle(.4f);
         }
 
+        private void menu(Runnable open) {
+            Folk.gather(12, 4);
+            open.run();
+            tabs(TABS, ui::view);
+            ui.point(0, 0);
+            ui.invalidate();
+            settle(.5f);
+        }
+
+        private void tabs(List<String> names, Supplier<Ui.View> view) {
+            Map<String, Supplier<Ui.View>> tabs = new LinkedHashMap<>();
+            for (String name : names) tabs.put(name, view);
+            ui.tabs(tabs);
+        }
+
         public Stage quests(Errands all) { return page(new QuestsView(all, all)); }
         public Stage level(Progress progress) { return level(progress, new Errands()); }
         Stage level(Progress progress, Errands door) { return page(new LevelView(() -> progress, door)); }
 
         private Stage page(Ui.View view) {
-            Map<String, java.util.function.Supplier<Ui.View>> tabs = new java.util.LinkedHashMap<>();
-            for (String tab : new String[] {"Home", "Level", "Quests", "Shop", "Lookup", "Map", "Settings"}) tabs.put(tab, () -> view);
-            ui.tabs(tabs);
+            tabs(TABS, () -> view);
             ui.open(view, 0);
             frame(0);
             return this;

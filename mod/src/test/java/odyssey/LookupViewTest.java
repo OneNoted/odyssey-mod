@@ -21,6 +21,7 @@ import odyssey.preview.Preview.Stage;
 import odyssey.ui.Audit;
 import odyssey.ui.Key;
 import odyssey.ui.Paint;
+import odyssey.ui.Spans;
 import odyssey.ui.Ui;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
@@ -35,7 +36,7 @@ final class LookupViewTest {
 
     private static Stage open() {
         Stage.library();
-        Stage stage = new Stage(Screen.letters(), 2, Screen.MAIN, Screen.ACCENT, true);
+        Stage stage = Screen.stage(2, true);
         stage.ui.open(new LookupView(""), 0);
         return stage;
     }
@@ -99,7 +100,9 @@ final class LookupViewTest {
         keys.frame(.2f);
         String plank = said(keys.ui);
         assertTrue(plank.startsWith("Oak Plank, 1 of "), plank);
-        mouse.point(50, 44);
+        int[] grid = Spans.of(mouse.ui, "grid");
+        mouse.ui.point((grid[0] + 10) * 2, (grid[1] + 10) * 2);
+        mouse.frame(.2f);
         assertEquals(plank, said(mouse.ui));
         mouse.ui.press(true);
         mouse.ui.release();
@@ -118,7 +121,7 @@ final class LookupViewTest {
     @Test
     void theRehearsalHasItsOwnItemsAndNoPlaces() {
         open();
-        Ui ui = new Stage(Screen.letters(), 2, Screen.MAIN, Screen.ACCENT, true).ui;
+        Ui ui = Screen.stage(2, true).ui;
         ui.open(LookupView.rehearsal(), 0);
         for (int i = 0; i < 40; i++) {
             ui.point(150 + i * 8, 120 + i % 5 * 32);
@@ -140,7 +143,7 @@ final class LookupViewTest {
         AtomicReference<Throwable> broken = new AtomicReference<>();
         AtomicBoolean done = new AtomicBoolean();
         Thread rehearsal = new Thread(() -> {
-            Ui ui = new Stage(Screen.letters(), 2, Screen.MAIN, Screen.ACCENT, true).ui;
+            Ui ui = Screen.stage(2, true).ui;
             for (int i = 0; !done.get(); i++) {
                 ui.open(LookupView.rehearsal(), i);
                 ui.frame(i, 960, 540, 2, true, false);

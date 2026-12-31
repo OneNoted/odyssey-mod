@@ -9,7 +9,6 @@ import odyssey.preview.Preview.Stage;
 import odyssey.settings.Setting;
 import odyssey.settings.Settings;
 import odyssey.ui.Node;
-import odyssey.ui.Ui;
 import org.junit.jupiter.api.Test;
 
 final class LayoutTest {
@@ -20,15 +19,9 @@ final class LayoutTest {
     private java.util.function.Consumer<odyssey.ui.Paint> mark(String name) { return p -> seen.add(name + " " + p.where()); }
 
     private List<String> lay(Node node) {
-        Stage stage = new Stage(Screen.letters(), 1, Screen.MAIN, Screen.ACCENT, true);
+        Stage stage = Screen.stage(1, true);
         seen.clear();
-        stage.ui.open(new Ui.View() {
-            @Override
-            public String title() { return "Test"; }
-
-            @Override
-            public Node build(Ui ui) { return Node.stack(node.at(0, 0)).size(480, 270); }
-        }, 0);
+        stage.ui.open(Screen.view(ui -> Node.stack(node.at(0, 0)).size(480, 270)), 0);
         stage.frame(0);
         return seen;
     }

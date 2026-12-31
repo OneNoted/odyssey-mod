@@ -5,7 +5,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.io.IOException;
 import java.nio.ByteBuffer;
-import java.util.ArrayList;
+import java.util.List;
 import odyssey.Screen;
 import odyssey.preview.Letters;
 import odyssey.preview.Preview;
@@ -20,7 +20,7 @@ final class CentreTest {
     @ParameterizedTest
     @ValueSource(ints = {1, 2, 3, 4})
     void channelFollowsBothEdgesAndTextOfTheInput(int scale) throws IOException {
-        var stage = new Preview.Stage(Letters.own(), scale, 0xff4f7df3, 0xffc4d7ff, true);
+        var stage = Screen.stage(scale, true);
         var bar = new odyssey.chat.ChannelView();
         bar.show(true, odyssey.chat.Channel.Status.MEMBER, java.util.List.of(), 0, 480, 270, 2, 478, 256, 4, 0);
         stage.ui.calm();
@@ -28,8 +28,8 @@ final class CentreTest {
         stage.ui.frame(0, 480 * scale, 270 * scale, scale, true, true);
         var data = stage.ui.quads.data();
         assertEquals(4 * scale, stage.ui.labels().getFirst().x());
-        assertEquals(3, stage.ui.quads.count());
-        for (int i = 0; i < 3; i++) {
+        assertEquals(1, stage.ui.quads.count());
+        for (int i = 0; i < stage.ui.quads.count(); i++) {
             int left = data.getInt(i * Quads.BYTES + Quads.AT) & 65535;
             int width = data.getInt(i * Quads.BYTES + Quads.SIZE) & 65535;
             assertEquals(2 * scale, left);

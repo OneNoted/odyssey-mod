@@ -132,6 +132,7 @@ public final class Folk {
 
     public static void bare() {
         gather(12, 3);
+        Model.accept(new Model.People(true, Model.current().people().values().stream().map(p -> new Person(p.id(), p.name(), p.accounts(), p.role(), null, Map.of(), p.guest())).toList(), null));
         Model.accept(new Me(null, null, null, null, null, null, null, null, Map.of()));
     }
 

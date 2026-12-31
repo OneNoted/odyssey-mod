@@ -191,7 +191,7 @@ The **Daily quests** switch offers up to three different activities each UTC day
 
 **Guild quest** starts every Monday at 00:00 UTC. The default goal is 60 raids across all home guilds. Hall adds increases in each guild’s `raids` counter, including raids by unlinked members and members with hidden stats. We assume Wynncraft counts each party raid once. Earlier readings only tracked individuals, so we could not verify this against guild totals. The contributor count shows distinct linked raiders with visible stats. Once the guild succeeds, every member who played or chatted that week earns 40 shards, including people who first take part later in the week. Guests with guild chat can see the bar. Guests earn no guild reward. Set the target under **Quests → Guild**.
 
-**Wallet** pays each completed quest separately. The default is 10 shards per quest. With Wallet off, finishing gives a tick. Turning it on later pays only future completions. Managers edit amounts, wording and timing notes under **Quests**. A `do` request and its answer commit together.
+**Wallet** pays each completed quest separately. The default is 10 Edels per quest. With Wallet off, finishing gives a tick. Turning it on later pays only future completions. Managers edit amounts, wording and timing notes under **Quests**. A `do` request and its answer commit together.
 
 **Shop** enables buying and wearing looks. Wallet must be on to buy. Shops start empty. Managers open **Shop** under **Progression** in `/settings` to add looks, rename sections and set their order. New items stay hidden until a manager chooses **Show**. Use **Sale and order** to set a closing time in UTC, a total number of copies or both. Lower numbers appear first.
 

@@ -57,6 +57,9 @@ final class Shopping extends Element {
     protected boolean empty() { return rows.isEmpty(); }
 
     @Override
+    protected boolean helps() { return true; }
+
+    @Override
     protected void measure(Type type) {
         wide = 0;
         for (Row row : rows) wide = Math.max(wide, type.width(row.left, false) + (row.right.isEmpty() ? -1 : 9 + type.width(row.right, false)) + (row.head && row.done ? 10 : 0));

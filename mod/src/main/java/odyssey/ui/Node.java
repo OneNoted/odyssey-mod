@@ -20,7 +20,7 @@ public final class Node {
     int scale = 1, color, lines, align;
     Consumer<Paint> paint, under;
     Node parent, twin, from;
-    boolean scrolls, yields, fades, modal, busy, ringed, bare, beside;
+    boolean scrolls, yields, modal, busy, ringed, bare, beside;
     String key, label, role = "", value = "", help = "", lock, tip;
     long id;
     Runnable act, second;
@@ -79,7 +79,6 @@ public final class Node {
     public Node bold() { bold = true; return this; }
     public Node scroll() { scrolls = true; return this; }
     public Node yields() { yields = true; return this; }
-    public Node fades() { fades = true; return this; }
     public Node modal() { modal = true; return this; }
     public Node key(String key) { this.key = key; return this; }
     public Node paint(Consumer<Paint> paint) { this.paint = paint; return this; }
@@ -149,11 +148,6 @@ public final class Node {
     }
     boolean fills() { return grow[0] > 0; }
     boolean isBold() { return bold; }
-    String told() {
-        StringBuilder out = new StringBuilder(text == null ? "" : text);
-        for (Node kid : kids) out.append(kid.told()).append('|');
-        return out.toString();
-    }
     boolean active() { return label != null || twin != null; }
 
     void layout(Type type, int x, int y, int w, int h) {

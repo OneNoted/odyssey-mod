@@ -1,6 +1,5 @@
 package odyssey.sidebar;
 
-import static odyssey.ui.Color.alpha;
 import static odyssey.ui.Color.mix;
 
 import java.util.ArrayList;
@@ -17,6 +16,7 @@ import odyssey.settings.Settings;
 import odyssey.ui.Edit;
 import odyssey.ui.Icon;
 import odyssey.ui.Key;
+import odyssey.ui.Kit;
 import odyssey.ui.Node;
 import odyssey.ui.Paint;
 import odyssey.ui.Parts;
@@ -276,8 +276,8 @@ public final class SidebarView implements Ui.View {
         for (int i = 0; i < chest.slots(); i++) {
             if (chest.item(i) == Chest.EMPTY) continue;
             p.part(i);
-            if (matches(i)) p.box(chest.x(i) - 1, chest.y(i) - 1, CELL, CELL).cut(1).ring(theme.a, theme.b);
-            else p.box(chest.x(i), chest.y(i), 16, 16).fill(alpha(theme.ink, .76));
+            if (matches(i)) p.box(chest.x(i) - 1, chest.y(i) - 1, CELL, CELL).ring(theme.b);
+            else Kit.veil(p, chest.x(i), chest.y(i), 16, 16, .76);
         }
     }
 
@@ -308,7 +308,9 @@ public final class SidebarView implements Ui.View {
         Box at = shelf.field();
         Node field = new Parts(ui).field("query", hint(at.w() - 27), Icon.SEARCH, at.w(), query, "").says("Search", "Text field", sum == null ? query.text() : query.text() + " is " + sum.lines().getFirst(), "").at(at.x(), at.y()).act(this::twice).second(this::clear);
         field.under(p -> {
-            if (light) p.line(3, FIELD - 1, at.w() - 6, 1);
+            if (!light) return;
+            Kit.block(p, 0, 0, FIELD, FIELD, theme.face, false, false);
+            p.mark(Icon.SEARCH, (FIELD - Icon.SEARCH.wide) / 2, (FIELD - Icon.SEARCH.tall) / 2, Theme.WHITE);
         });
         root.with(sum == null ? cells : null, field);
         if (!folded) {
@@ -346,7 +348,7 @@ public final class SidebarView implements Ui.View {
         result = at;
         places.add(at);
         root.with(Node.stack().at(at.x(), at.y()).size(w, h).key("answer").paint(p -> {
-            new Parts(ui).slate(p, w, h);
+            Kit.plate(p, w, h);
             int y = 7;
             for (int i = 0; i < parts.size(); i++) for (String part : parts.get(i)) {
                 p.text(part, pad, y, w - 2 * pad, i == 0 ? Theme.WHITE : i < many ? theme.soft : theme.quiet);
@@ -423,7 +425,7 @@ public final class SidebarView implements Ui.View {
             result = at;
             places.add(at);
             root.with(Node.stack().at(at.x(), at.y()).size(at.w(), at.h()).key("portions").paint(p -> {
-                new Parts(ui).slate(p, at.w(), at.h());
+                Kit.plate(p, at.w(), at.h());
                 int y = 7;
                 for (String line : title) {
                     p.text(line, pad, y, at.w() - 2 * pad, theme.quiet);
@@ -520,15 +522,15 @@ public final class SidebarView implements Ui.View {
     }
 
     private void fold(Node root, int wide, int high) {
-        int edge = mix(theme.ink, theme.trimLit, .6), h = high - 2;
+        int h = high - 2;
         if (ui.on("handle") || asked) out = true;
         else if (out && !ui.on("panel") && !ui.on("grid") && !ui.on("query") && !ui.typing() && ui.focus().isEmpty()) out = false;
         asked = false;
         places.add(out ? new Box(onLeft ? 0 : wide - OUT, 0, OUT, high) : new Box(onLeft ? 0 : wide - HANDLE, high / 2 - 20, HANDLE, 40));
-        if (out) root.with(Node.stack().at(onLeft ? 0 : wide - OUT, 1).size(OUT, h).key("panel").says("Items", "Panel", "", "").paint(p -> p.box(onLeft ? -4 : 0, 0, OUT + 4, h).cut(3).fill(theme.panel, theme.deep).ring(edge)));
+        if (out) root.with(Node.stack().at(onLeft ? 0 : wide - OUT, 1).size(OUT, h).key("panel").says("Items", "Panel", "", "").paint(p -> Kit.plate(p, onLeft ? -4 : 0, 0, OUT + 4, h)));
         else root.with(Node.stack().at(onLeft ? 0 : wide - HANDLE, high / 2 - 20).size(HANDLE, 40).key("handle").says("Items", "Button", "", "Slides out").act(() -> {}).paint(p -> {
-            p.box(onLeft ? -3 : 0, 0, HANDLE + 3, 40).cut(3).fill(theme.panel, theme.deep).ring(edge);
-            p.box(3, 14, 1, 12).fill(theme.quiet);
+            Kit.plate(p, onLeft ? -3 : 0, 0, HANDLE + 3, 40);
+            for (int i = 0; i < 3; i++) p.box(HANDLE / 2 - 1, 15 + i * 4, 2, 2).fill(theme.soft);
         }));
     }
 
@@ -542,12 +544,12 @@ public final class SidebarView implements Ui.View {
     }
 
     private void cells(Paint p, Node grid, Catalogue all, int over) {
-        int plate = alpha(theme.ink, .42), columns = shelf.columns();
-        for (int cell = 0; cell < shelf.order().length; cell++) if (shelf.item(cell, row, found.length) >= 0) p.box(cell % columns * CELL + 1, cell / columns * CELL + 1, 16, 16).fill(plate);
+        int columns = shelf.columns();
+        for (int cell = 0; cell < shelf.order().length; cell++) if (shelf.item(cell, row, found.length) >= 0) Kit.cell(p, cell % columns * CELL, cell / columns * CELL, CELL);
         int hot = over < 0 ? -1 : shelf.cell(over, row);
         if (hot >= 0) {
             int tint = Card.tint(all, found[over]);
-            p.box(hot % columns * CELL, hot / columns * CELL, CELL, CELL).cut(1).fill(theme.lit, mix(theme.lit, tint, .2)).ring(mix(theme.trimLit, tint, .5));
+            p.box(hot % columns * CELL, hot / columns * CELL, CELL, CELL).fill(mix(theme.picked, tint, .12), mix(theme.picked, tint, .3)).ring(mix(theme.b, tint, .5));
             if (ui.focused(grid)) p.focus(hot % columns * CELL + 3, hot / columns * CELL + 3, CELL - 6, CELL - 6);
         }
         for (int cell = 0; cell < shelf.order().length; cell++) {
@@ -555,7 +557,7 @@ public final class SidebarView implements Ui.View {
             if (item >= 0) p.sprite(Card.picture(all, found[item]), cell % columns * CELL + 1, cell / columns * CELL + 1, Theme.WHITE);
         }
         int last = shelf.last(found.length), high = shelf.high(), thumb = Math.max(12, high * shelf.rows() / (shelf.rows() + Math.max(1, last)));
-        if (last > 0) p.box(grid.width() - 4, (high - thumb) * row / last, 3, thumb).cut(1).fill(sliding ? theme.b : theme.trimLit);
+        if (last > 0) p.box(grid.width() - 4, (high - thumb) * row / last, 3, thumb).fill(sliding ? theme.b : theme.line);
     }
 
     private List<Need> needs(int id) {
@@ -629,8 +631,8 @@ public final class SidebarView implements Ui.View {
     }
 
     private void bookmark(Paint p, Node node, Catalogue all, int id, List<Need> needs, boolean rich, boolean held, boolean hot) {
-        if (hot || held) p.box(0, 0, node.width(), CELL).cut(1).fill(theme.lit).ring(theme.trimLit);
-        else p.box(1, 1, node.width() - 2, 16).fill(alpha(theme.ink, .42));
+        if (hot || held) Kit.ground(p, 0, 0, node.width(), CELL, true);
+        else Kit.cell(p, 0, 0, node.width());
         if (ui.focused(node)) p.focus(0, 0, node.width(), CELL);
         p.sprite(Card.picture(all, id), 1, 1, Theme.WHITE);
         int x = CELL;

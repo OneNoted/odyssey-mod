@@ -10,6 +10,7 @@ import com.mojang.renderpearl.api.buffers.GpuBufferSlice;
 import com.mojang.renderpearl.api.commands.RenderPass;
 import com.mojang.renderpearl.api.device.GpuDevice;
 import com.mojang.renderpearl.api.pipeline.BindGroupLayout;
+import com.mojang.renderpearl.api.pipeline.BlendFunction;
 import com.mojang.renderpearl.api.pipeline.ColorTargetState;
 import com.mojang.renderpearl.api.pipeline.CompiledRenderPipeline;
 import com.mojang.renderpearl.api.pipeline.PrimitiveTopology;
@@ -23,33 +24,28 @@ import java.io.Reader;
 import java.io.UncheckedIOException;
 import java.nio.ByteBuffer;
 import java.util.List;
-import java.util.Optional;
-import java.util.OptionalDouble;
 import java.util.concurrent.CompletableFuture;
 import java.util.stream.IntStream;
-import net.fabricmc.fabric.api.client.rendering.v1.level.LevelRenderEvents;
-import net.minecraft.client.CloudStatus;
 import net.minecraft.client.Minecraft;
-import net.minecraft.client.renderer.LevelRenderer;
 import net.minecraft.client.renderer.RenderPassLayouts;
-import net.minecraft.client.renderer.state.OptionsRenderState;
-import net.minecraft.client.renderer.state.level.CameraRenderState;
 import net.minecraft.resources.Identifier;
 import net.minecraft.util.Util;
 import odyssey.Brand;
-import odyssey.game.Sky;
+import odyssey.level.Fall;
+import odyssey.level.Peaks;
 import odyssey.level.Show;
 import org.joml.Vector4f;
 
 public final class SkyGpu {
-    public static final int GAS = 0, BODY = 1, SKY = 2, SHARDS = 3, DIM = 4, LAY = 5, PASSES = 6, COPY = 6;
-    private static final int WORLD = 0, CLOUDS = 1, SMALL = 2, SIDE = 3, HALF = 4;
-    private static final List<List<String>> INPUTS = List.of(List.of(), List.of(), List.of("World", "Depth", "Gas", "BodyTex", "Clouds"), List.of(), List.of("Gas", "BodyTex"), List.of("World", "Depth", "Gas", "BodyTex", "Clouds"));
-    private static final GpuTextureView[] TARGETS = new GpuTextureView[5], NONE = {};
-    private static final GpuBufferSlice[] BUFFERS = new GpuBufferSlice[4];
+    public static final int GAS = 0, BODY = 1, SKY = 2, DIM = 3, LAY = 4, CLOUDS = 5, SPECKS = 6, FALL = 7, PASSES = 8;
+    private static final int SMALL = 0, SIDE = 1, HALF = 2, HAZE = 3, DUST = 4, LIT = 5;
+    private static final List<List<String>> INPUTS = List.of(List.of(), List.of("Peaks"), List.of("Gas", "Body"), List.of("Gas", "Body"), List.of("Gas"), List.of(), List.of(), List.of("Gas", "Body"));
+    private static final GpuTextureView[] TARGETS = new GpuTextureView[6], NONE = {};
+    private static final GpuBufferSlice[] BUFFERS = new GpuBufferSlice[5];
     private static final CompiledRenderPipeline[] MADE = new CompiledRenderPipeline[PASSES];
     private static CompletableFuture<CompiledRenderPipeline.Pending> coming;
-    private static GpuTextureView shelf;
+    private static GpuTextureView shelf, peaks;
+    private static int[] lit;
 
     private static final class Pipelines {
         static final RenderPipeline[] ALL = IntStream.range(0, PASSES).mapToObj(SkyGpu::pipeline).toArray(RenderPipeline[]::new);
@@ -58,21 +54,15 @@ public final class SkyGpu {
     private SkyGpu() {}
 
     private static RenderPipeline pipeline(int pass) {
-        BindGroupLayout.Builder inputs = BindGroupLayout.builder().withUniform("SkyNow", UniformType.UNIFORM_BUFFER).withUniform("SkyLook", UniformType.UNIFORM_BUFFER);
+        BindGroupLayout.Builder inputs = BindGroupLayout.builder();
+        for (String block : blocks(pass)) inputs.withUniform(block, UniformType.UNIFORM_BUFFER);
         for (String input : INPUTS.get(pass)) inputs.withUniform(input, UniformType.COMBINED_IMAGE_SAMPLER);
         return RenderPipeline.builder().withLocation(id("sky/pass" + pass)).withVertexShader(id("ui")).withFragmentShader(id("sky")).withShaderDefine("MODERN").withShaderDefine("BLUR", 0).withShaderDefine("PASS", pass)
-            .withBindGroupLayout(inputs.build()).withColorTargetState(ColorTargetState.DEFAULT).withPrimitiveTopology(PrimitiveTopology.TRIANGLES).build();
+            .withBindGroupLayout(inputs.build()).withColorTargetState(pass == SKY || pass == LAY ? new ColorTargetState(BlendFunction.TRANSLUCENT_PREMULTIPLIED_ALPHA) : ColorTargetState.DEFAULT).withPrimitiveTopology(PrimitiveTopology.TRIANGLES).build();
     }
 
+    private static List<String> blocks(int pass) { return pass < CLOUDS ? List.of("SkyNow", "SkyLook") : List.of("Fall"); }
     private static Identifier id(String path) { return Identifier.fromNamespaceAndPath(Brand.ID, path); }
-
-    public static void listen() {
-        LevelRenderEvents.AFTER_RENDER_PASS.register(level -> drawn(level.levelState().cameraRenderState, false));
-    }
-
-    public static void drawn(CameraRenderState camera, boolean last) {
-        if (Sky.playing() && Sky.last() == last) Sky.frame(camera.yRot, camera.xRot, 1 / camera.projectionMatrix.m11());
-    }
 
     public static boolean compile(int pass) {
         if (coming == null) coming = CompletableFuture.supplyAsync(() -> RenderSystem.getPipelineBuilder().compilePipeline(Pipelines.ALL[pass], RenderPassLayouts.COLOR_ONLY.subpass(0), SOURCE), Util.backgroundExecutor());
@@ -113,12 +103,10 @@ public final class SkyGpu {
         public void close() {}
     };
 
-    public static void open(Show show, int width, int height, int step, int shrink) {
+    public static void open(int width, int height, int step, int shrink) {
         close();
-        TARGETS[WORLD] = target(width, height, GpuFormat.RGBA8_UNORM);
-        TARGETS[CLOUDS] = target(width, height, main().getDepthTexture().getFormat());
         TARGETS[SMALL] = target(width / shrink / step, height / shrink / step, GpuFormat.RGBA8_UNORM);
-        TARGETS[SIDE] = target(show.sideWidth(), show.sideHeight(), GpuFormat.RGBA8_UNORM);
+        TARGETS[SIDE] = target(Peaks.SIDE, Peaks.HIGHEST, GpuFormat.RGBA8_UNORM);
         if (shrink > 1) TARGETS[HALF] = target(width / shrink, height / shrink, GpuFormat.RGBA8_UNORM);
     }
 
@@ -130,15 +118,37 @@ public final class SkyGpu {
         return device.createTextureView(device.createTexture("Sky", usage, format, Math.max(1, width), Math.max(1, height), 1, 1));
     }
 
-    public static void copy() {
-        Minecraft game = Minecraft.getInstance();
-        LevelRenderer level = game.levelRenderer;
-        OptionsRenderState options = game.gameRenderer.gameRenderState().optionsRenderState;
-        try (RenderPass pass = RenderSystem.getDevice().createCommandEncoder().createRenderPass(() -> "Sky clouds", RenderPassLayouts.COLOR_DEPTH, TARGETS[WORLD], Optional.of(new Vector4f()), TARGETS[CLOUDS], OptionalDouble.of(0))) {
-            if (!Sky.last() && options.cloudStatus != CloudStatus.OFF && !options.improvedTransparency) level.cloudRenderer().render(options.cloudStatus, pass);
+    public static void fall(ByteBuffer data, int[] area, int width, int height, int dot, int step) {
+        if (area[2] <= 0 || area[3] <= 0) return;
+        int hazeWide = width / step, hazeTall = height / step, dustWide = Math.ceilDiv(width, dot), dustTall = Math.ceilDiv(height, dot);
+        if (TARGETS[HAZE] == null || TARGETS[HAZE].getWidth(0) != hazeWide || TARGETS[HAZE].getHeight(0) != hazeTall || TARGETS[LIT].getWidth(0) != width || TARGETS[LIT].getHeight(0) != height || TARGETS[DUST].getWidth(0) != dustWide || TARGETS[DUST].getHeight(0) != dustTall) {
+            closeFall();
+            TARGETS[HAZE] = target(hazeWide, hazeTall, GpuFormat.RGBA8_UNORM);
+            TARGETS[DUST] = target(dustWide, dustTall, GpuFormat.RGBA8_UNORM);
+            TARGETS[LIT] = target(width, height, GpuFormat.RGBA8_UNORM);
         }
-        RenderTarget main = main();
-        RenderSystem.getDevice().createCommandEncoder().copyTextureToTexture(main.getColorTexture(), TARGETS[WORLD].texture(), 0, 0, 0, 0, 0, main.width, main.height);
+        if (BUFFERS[4] == null) BUFFERS[4] = RenderSystem.getDevice().createBuffer(() -> "Fall", GpuBuffer.USAGE_UNIFORM | GpuBuffer.USAGE_COPY_DST, Fall.SIZE).slice();
+        RenderSystem.getDevice().createCommandEncoder().writeToBuffer(BUFFERS[4], data);
+        int[][] rooms = {within(area, height, step, hazeWide, hazeTall), within(area, height, dot, dustWide, dustTall), within(area, height, 1, width, height)};
+        for (int i = 0; i < 3; i++) {
+            Stopwatch.begin(CLOUDS + i);
+            draw(CLOUDS + i, TARGETS[HAZE + i], 4, rooms[i]);
+            Stopwatch.end();
+        }
+        lit = area;
+    }
+
+    public static GpuTextureView lit() { return lit == null ? null : TARGETS[LIT]; }
+    public static int[] area() { return lit; }
+
+    private static int[] within(int[] area, int height, int size, int wide, int tall) {
+        int left = Math.max(0, area[0] / size - 1), low = Math.max(0, (height - area[1] - area[3]) / size - 1);
+        return new int[] {left, low, Math.min(wide - left, area[2] / size + 3), Math.min(tall - low, area[3] / size + 3)};
+    }
+
+    public static void closeFall() {
+        lit = null;
+        for (int i = HAZE; i <= LIT; i++) TARGETS[i] = close(TARGETS[i]);
     }
 
     public static void write(boolean shelf, boolean look, ByteBuffer data) {
@@ -147,15 +157,15 @@ public final class SkyGpu {
         RenderSystem.getDevice().createCommandEncoder().writeToBuffer(BUFFERS[i].slice(0, data.remaining()), data);
     }
 
-    public static void pass(int kind) { draw(kind, kind == GAS ? TARGETS[SMALL] : kind == BODY || kind == SHARDS ? TARGETS[SIDE] : kind == DIM ? TARGETS[HALF] : main().getColorTextureView(), 0); }
+    public static void pass(int kind) { draw(kind, kind == GAS ? TARGETS[SMALL] : kind == BODY ? TARGETS[SIDE] : kind == DIM ? TARGETS[HALF] : main().getColorTextureView(), 0, null); }
 
-    public static void shelve() { draw(BODY, shelf(), 2); }
+    public static void shelve() { draw(BODY, shelf(), 2, null); }
 
-    private static void draw(int kind, GpuTextureView to, int buffers) {
+    private static void draw(int kind, GpuTextureView to, int buffers, int[] area) {
         try (RenderPass pass = RenderSystem.getDevice().createCommandEncoder().createRenderPass(() -> "Sky", RenderPassLayouts.COLOR_ONLY, to, NONE)) {
             pass.setPipeline(MADE[kind]);
-            pass.setUniform("SkyNow", BUFFERS[buffers]);
-            pass.setUniform("SkyLook", BUFFERS[buffers + 1]);
+            for (int i = 0; i < blocks(kind).size(); i++) pass.setUniform(blocks(kind).get(i), BUFFERS[buffers + i]);
+            if (area != null) pass.enableScissor(area[0], area[1], area[2], area[3]);
             for (String input : INPUTS.get(kind)) pass.setUniform(input, input(input, kind), RenderSystem.getSamplerCache().getClampToEdge(input.equals("Gas") && kind != LAY ? FilterMode.LINEAR : FilterMode.NEAREST));
             pass.draw(3, 1, 0, 0);
         }
@@ -163,12 +173,18 @@ public final class SkyGpu {
 
     private static GpuTextureView input(String name, int kind) {
         return switch (name) {
-            case "World" -> TARGETS[WORLD];
-            case "Depth" -> main().getDepthTextureView();
-            case "Clouds" -> TARGETS[CLOUDS];
-            case "BodyTex" -> TARGETS[SIDE];
-            default -> TARGETS[kind == LAY ? HALF : SMALL];
+            case "Peaks" -> peaks;
+            case "Body" -> TARGETS[kind == FALL ? DUST : SIDE];
+            default -> TARGETS[kind == LAY ? HALF : kind == FALL ? HAZE : SMALL];
         };
+    }
+
+    public static boolean peaked() { return peaks != null; }
+
+    public static void peaks(ByteBuffer pixels) {
+        peaks = close(peaks);
+        peaks = target(Peaks.WIDE, Peaks.TALL, GpuFormat.RGBA8_UNORM);
+        RenderSystem.getDevice().createCommandEncoder().writeToTexture(peaks.texture(), pixels, 0, 0, 0, 0, Peaks.WIDE, Peaks.TALL);
     }
 
     public static GpuTextureView shelf() {
@@ -179,7 +195,7 @@ public final class SkyGpu {
     }
 
     public static void close() {
-        for (int i = 0; i < TARGETS.length; i++) TARGETS[i] = close(TARGETS[i]);
+        for (int i = 0; i <= HALF; i++) TARGETS[i] = close(TARGETS[i]);
     }
 
     public static void closeShelf() { shelf = close(shelf); }
@@ -195,6 +211,8 @@ public final class SkyGpu {
         drop();
         close();
         closeShelf();
+        closeFall();
+        peaks = close(peaks);
         for (int i = 0; i < BUFFERS.length; i++) {
             if (BUFFERS[i] != null) BUFFERS[i].buffer().close();
             BUFFERS[i] = null;

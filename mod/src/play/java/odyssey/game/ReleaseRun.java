@@ -21,6 +21,7 @@ import net.minecraft.network.chat.Style;
 import odyssey.Brand;
 import odyssey.net.Update;
 import odyssey.platform.Client;
+import odyssey.play.Secret;
 import odyssey.play.mixin.ChatClick;
 import odyssey.settings.Settings;
 
@@ -36,18 +37,15 @@ public final class ReleaseRun {
         return HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(bytes));
     }
 
-    private static java.lang.reflect.Field field(String name) throws ReflectiveOperationException {
-        var field = Updates.class.getDeclaredField(name);
-        field.setAccessible(true);
-        return field;
-    }
+    private static Object get(String name) { return Secret.get(Updates.class, null, name); }
+    private static void set(String name, Object value) { Secret.set(Updates.class, name, value); }
 
     private static void click(Style style) {
         if (!((ChatClick) Client.shown()).play$click(style, false) || clicks != 0) throw new AssertionError("Click reached the server");
     }
 
     private static Style offer(ClientGameTestContext game, Update.Release release) throws Exception {
-        field("offer").set(null, release);
+        set("offer", release);
         game.runOnClient(mc -> Updates.tick());
         if (!last.getString().contains(release.version()) || !last.getString().contains("[Install on quit]"))
             throw new AssertionError("No versioned offer");
@@ -112,7 +110,7 @@ public final class ReleaseRun {
             var target = Files.writeString(Files.createDirectories(java.nio.file.Path.of("test-release")).resolve("fiction.jar"), "old");
             String key = Base64.getEncoder().encodeToString(keys.getPublic().getEncoded());
             var updater = new Update(target, minecraft, BASE, key, (id, value) -> true);
-            var policy = (Update.Switch) field("updates").get(null);
+            var policy = (Update.Switch) get("updates");
             game.runOnClient(mc -> {
                 Settings.UPDATES.set("Off");
                 policy.start(false);
@@ -123,7 +121,7 @@ public final class ReleaseRun {
             if (!worker.isAlive() || requests.get() != 0) throw new AssertionError("Off contacted the server");
             game.runOnClient(mc -> Settings.UPDATES.set("Ask first"));
             var stale = offer(game, new Update.Release("9.8.6", java.net.URI.create(BASE), 1, "", "", java.util.Map.of()));
-            field("offer").set(null, null);
+            set("offer", null);
             policy.start(true);
             game.waitFor(mc -> {
                 Updates.tick();
@@ -143,8 +141,8 @@ public final class ReleaseRun {
             shot.accept("update-confirmed");
             System.out.println("[play] good: Off made no requests, stale and current buttons, one signed download after consent, confirmation and zero custom packets");
 
-            field("install").set(null, null);
-            field("offer").set(null, null);
+            set("install", null);
+            set("offer", null);
             policy.accept(null);
             var folder = target.resolveSibling("." + Brand.ID + "-updates");
             String previous = hash("previous release".getBytes(StandardCharsets.UTF_8));
@@ -159,7 +157,7 @@ public final class ReleaseRun {
             game.runOnClient(mc -> Settings.UPDATES.set("When I quit"));
             worker = run(restart);
             worker.join(6000);
-            if (worker.isAlive() || requests.get() != 6 || downloads.get() != 2 || field("install").get(null) == null
+            if (worker.isAlive() || requests.get() != 6 || downloads.get() != 2 || get("install") == null
                 || !Files.readString(folder.resolve("receipt")).equals(previous)
                 || Files.mismatch(target, folder.resolve("installer.bin")) != -1
                 || !java.util.Arrays.equals(Files.readAllBytes(stage), jar))
@@ -170,8 +168,8 @@ public final class ReleaseRun {
             if (worker != null) worker.interrupt();
             if (server != null) server.stop(0);
             port = 0;
-            try { field("install").set(null, null); field("offer").set(null, null); }
-            catch (Exception failed) { throw new AssertionError(failed); }
+            set("install", null);
+            set("offer", null);
             game.runOnClient(mc -> Settings.UPDATES.set(mode));
         }
     }

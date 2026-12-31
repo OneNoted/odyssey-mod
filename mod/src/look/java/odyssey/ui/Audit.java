@@ -47,7 +47,7 @@ public final class Audit {
         for (int i = 0; i < ui.quads.count(); i++) {
             int kind = ui.quads.flags(i) & 7, unit = ui.quads.unit(i, dot);
             Area at = quad(i);
-            if (!ui.quads.visible(i) || kind != Quads.BOX && kind != Quads.SOFT && kind != Quads.ICON) continue;
+            if (!ui.quads.visible(i) || kind != Quads.BOX && kind != Quads.ICON) continue;
             if (unit % dot != 0) found.add("a shape is drawn in dots of " + unit + " pixels instead of " + dot + " at " + dots(at, dot));
             else if (at.x % dot != 0 || at.y % dot != 0 || at.right % dot != 0 || at.bottom % dot != 0) found.add("a shape sits between two dots at " + at);
         }
@@ -64,7 +64,7 @@ public final class Audit {
         }
         for (int i = 0; i < runs.size(); i++) for (int j = i + 1; j < runs.size(); j++) {
             Run low = runs.get(i), high = runs.get(j);
-            if (low.at.meets(high.at, 2 * dot) && !covered(low, high) && !shade(low.at, high.at, dot)) found.add("texts overlap at " + dots(low.at.cut(high.at), dot));
+            if (low.at.cut(low.clip).meets(high.at.cut(high.clip), 2 * dot) && !covered(low, high) && !shade(low.at, high.at, dot)) found.add("texts overlap at " + dots(low.at.cut(high.at), dot));
         }
         return List.copyOf(found);
     }
@@ -77,14 +77,19 @@ public final class Audit {
         List<Control> controls = controls(dot);
         List<Run> runs = runs(dot);
         for (Run run : runs) if (run.first < q.count() && (q.flags(run.first) & 1 << 13) == 0 && runs.stream().noneMatch(one -> shade(run.at, one.at, dot))) read(controls, "text", run.at, q.color(run.first, 0), run.first, false, 4.5, dot);
-        for (int i = 0; i < q.count(); i++) if (q.visible(i) && (q.flags(i) & 7) == Quads.ICON && q.color(i, 0) >>> 24 > 0 && shown(i) && !shadow(i, dot)) read(controls, "an icon", quad(i), q.color(i, 0), i, ui.plain(), 3, dot);
+        for (int i = 0; i < q.count(); i++) if (q.visible(i) && (q.flags(i) & 7) == Quads.ICON && q.color(i, 0) >>> 24 > 0 && shown(i) && !shadow(i, dot) && !edge(i)) read(controls, "an icon", quad(i), q.color(i, 0), i, ui.plain(), 3, dot);
         for (Paint.Label label : ui.labels()) {
-            int y = label.y() - Math.round(-ui.scrolled() * label.factor());
+            int y = label.y() + ui.scrolled(label.factor());
             if (y + 7 * dot < label.clip0() >>> 16 || y > label.clip1() >>> 16) continue;
             if (ui.labels().stream().anyMatch(one -> one.text().equals(label.text()) && one.x() < label.x() && label.x() - one.x() <= 2 * dot && label.x() - one.x() == label.y() - one.y())) continue;
             read(controls, '"' + label.text() + '"', new Area(label.x(), y, label.x() + Math.min(12 * dot, ui.type().width(label.text(), label.bold()) * label.scale()), y + 7 * dot), label.color(), q.count(), true, 4.5, dot);
         }
         return List.copyOf(found);
+    }
+
+    private boolean edge(int i) {
+        for (int j = 0; j < ui.quads.count(); j++) if ((ui.quads.flags(j) & 7) == Quads.ICON && quad(i).equals(quad(j)) && Color.contrast(ui.quads.color(j, 0), 0xFF000000) > Color.contrast(ui.quads.color(i, 0), 0xFF000000)) return true;
+        return false;
     }
 
     private boolean shadow(int i, int dot) {
@@ -206,7 +211,7 @@ public final class Audit {
     }
 
     private Area quad(int i) {
-        int down = Math.round(ui.scrolled() * ui.quads.factor(i)), x = ui.quads.left(i), y = ui.quads.top(i) + down;
+        int down = ui.scrolled(ui.quads.factor(i)), x = ui.quads.left(i), y = ui.quads.top(i) + down;
         return new Area(x, y, x + ui.quads.width(i), y + ui.quads.height(i));
     }
 
@@ -222,7 +227,7 @@ public final class Audit {
         int color = 0;
         Run run = null;
         for (int i = 0; i < ui.quads.count(); i++) {
-            if ((ui.quads.flags(i) & 7) != Quads.GLYPH || !ui.quads.visible(i) || ui.quads.color(i, 0) >>> 24 == 0) continue;
+            if ((ui.quads.flags(i) & 7) != Quads.GLYPH || (ui.quads.flags(i) & Quads.FACE) != 0 || !ui.quads.visible(i) || ui.quads.color(i, 0) >>> 24 == 0) continue;
             Area at = quad(i), clip = new Area(ui.quads.clip(i, 0), ui.quads.clip(i, 1), ui.quads.clip(i, 2), ui.quads.clip(i, 3));
             if (at.bottom - at.y > PICTURE * dot || (ui.quads.flags(i) >> 8 & 15) == Quads.SHELF || outline(i)) continue;
             boolean scrolls = ui.quads.factor(i) != 0;
@@ -236,7 +241,7 @@ public final class Audit {
             out.add(run);
         }
         for (Paint.Label label : ui.labels()) {
-            int wide = ui.type().width(label.text(), label.bold()) * label.scale(), y = label.y() + Math.round(ui.scrolled() * label.factor());
+            int wide = ui.type().width(label.text(), label.bold()) * label.scale(), y = label.y() + ui.scrolled(label.factor());
             Area clip = new Area(label.clip0() & 0xFFFF, label.clip0() >>> 16, label.clip1() & 0xFFFF, label.clip1() >>> 16), at = new Area(label.x(), y, label.x() + wide, y + 8 * label.scale());
             if (label.factor() == 0 || clip.meets(at, 0)) out.add(new Run(at, clip, ui.quads.count(), ui.quads.count(), label.factor() != 0));
         }

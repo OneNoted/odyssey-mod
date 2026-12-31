@@ -5,7 +5,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.io.IOException;
 import java.util.function.Function;
-import odyssey.preview.Letters;
+import odyssey.Screen;
 import odyssey.preview.Preview.Stage;
 import org.junit.jupiter.api.Test;
 
@@ -13,18 +13,14 @@ final class PageTest {
     private Stage stage;
 
     private void open(Function<Parts, Node> body) throws IOException {
-        stage = new Stage(Letters.own(), 2, 0xFF4F7DF3, 0xFFC4D7FF, false);
-        stage.ui.open(new Ui.View() {
-            @Override
-            public String title() { return "Test"; }
-
-            @Override
-            public Node build(Ui ui) { return new Parts(ui).page(null, body.apply(new Parts(ui)), null); }
-        }, 0);
+        stage = Screen.stage(2, false);
+        stage.ui.open(Screen.view(ui -> new Parts(ui).page(null, body.apply(new Parts(ui)), null)), 0);
         stage.frame(1);
     }
 
     private static Node thing(String name) { return Node.stack().size(100, 20).key(name).says(name, "Row", "", "").paint(p -> p.box(0, 0, 100, 20).fill(-1)); }
+
+    private static Node split(Node side, Node list) { return Node.row(side.width(147), list.scroll().rail(-7).grow(1)).gap(12); }
 
     private static Node things(int count) {
         Node out = Node.column().gap(2);
@@ -46,18 +42,19 @@ final class PageTest {
 
     @Test
     void aListOfAnyLengthDrawsOnlyWhatIsNear() throws IOException {
-        open(parts -> parts.split(Node.column(), things(1000)));
+        open(parts -> split(Node.column(), things(100)));
         int few = stage.ui.quads.count();
-        assertTrue(few < 60, few + " records");
+        open(parts -> split(Node.column(), things(1000)));
+        assertEquals(few, stage.ui.quads.count(), "a longer list draws more");
         stage.press("Row 700");
         stage.frame(2);
         assertTrue(stage.ui.on("Row 700"));
-        assertTrue(stage.ui.quads.count() < 60, stage.ui.quads.count() + " records");
+        assertTrue(stage.ui.quads.count() < 2 * few, stage.ui.quads.count() + " records, " + few + " at the top");
     }
 
     @Test
     void arrowsGoToWhatLiesThatWay() throws IOException {
-        open(parts -> parts.split(Node.column(thing("One"), thing("Two")), things(9)));
+        open(parts -> split(Node.column(thing("One"), thing("Two")), things(9)));
         stage.press("Row 0");
         StringBuilder way = new StringBuilder();
         for (Key key : new Key[] {Key.DOWN, Key.LEFT, Key.DOWN, Key.UP, Key.RIGHT, Key.DOWN}) {
@@ -68,19 +65,16 @@ final class PageTest {
     }
 
     @Test
-    void aBarGrowsAndTheSideFadesOverWhenTheyChange() throws IOException {
+    void onlyABarMovesWhenThePageChanges() throws IOException {
         double[] share = {.5};
         String[] said = {"One"};
-        open(parts -> parts.split(Node.column(Node.text(said[0], -1), parts.meter(5, share[0], false)), Node.column()));
+        open(parts -> split(Node.column(Node.text(said[0], -1), Kit.thin(0, share[0], false)), Node.column()));
         assertEquals(0, moving(1.1f), "nothing moves when a page opens");
         share[0] = .8;
         stage.ui.invalidate();
-        assertEquals(2, moving(2), "the bar and its end");
+        assertEquals(3, moving(2), "the bar, its light and its tip");
         said[0] = "Six";
         stage.ui.invalidate();
-        assertEquals(3, moving(3), "three letters");
-        stage.ui.invalidate();
-        assertEquals(3, moving(3.1f), "painting again does not start it over");
-        assertEquals(0, moving(3.5f));
+        assertEquals(0, moving(3), "the words are there at once");
     }
 }

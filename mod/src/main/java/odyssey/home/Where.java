@@ -46,11 +46,6 @@ public record Where(String title, String more) {
         if (now.live() || now.since() == null) return null;
         Theme t = ui.theme();
         String said = of(now).title;
-        return Node.row(Node.text(said, t.b), Node.space(), Node.text(now.since(), t.quiet)).pad(16, 0).fill().key("foot").says(said, "Notice", now.since(), "");
-    }
-
-    public static void foot(Node window, Ui ui, Door door) {
-        Node foot = foot(ui, door);
-        if (foot != null) window.with(foot.at(0, 236).size(448, 7));
+        return Node.row(Node.text(said, t.b), Node.space(), Node.text(now.since(), t.bare)).pad(16, 0).fill().key("foot").says(said, "Notice", now.since(), "");
     }
 }

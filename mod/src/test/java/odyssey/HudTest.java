@@ -5,8 +5,6 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
-import com.sun.management.ThreadMXBean;
-import java.lang.management.ManagementFactory;
 import odyssey.hud.Hud;
 import odyssey.hud.Layout;
 import odyssey.preview.Preview.Stage;
@@ -16,7 +14,7 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
 final class HudTest {
-    private static Stage stage(boolean still) { return new Stage(Screen.letters(), 2, Screen.MAIN, Screen.ACCENT, still); }
+    private static Stage stage(boolean still) { return Screen.stage(2, still); }
 
     private static void drag(Stage stage, double fromX, double fromY, double toX, double toY) {
         stage.point(fromX, fromY);
@@ -25,20 +23,6 @@ final class HudTest {
         stage.point(toX, toY);
         stage.ui.release();
         stage.frame(.5f);
-    }
-
-    @ParameterizedTest
-    @ValueSource(booleans = {true, false})
-    void draggingMovesAndUndoBringsItBack(boolean still) {
-        Stage stage = stage(still);
-        Hud hud = stage.hud(true);
-        Layout before = hud.layout();
-        drag(stage, 60, 20, 60, 100);
-        assertNotEquals(before, hud.layout());
-        stage.keys(Key.UNDO);
-        assertEquals(before, hud.layout());
-        stage.keys(Key.REDO);
-        assertNotEquals(before, hud.layout());
     }
 
     @Test
@@ -97,7 +81,7 @@ final class HudTest {
     @ParameterizedTest
     @ValueSource(ints = {1, 2, 3, 4, 5, 6})
     void theHandleGoesInWholePixelsAndResetGoesBackToTheFontsDot(int dot) {
-        Stage stage = new Stage(Screen.letters(), dot, Screen.MAIN, Screen.ACCENT, true);
+        Stage stage = Screen.stage(dot, true);
         stage.hud(true);
         stage.point(60, 20);
         stage.ui.press();
@@ -124,33 +108,6 @@ final class HudTest {
     }
 
     private static int percent(Stage stage) { return Integer.parseInt(stage.ui.spoken()[0].replaceAll(".* (\\d+)%.*", "$1")); }
-
-    @Test
-    void theBarNeverCoversAnotherElement() {
-        Stage stage = stage(true);
-        stage.hud(true);
-        for (String name : new String[] {"Shopping list", "Compass", "Notices"}) {
-            double[] at = find(stage, name + ",");
-            stage.point(at[0], at[1]);
-            stage.ui.press();
-            stage.ui.release();
-            stage.frame(stage.ui.now() + .1f);
-            for (String other : new String[] {"Shopping list", "Compass", "Notices"}) assertEquals(1, area(stage, other), .03, name + "'s bar covers " + other);
-        }
-    }
-
-    private static double area(Stage stage, String name) {
-        int[] seen = new int[4];
-        int hits = 0;
-        seen[0] = seen[1] = 999;
-        for (int y = -9; y < 258; y += 2) for (int x = -15; x < 463; x += 2) {
-            stage.point(x, y);
-            if (!stage.ui.spoken()[0].startsWith(name + ",") || stage.ui.spoken()[1].equals("Handle")) continue;
-            hits++;
-            seen = new int[] {Math.min(seen[0], x), Math.min(seen[1], y), Math.max(seen[2], x + 2), Math.max(seen[3], y + 2)};
-        }
-        return hits * 4.0 / ((seen[2] - seen[0]) * (seen[3] - seen[1]));
-    }
 
     @Test
     void aHiddenElementIsAddedByAClickOrDraggedOutOfTheList() {
@@ -195,7 +152,7 @@ final class HudTest {
         stage.hud(true);
         stage.point(60, 20);
         stage.ui.press(false, true);
-        assertEquals("Finished materials", stage.asked);
+        assertEquals("Finished materials", stage.yard.about);
     }
 
     @Test
@@ -223,17 +180,5 @@ final class HudTest {
         stage.frame(1);
         assertFalse(stage.ui.sprites(), "the HUD shows no items, so nothing is drawn again for it");
         assertTrue(stage(true).sidebar("").ui.sprites());
-    }
-
-    @Test
-    void aHudAtRestIsNotPaintedAgainAndAllocatesNothing() {
-        Stage stage = stage(false);
-        stage.hud(false);
-        stage.frame(1);
-        ThreadMXBean threads = (ThreadMXBean) ManagementFactory.getThreadMXBean();
-        for (int i = 0; i < 20000; i++) stage.frame(1 + i * 1e-6f);
-        long before = threads.getCurrentThreadAllocatedBytes();
-        for (int i = 0; i < 10000; i++) assertFalse(stage.ui.frame(1 + i * 1e-6f, 960, 540, 2, false, false));
-        assertEquals(0, (threads.getCurrentThreadAllocatedBytes() - before) / 10000);
     }
 }

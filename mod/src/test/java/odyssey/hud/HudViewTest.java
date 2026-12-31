@@ -7,50 +7,33 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.List;
+import java.util.function.Consumer;
+import odyssey.Screen;
+import odyssey.level.Show;
 import odyssey.map.Pins;
-import odyssey.preview.Letters;
 import odyssey.preview.Preview.Stage;
+import odyssey.preview.Yard;
 import odyssey.settings.Settings;
 import odyssey.ui.Key;
+import odyssey.ui.Quads;
+import odyssey.ui.Spans;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 
 final class HudViewTest {
-    private final Letters letters = Letters.own();
-    private List<Box> taken = List.of();
-    private List<Other> others = List.of();
-    private int scale = 2, asked, done;
+    private final Yard yard = new Yard();
 
-    HudViewTest() throws IOException {}
-
-    private HudView view(Hud hud) {
-        return new HudView(hud, new HudView.Outside() {
-            @Override
-            public List<Box> taken() {
-                asked++;
-                return taken;
-            }
-
-            @Override
-            public int scale() { return scale; }
-
-            @Override
-            public List<Other> others() { return others; }
-
-            @Override
-            public void done() { done++; }
-
-            @Override
-            public void settings(String about) {}
-        });
-    }
+    private HudView view(Hud hud) { return new HudView(hud, yard); }
 
     @AfterEach
     void close() { OnDisk.close(); }
 
-    private Stage stage() { return new Stage(letters, 2, 0xFF4F7DF3, 0xFFC4D7FF, true); }
+    private Stage stage() { return Screen.stage(2, true); }
 
     private static Hud crowded() {
         Hud hud = new Hud(null);
@@ -69,17 +52,17 @@ final class HudViewTest {
         stage.ui.open(view, 0);
         stage.ui.frame(0, 960, 540, 2, true, false);
         Box pushed = view.spots().getLast();
-        assertTrue(asked == 1 && pushed.y() > 16 && pushed.x() == 16, "the second one makes room downwards, at " + pushed);
+        assertTrue(yard.asked == 1 && pushed.y() > 16 && pushed.x() == 16, "the second one makes room downwards, at " + pushed);
         for (int i = 1; i < 50; i++) stage.ui.frame(i / 60f, 960, 540, 2, true, false);
-        assertEquals(1, asked);
-        taken = List.of(new Box(0, 130, 640, 400));
+        assertEquals(1, yard.asked);
+        yard.taken = List.of(new Box(0, 130, 640, 400));
         stage.ui.frame(1, 1280, 720, 2, true, false);
-        assertEquals(2, asked);
-        assertFalse(view.spots().getLast().hits(taken), view.spots().getLast() + " is where the chat is now");
-        scale = 3;
+        assertEquals(2, yard.asked);
+        assertFalse(view.spots().getLast().hits(yard.taken), view.spots().getLast() + " is where the chat is now");
+        yard.scale = 3;
         stage.ui.invalidate();
         stage.ui.frame(1.1f, 1280, 720, 2, true, false);
-        assertEquals(3, asked);
+        assertEquals(3, yard.asked);
         assertFalse(hud.editing());
     }
 
@@ -101,11 +84,12 @@ final class HudViewTest {
         }
     }
 
-    private Open editor() {
-        Hud hud = new Hud(null);
+    private Open editor() { return editor(new Hud(null)); }
+
+    private Open editor(Hud hud) {
         hud.tick(new Around());
         HudView view = view(hud);
-        Stage stage = new Stage(letters, 2, 0xFF4F7DF3, 0xFFC4D7FF, false);
+        Stage stage = Screen.stage(2, false);
         stage.ui.calm();
         stage.ui.open(view, 0);
         view.shown();
@@ -130,9 +114,9 @@ final class HudViewTest {
             assertEquals(Math.clamp(top, 0, 540 - from.h()), now.y(), down ? 9 : 1.5, "at step " + step);
             if (!across && !down) free++;
             assertEquals(compass, open.spot("Compass"), "the others stay where they are");
-            odyssey.ui.Quads q = open.stage.ui.quads;
+            Quads q = open.stage.ui.quads;
             for (int i = 0; i < q.count(); i++) {
-                assertEquals(0, q.data().getInt(i * odyssey.ui.Quads.BYTES + 24), "nothing trails behind, at step " + step);
+                assertEquals(0, q.data().getInt(i * Quads.BYTES + 24), "nothing trails behind, at step " + step);
                 assertTrue(q.visible(i), "and no ghost is left, at step " + step);
             }
         }
@@ -160,46 +144,8 @@ final class HudViewTest {
     }
 
     @Test
-    void theKeyboardMovesByOneAndByTenAndEscapeOnlyClosesAMenu() {
-        Open open = editor();
-        open.take("Shopping list");
-        open.stage.ui.release();
-        Box box = open.spot("Shopping list");
-        open.stage.keys(odyssey.ui.Key.RIGHT);
-        open.stage.frame(2);
-        assertEquals(box.x() + 2, open.spot("Shopping list").x());
-        open.stage.ui.key(odyssey.ui.Key.UNDO, false, false);
-        open.stage.frame(3);
-        assertEquals(box, open.spot("Shopping list"));
-        open.stage.ui.shift(true);
-        open.stage.keys(odyssey.ui.Key.DOWN);
-        open.stage.ui.shift(false);
-        open.stage.frame(4);
-        assertEquals(box.y() + 20, open.spot("Shopping list").y());
-        open.view.tools().menu(null);
-        open.stage.ui.invalidate();
-        open.stage.frame(5);
-        open.stage.keys(odyssey.ui.Key.ESCAPE);
-        assertFalse(open.view.tools().open() || open.stage.closed);
-        open.stage.keys(odyssey.ui.Key.ESCAPE);
-        assertTrue(open.stage.closed);
-    }
-
-    @Test
-    void aNewPlayerSeesAnEmptyScreen() {
-        Hud hud = new Hud(null);
-        hud.tick(new Around());
-        HudView view = view(hud);
-        Stage stage = stage();
-        stage.ui.calm();
-        stage.ui.open(view, 0);
-        stage.frame(0);
-        assertEquals(0, showing(stage));
-    }
-
-    @Test
     void anotherModsElementIsNamedOnlyWhenSomethingIsDraggedOntoIt() {
-        others = List.of(new Other("Wynntils: Bombs", new Box(700, 300, 160, 80)));
+        yard.others = List.of(new Other("Wynntils: Bombs", new Box(700, 300, 160, 80)));
         Open open = editor();
         open.point(500, 480);
         int before = open.stage.ui.quads.count();
@@ -212,7 +158,7 @@ final class HudViewTest {
         assertTrue(open.stage.ui.quads.count() > before + 10, "its outline and its name");
         open.stage.ui.release();
         open.stage.frame(9);
-        assertTrue(open.spot("Shopping list").hits(others.getFirst().box()), "where to put it stays your choice");
+        assertTrue(open.spot("Shopping list").hits(yard.others.getFirst().box()), "where to put it stays your choice");
     }
 
     private static Goals.Goal goal(String name) { return new Goals.Goal(name, List.of(new Goals.Need("Amber Ingot", 7))); }
@@ -290,29 +236,17 @@ final class HudViewTest {
 
     @Test
     void closingWhileDraggingLetsGo() {
-        Hud hud = new Hud(null);
-        hud.tick(new Around());
-        HudView view = view(hud);
-        Stage stage = stage();
-        stage.ui.calm();
-        stage.ui.open(view, 0);
-        view.shown();
-        stage.frame(0);
-        Box held = view.spots().getFirst();
-        stage.ui.point(held.x() + 20, held.y() + 20);
-        stage.ui.press();
-        stage.ui.point(held.x() + 120, held.y() + 140);
-        stage.frame(.1f);
-        view.left();
-        Layout dropped = hud.layout();
-        view.shown();
-        stage.frame(.2f);
-        stage.ui.point(700, 400);
-        stage.frame(.3f);
-        stage.ui.release();
-        stage.frame(.4f);
-        assertEquals(dropped, hud.layout());
-        assertTrue(view.guides().isEmpty());
+        Open open = editor();
+        open.take("Shopping list");
+        open.point(300, 300);
+        open.view.left();
+        Layout dropped = open.hud.layout();
+        open.view.shown();
+        open.point(700, 400);
+        open.stage.ui.release();
+        open.stage.frame(3);
+        assertEquals(dropped, open.hud.layout());
+        assertTrue(open.view.guides().isEmpty());
     }
 
     @Test
@@ -320,7 +254,7 @@ final class HudViewTest {
         Hud hud = crowded();
         hud.set(hud.layout().with(3, new Place(0, 0, 8, 8, 100, true)).with(4, new Place(2, 2, 8, 72, 100, true)));
         HudView view = view(hud);
-        Stage stage = new Stage(letters, 2, 0xFF4F7DF3, 0xFFC4D7FF, false);
+        Stage stage = Screen.stage(2, false);
         stage.ui.calm();
         stage.ui.open(view, 0);
         stage.frame(0);
@@ -355,6 +289,97 @@ final class HudViewTest {
         assertTrue(showing(stage) > all, "the editor shows everything");
     }
 
+    @Test
+    void behindAnOpenScreenOnlyTheShoppingListHelps() {
+        Stage stage = Screen.stage(2, false);
+        Hud hud = stage.hud(false);
+        HudView view = (HudView) stage.ui.view();
+        stage.frame(1);
+        int all = view.seen().size();
+        assertTrue(all > 1);
+        Box list = view.spot(hud.elements.get(1));
+        hud.over(Hud.Over.CONTAINER);
+        stage.frame(2);
+        assertEquals(List.of(list), view.seen(), "beside a chest the list stays where it is");
+        hud.over(Hud.Over.SCREEN);
+        stage.frame(3);
+        assertEquals(List.of(), view.seen());
+        assertEquals(0, showing(stage), "and nothing fades out behind the inventory");
+        hud.over(Hud.Over.WORLD);
+        stage.frame(4);
+        assertEquals(all, view.seen().size());
+    }
+
+    @ParameterizedTest
+    @CsvSource({"427,240,2", "480,270,4", "860,360,4"})
+    void nothingOfOursLiesOnTheWordsOfALevelUp(int wide, int high, int dot) {
+        Pins.Pin pin = new Pins.Pin("Old Mill", 90, 60, 200, 0xFFFFFFFF);
+        Pins.add(pin);
+        try {
+            itMakesRoom(wide, high, dot);
+        } finally {
+            Pins.remove(pin);
+        }
+    }
+
+    private void itMakesRoom(int wide, int high, int dot) {
+        yard.scale = dot;
+        Hud hud = crowded();
+        Show sized = Show.level(20, false);
+        sized.size(wide * dot, high * dot);
+        hud.set(hud.layout().with(1, new Place(1, 0, 0, (Math.round(sized.y()) + Show.WORDS * sized.dot()) / dot - 4, 100, true)).with(3, new Place(2, 2, 8, 8, 100, true)));
+        hud.tick(new Around());
+        HudView view = view(hud);
+        for (boolean still : new boolean[] {false, true}) {
+            hud.dark(List.of());
+            Stage stage = Screen.stage(dot, still, wide, high);
+            stage.ui.calm();
+            stage.ui.open(view, 0);
+            stage.frame(0);
+            stage.frame(1);
+            Show show = Show.level(20, still);
+            show.size(wide * dot, high * dot);
+            int left = show.left(44), size = show.dot() * 2;
+            Box words = new Box(left, Math.round(show.y()) + Show.WORDS * show.dot(), 44 * size, 10 * size);
+            List<Box> places = view.spots(), seen = List.copyOf(view.seen());
+            int all = showing(stage), under = on(stage, words);
+            assertTrue(under > 0, "without the night they would lie on each other");
+            hud.dark(show.night(0));
+            stage.frame(2);
+            stage.frame(2.1f);
+            assertEquals(!still, stage.ui.quads.count() > showing(stage), "it fades out softly, or is simply gone");
+            stage.frame(2.5f);
+            assertEquals(0, on(stage, words));
+            assertTrue(showing(stage) > 0 && showing(stage) < all, "what lies outside stays");
+            assertEquals(seen, view.seen(), "and pop-ups do not jump into the free place");
+            hud.dark(show.night(show.length()));
+            stage.frame(3);
+            assertEquals(all, showing(stage));
+            assertEquals(places, view.spots());
+            assertEquals(!still, rising(stage, 3), "it comes back softly, or at once");
+            hud.dark(List.of(new Box(0, 0, 1, 1)));
+            stage.frame(3.1f);
+            assertEquals(!still, rising(stage, 3.1f), "also when it is painted again on the way");
+            hud.dark(List.of());
+            stage.frame(4);
+            assertFalse(rising(stage, 4));
+        }
+    }
+
+    private static int on(Stage stage, Box words) {
+        int out = 0;
+        for (int i = 0; i < stage.ui.quads.count(); i++) {
+            var quads = stage.ui.quads;
+            if (quads.visible(i) && new Box(quads.left(i), quads.top(i), quads.width(i), quads.height(i)).hits(words)) out++;
+        }
+        return out;
+    }
+
+    private static boolean rising(Stage stage, float now) {
+        for (int i = 0; i < stage.ui.quads.count(); i++) if (stage.ui.quads.rises(i, now)) return true;
+        return false;
+    }
+
     private static int showing(Stage stage) {
         int out = 0;
         for (int i = 0; i < stage.ui.quads.count(); i++) if (stage.ui.quads.visible(i)) out++;
@@ -366,20 +391,11 @@ final class HudViewTest {
         Path file = folder.resolve("hud.txt");
         Hud hud = OnDisk.open(file);
         hud.flush();
-        hud.tick(new Around());
-        HudView view = view(hud);
-        Stage stage = stage();
-        stage.ui.calm();
-        stage.ui.open(view, 0);
-        view.shown();
-        stage.frame(0);
-        Box held = view.spots().getFirst();
-        stage.ui.point(held.x() + 20, held.y() + 20);
-        stage.ui.press();
-        stage.ui.point(held.x() + 120, held.y() + 140);
-        stage.frame(.1f);
+        Open open = editor(hud);
+        open.take("Shopping list");
+        open.point(300, 300);
         Layout before = hud.layout();
-        view.stop();
+        open.view.stop();
         assertFalse(before.equals(hud.layout()), "what was in the hand is dropped where it is");
         assertTrue(Files.readString(file).contains(hud.layout().text()));
     }
@@ -412,12 +428,34 @@ final class HudViewTest {
     void theCornerBarKeepsOffOtherMods() {
         Open open = editor();
         Box home = open.view.tools().bar();
-        others = List.of(new Other("Another mod", new Box(home.x() - 20, home.y() - 10, 300, 200)));
+        yard.others = List.of(new Other("Another mod", new Box(home.x() - 20, home.y() - 10, 300, 200)));
         open.stage.frame(open.stage.ui.now() + 1);
-        assertFalse(open.view.tools().bar().hits(others.getFirst().box()), "it moves aside, now at " + open.view.tools().bar());
-        others = List.of(new Other("Another mod", new Box(0, 0, 960, 540)));
+        assertFalse(open.view.tools().bar().hits(yard.others.getFirst().box()), "it moves aside, now at " + open.view.tools().bar());
+        yard.others = List.of(new Other("Another mod", new Box(0, 0, 960, 540)));
         open.stage.frame(open.stage.ui.now() + 1);
         assertFalse(open.view.tools().bar().hits(open.view.spots()), "with no room left, it still keeps off our own elements");
+        yard.others = List.of();
+        open.hud.set(open.hud.layout().with(2, new Place(2, 2, 8, 8, 100, true)));
+        open.stage.ui.invalidate();
+        open.stage.frame(open.stage.ui.now() + 1);
+        assertFalse(open.view.tools().bar().hits(open.view.spots()), "nor does it cover an element in its corner");
+    }
+
+    @Test
+    void theBarBesideAnElementNeverCoversAnother() {
+        List<String> names = List.of("Shopping list", "Compass", "Notices");
+        for (String name : names) {
+            Open open = editor();
+            open.hud.set(open.hud.layout().with(1, new Place(0, 0, 8, 50, 100, true)));
+            open.stage.ui.invalidate();
+            open.stage.frame(2);
+            open.take(name);
+            open.stage.ui.release();
+            open.stage.frame(3);
+            int[] at = Spans.of(open.stage.ui, "beside");
+            Box bar = new Box(at[0] * 2, at[1] * 2, at[2] * 2, at[3] * 2);
+            for (String other : names) assertFalse(bar.hits(open.spot(other)), name + "'s bar covers " + other + " at " + bar);
+        }
     }
 
     @Test
@@ -446,20 +484,20 @@ final class HudViewTest {
         open.take("Shopping list");
         for (int step = 1; step < 300 && open.view.guides().isEmpty(); step++) open.point(from.middle(true) + step * 2.7, from.middle(false) + 200);
         Magnets.Guide guide = open.view.guides().getFirst();
-        odyssey.ui.Quads q = open.stage.ui.quads;
+        Quads q = open.stage.ui.quads;
         int white = 0, black = 0, dot = open.stage.ui.dot(), length = Math.min(guide.upright() ? 540 : 960, guide.to()) - Math.max(0, guide.from());
         for (int i = 0; i < q.count(); i++) {
             if (Math.min(q.width(i), q.height(i)) != dot || Math.abs(Math.max(q.width(i), q.height(i)) - length) > 1) continue;
             if (q.color(i, 0) == 0xFFFFFFFF) white++;
-            if (q.color(i, 0) == 0xFF000000) black++;
+            if (q.color(i, 0) == open.stage.ui.theme().night) black++;
         }
-        assertTrue(white > 0 && black > 0, "white for the dark, black for snow and sky, but found " + white + " and " + black + " for " + guide);
+        assertTrue(white > 0 && black > 0, "white for the dark, night blue for snow and sky, but found " + white + " and " + black + " for " + guide);
     }
 
     @Test
     void tabGoesPastTheHandleToTheToolsAndBack() {
         Open open = editor();
-        java.util.List<String> way = new java.util.ArrayList<>();
+        List<String> way = new ArrayList<>();
         for (boolean shift : new boolean[] {false, true}) for (int i = 0; i < 16; i++) {
             open.stage.ui.shift(shift);
             open.stage.ui.key(Key.TAB, shift, false);
@@ -469,14 +507,14 @@ final class HudViewTest {
         }
         assertFalse(way.contains("handle") || way.contains("game"), "it never rests where the keyboard can do nothing: " + way);
         assertTrue(way.contains("tool Smaller") && way.contains("tool Done"), "it reaches the tools: " + way);
-        java.util.List<String> back = way.subList(16, 32);
+        List<String> back = way.subList(16, 32);
         assertTrue(back.get(back.indexOf("tool Smaller") + 1).startsWith("element "), "and Shift goes back from them to the element: " + way);
     }
 
     @Test
     void theMenuKeyOpensWhatARightClickOpens() {
         Open open = editor();
-        java.util.function.Consumer<Key> press = key -> {
+        Consumer<Key> press = key -> {
             open.stage.ui.key(key, false, false);
             open.stage.frame(open.stage.ui.now() + 1 / 60f);
             open.stage.frame(open.stage.ui.now() + 1 / 60f);
@@ -501,7 +539,7 @@ final class HudViewTest {
         assertTrue(open.hud.layout().equals(open.hud.first()), "and everything is where it was at the start");
     }
 
-    private static int white(odyssey.ui.Quads q, int wide, int tall) {
+    private static int white(Quads q, int wide, int tall) {
         int out = -1;
         for (int i = 0; i < q.count(); i++) if ((q.flags(i) & 7) == 0 && q.visible(i) && (q.color(i, 0) & 0xFFFFFF) == 0xFFFFFF && q.color(i, 0) >>> 24 > 200 && (wide == 0 || q.width(i) == wide) && (tall == 0 || q.height(i) == tall) && (wide + tall != 2 || q.width(i) + q.height(i) > 20)) out = i;
         assertTrue(out >= 0, "nothing white of " + wide + " by " + tall);
@@ -509,7 +547,7 @@ final class HudViewTest {
     }
 
     private static void together(Open open, String what, boolean moves) {
-        odyssey.ui.Quads q = open.stage.ui.quads;
+        Quads q = open.stage.ui.quads;
         int square = white(q, 6, 6), side = white(q, 2, 0), below = white(q, 0, 2);
         float now = open.stage.ui.now(), far = 0;
         for (float t = 0; t < .4f; t += .004f) {

@@ -26,13 +26,4 @@ abstract class StageMixin {
 
     @Inject(method = "upload", at = @At(value = "INVOKE", target = "Lodyssey/platform/Gpu;frame(ILjava/nio/ByteBuffer;)V"))
     private void play$refuse(CallbackInfo info) { Probe.refuse("sending"); }
-
-    @Inject(method = "tray", at = @At("HEAD"), cancellable = true)
-    private void play$plain(org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable<odyssey.ui.Tray> info) { if (Probe.plainItems) info.setReturnValue(null); }
-
-    @Inject(method = "warm", at = @At("HEAD"))
-    private static void play$warm(CallbackInfo info) { Probe.begin(Probe.WARM); }
-
-    @Inject(method = "warm", at = @At("RETURN"))
-    private static void play$warmed(CallbackInfo info) { Probe.end(Probe.WARM); }
 }

@@ -29,7 +29,7 @@ final class GroundTest {
 
     GroundTest() {
         Stage.library();
-        stage = new Stage(Screen.letters(), 2, Screen.MAIN, Screen.ACCENT, false);
+        stage = Screen.stage(2, false);
     }
 
     private double at(int ms) throws IOException {
@@ -68,14 +68,19 @@ final class GroundTest {
 
     @Test
     void anInventoryGivesWayWithoutAFlash() throws IOException {
+        double[] ground = new double[2], menu = new double[2];
         each(this, (page, what) -> {
             double from = shaded(world());
             open(page, true);
-            double first = at(0), to = at(LAST), most = Math.max(from, to) + CLOSE;
-            assertTrue(Math.abs(first - from) < 1.5, what + ": the ground jumps from " + from + " to " + first);
+            double first = at(0), to = at(LAST);
+            if (page == Page.SETTINGS) menu[bright ? 0 : 1] = to;
+            double most = Math.max(from, Math.max(to, menu[bright ? 0 : 1])) + CLOSE;
+            assertTrue(first <= most, what + ": the first frame is " + first + ", brighter than the inventory's " + from + ", the page's " + to + " and the menu's " + menu[bright ? 0 : 1]);
+            if (page == Page.SETTINGS) ground[bright ? 0 : 1] = first;
+            assertEquals(ground[bright ? 0 : 1], first, .1, what + ": the first frame is not the menu's own ground");
             for (int ms = 0; ms < LAST; ms += FRAME) {
                 double now = at(ms);
-                assertTrue(now <= most, what + " after " + ms + " ms: " + now + " between " + from + " and " + to);
+                assertTrue(now <= most && now >= Math.min(first, to) - 3, what + " after " + ms + " ms: " + now + " between " + from + " and " + to);
             }
         });
     }

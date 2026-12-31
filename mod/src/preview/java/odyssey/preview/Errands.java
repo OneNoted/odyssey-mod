@@ -26,7 +26,7 @@ public final class Errands implements QuestsView.Source, Door {
     public static Model.Quest raids(long done, String state) { return new Model.Quest("d1", "daily", "raid", "Complete 2 guild raids", done, 2, null, null, "2026-12-29T00:00:00Z", state, 10, SOON); }
     public static Model.Quest xp(long done, String state) { return new Model.Quest("d2", "daily", "guild", "Earn 950M guild XP", done, 950_000_000, null, null, "2026-12-29T00:00:00Z", state, 10, SOON); }
     public static Model.Quest cave(long done, String state) { return new Model.Quest("d3", "daily", "cave", "Explore a cave", done, 1, null, null, "2026-12-29T00:00:00Z", state, 10, LATER); }
-    public static Model.Quest week(long done, long days, String state) { return new Model.Quest("w1", "weekly", "lootrun", "Finish 8 lootruns", done, 8, new Model.Way("Be around on 4 days", days, 4), null, MONDAY, state, 80, LATER); }
+    public static Model.Quest week(long done, long days, String state) { return new Model.Quest("w1", "weekly", "world", "Finish 8 world events", done, 8, new Model.Way("Be around on 4 days", days, 4), null, MONDAY, state, 80, LATER); }
     public static Model.Quest guild(long done, String state) { return new Model.Quest("g1", "guild", "war", "Fight 100 wars together", done, 100, null, 12, MONDAY, state, 40, "Everyone who was active this week gets it"); }
     public static Lists.Event race(boolean joined) { return new Lists.Event("e9", "Boat race", "event", "2026-12-28T21:00:00Z", "2026-12-28T23:00:00Z", 40, 14, joined, false, true, null); }
 
@@ -45,7 +45,7 @@ public final class Errands implements QuestsView.Source, Door {
     public static Errands over() { return new Errands().quests(raids(2, "paid"), xp(950_000_000, "finished"), cave(1, "paid"), week(5, 4, "paid"), guild(97, "settling")); }
 
     public static Errands night() {
-        Errands all = new Errands().quests(raids(0, "open"), xp(0, "open"), cave(0, "open"), old("d7", "world", "Do 3 world events", 2, 3), old("d8", "dungeon", "Finish a dungeon", 0, 1), old("d9", "lootrun", "Finish 2 lootruns", 1, 2), week(5, 1, "open"), guild(78, "open"));
+        Errands all = new Errands().quests(raids(0, "open"), xp(0, "open"), cave(0, "open"), old("d7", "world", "Do 3 world events", 2, 3), old("d8", "dungeon", "Finish a dungeon", 0, 1), old("d9", "world", "Finish 2 world events", 1, 2), week(5, 1, "open"), guild(78, "open"));
         all.events = new Lists.Events(List.of(race(false)));
         return all;
     }

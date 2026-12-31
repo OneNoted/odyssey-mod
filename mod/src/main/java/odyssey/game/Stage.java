@@ -86,6 +86,10 @@ public final class Stage implements Host {
         this.back = back;
         if (!showing || ui.gone(now())) epoch = clock.getAsLong();
         Health.recheck();
+        ui.coins(() -> {
+            odyssey.level.Progress me = odyssey.level.Progress.of(Home.DOOR.now().data().me());
+            return me == null ? null : me.coins();
+        });
         Icons.forget();
         ui.theme(new Theme(Brand.MAIN, Brand.ACCENT, MC.options.highContrast().get()));
         ui.tabs(Commands.tabs());
@@ -183,7 +187,9 @@ public final class Stage implements Host {
             if (ui.quads.crowded()) Health.plain("the text needs more font pages than fit");
             else if (ui.quads.count() > 0 && Health.compile(ui.quads.layers())) rebuild(width, height);
         }
-        if (gpu && Health.reason().isEmpty()) for (int i = 0; i < ui.quads.layers(); i++) canvas.layer(layers[i]);
+        if (gpu && Health.reason().isEmpty()) {
+            for (int i = 0; i < ui.quads.layers(); i++) canvas.layer(layers[i]);
+        }
         if (gpu && ui.labels().isEmpty() && ui.items().isEmpty()) return;
         canvas.begin(scale);
         if (!gpu) Plain.draw(canvas, ui, width, height, ui.dot());
@@ -203,9 +209,9 @@ public final class Stage implements Host {
                 canvas.clip((from = item.clip0()) & 0xFFFF, from >>> 16, (to = item.clip1()) & 0xFFFF, to >>> 16);
             }
             if (!canvas.reaches()) {
-                float size = item.turn() == null ? 1 : Math.min(item.w(), item.h()) * .72f / 16;
+                float size = item.turn() == null ? item.w() / 16f : Math.min(item.w(), item.h()) * .72f / 16;
                 canvas.stack(Icons.plain(item.icon()), x + (item.w() - 16 * size) / 2 * dot, y + (item.h() - 16 * size) / 2 * dot, dot * size);
-            } else if (item.turn() == null) canvas.item(Icons.small(item.icon()), 0, 0, Math.round(x), Math.round(y), dot);
+            } else if (item.turn() == null) canvas.item(Icons.small(item.icon()), 0, 0, Math.round(x), Math.round(y), dot * item.w() / 16);
             else {
                 Picture model = Icons.large(item.icon());
                 float now = ui.now();
@@ -251,6 +257,7 @@ public final class Stage implements Host {
                 Gpu.pass(1, 1, 2);
                 Gpu.pass(2, 2, 1);
             }
+            if (ui.clouded()) Gpu.pass(Gpu.CLOUDS, 1, 0);
             if (Health.proving()) prove();
         } catch (RuntimeException broken) {
             dirty = true;
@@ -274,16 +281,16 @@ public final class Stage implements Host {
     static void warm(Supplier<Ui.View> view) {
         if (!Client.loading()) Heads.ALL.ready();
         if (Client.loading()) warmed = 0;
-        else if (warmed < 4) Health.compileStep(warmed++);
-        else if (warmed == 4) {
+        else if (warmed <= Gpu.PASSES) Health.compileStep(warmed++);
+        else if (warmed == Gpu.PASSES + 1) {
             warmed++;
             if (!main().showing) main.safely(() -> main.rehearse(view.get()));
-        } else if (warmed <= WARM + 3) Health.compileStep(warmed++ - 1);
+        } else if (warmed <= WARM + Gpu.PASSES) Health.compileStep(warmed++ - 1);
         else if (!studied && Settings.LOOKUP.get() && MC.level != null && Library.snapshot().catalogue() != null) {
             studied = true;
             Rehearsal.of(Brand.MAIN, Brand.ACCENT, List.of(LookupView::rehearsal));
         }
-        else if (!mapped && !main.showing && WorldMap.wantsLand(Painter.there())) {
+        else if (!mapped && !main.showing && WorldMap.wantsLand(Wynncraft.there())) {
             MapView.prepare();
             main.safely(() -> mapped = !WorldMap.get().ahead(main.ui) || WorldMap.get().drawn());
         }

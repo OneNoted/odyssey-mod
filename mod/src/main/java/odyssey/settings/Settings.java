@@ -62,10 +62,9 @@ public final class Settings {
     public static final Setting<Boolean> MAP = toggle("map.on", "World", "World map", true);
     public static final Setting<Boolean> MAP_LAND = toggle("map.land", "World", "Show the land", true).help("Pictures by Wynntils (9 MB)");
     public static final Setting<String> MAP_LIST = add(new Setting<>("map.list", "", "", new Setting.Kept("(open|shut)(,[a-z]{1,20}){0,20}"), "shut,gathering"));
-    public static final Setting<Boolean> MAP_PAINT = toggle("map.paint", "World", "Paint as I play", true);
     public static final Setting<Boolean> SKY = toggle("look.sky", "Looks", "Night sky", true);
     public static final Setting<Boolean> SKY_SOUND = toggle("look.chimes", "Looks", "Sky sounds", true);
-    public static final Setting<Boolean> COMET = toggle("look.comet", "Looks", "Progress comet", true);
+    public static final Setting<Boolean> COMET = toggle("look.comet", "Looks", "Comets in pop-ups", true);
     public static final Setting<Boolean> POPUPS = toggle("look.popups", "Looks", "Small pop-ups", true);
     public static final Setting<Boolean> POPUP_SOUND = toggle("look.pops", "Looks", "Pop-up sounds", true);
     public static final Setting<Boolean> MOTION = toggle("look.motion", "Looks", "Motion", true);

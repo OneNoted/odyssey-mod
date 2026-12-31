@@ -42,7 +42,7 @@ test "Forget requires two private confirmations, signs out every account and let
         let erase = string(controls[1],"custom_id")
         assert command(mut db,mut svc,"","2",erase)?.is_none()
         let next = command(mut db,mut svc,"","1",erase)? ?? fail NotFound {}
-        assert next.body.contains("shards") && next.body.contains("24 hours") && next.body.contains("Nothing on Discord")
+        assert next.body.contains("edels") && next.body.contains("24 hours") && next.body.contains("Nothing on Discord")
         assert (command(mut db,mut svc,"","1",string(controls[0],"custom_id"))? ?? fail NotFound {}).body.contains("expired")
         assert v3_session(mut db,hash("1"))?.is_some()
         let id = between(next.body,"\"custom_id\":\"","\"")

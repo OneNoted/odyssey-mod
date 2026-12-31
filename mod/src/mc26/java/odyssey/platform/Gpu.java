@@ -36,9 +36,9 @@ import odyssey.ui.Quads;
 import org.joml.Vector4f;
 
 public final class Gpu {
-    public static final int SURFACES = 3;
+    public static final int SURFACES = 3, PASSES = 4, CLOUDS = 3;
     private static final GuiPipeline[] LAYERS = IntStream.range(0, SURFACES * Quads.LAYERS).mapToObj(i -> GuiPipeline.of(() -> pipeline("layer" + i, -1))).toArray(GuiPipeline[]::new);
-    private static final RenderPipeline[] BLUR = IntStream.range(0, 3).mapToObj(i -> pipeline("blur" + i, i)).toArray(RenderPipeline[]::new);
+    private static final RenderPipeline[] BLUR = IntStream.range(0, PASSES).mapToObj(i -> pipeline("blur" + i, i)).toArray(RenderPipeline[]::new);
     private static final int[] COUNTS = new int[SURFACES * Quads.LAYERS];
     private static final boolean[] CHARTS = new boolean[SURFACES * Quads.LAYERS];
     private static GpuBufferSlice chart;
@@ -57,9 +57,10 @@ public final class Gpu {
         Identifier shader = Identifier.fromNamespaceAndPath(Brand.ID, "ui");
         BindGroupLayout.Builder inputs = BindGroupLayout.builder().withUniform("Sampler0", UniformType.COMBINED_IMAGE_SAMPLER);
         RenderPipeline.Builder out = RenderPipeline.builder().withLocation(shader.withSuffix("/" + name)).withVertexShader(shader).withFragmentShader(shader).withShaderDefine("MODERN");
+        if (blur == CLOUDS) inputs.withUniform("UiFrame", UniformType.UNIFORM_BUFFER);
         if (blur >= 0) return out.withShaderDefine("BLUR", blur).withBindGroupLayout(inputs.build()).withColorTargetState(ColorTargetState.DEFAULT)
             .withPrimitiveTopology(PrimitiveTopology.TRIANGLES).build();
-        inputs.withUniform("Sampler1", UniformType.COMBINED_IMAGE_SAMPLER).withUniform("Sampler2", UniformType.COMBINED_IMAGE_SAMPLER).withUniform("Sampler3", UniformType.COMBINED_IMAGE_SAMPLER).withUniform("Sampler4", UniformType.COMBINED_IMAGE_SAMPLER)
+        inputs.withUniform("Sampler1", UniformType.COMBINED_IMAGE_SAMPLER).withUniform("Sampler2", UniformType.COMBINED_IMAGE_SAMPLER).withUniform("Sampler3", UniformType.COMBINED_IMAGE_SAMPLER).withUniform("Sampler4", UniformType.COMBINED_IMAGE_SAMPLER).withUniform("Sampler5", UniformType.COMBINED_IMAGE_SAMPLER)
             .withUniform("UiFrame", UniformType.UNIFORM_BUFFER).withUniform("UiQuads", UniformType.TEXEL_BUFFER, GpuFormat.RGBA32_UINT);
         return out.withBindGroupLayout(inputs.build()).withColorTargetState(new ColorTargetState(BlendFunction.TRANSLUCENT))
             .withPrimitiveTopology(PrimitiveTopology.QUADS).withVertexBinding(0, DefaultVertexFormat.POSITION_COLOR).build();
@@ -88,6 +89,7 @@ public final class Gpu {
                 pass.setUniform("UiFrame", frame);
                 pass.setUniform("UiQuads", quads);
                 pass.setUniform("Sampler3", items(), sampler());
+                pass.setUniform("Sampler5", TARGETS[0], sampler());
                 return COUNTS[i];
             } catch (RuntimeException refused) {
                 Health.refused(refused);
@@ -135,6 +137,7 @@ public final class Gpu {
         try (RenderPass pass = RenderSystem.getDevice().createCommandEncoder().createRenderPass(() -> "UI blur", RenderPassLayouts.COLOR_ONLY, TARGETS[to], NONE)) {
             pass.setPipeline(RenderSystem.getCompiledPipeline(BLUR[kind], pass.activeSubpass()));
             pass.setUniform("Sampler0", source, sampler());
+            if (kind == CLOUDS) pass.setUniform("UiFrame", FRAMES[0]);
             pass.draw(3, 1, 0, 0);
         }
     }
@@ -198,6 +201,7 @@ public final class Gpu {
             pass.setUniform("Sampler2", layer.textureSetup().texure2(), sampler());
             pass.setUniform("Sampler4", faces == null ? TARGETS[1] : faces, sampler());
             pass.setUniform("Sampler3", items(), sampler());
+            pass.setUniform("Sampler5", TARGETS[0], sampler());
             pass.setUniform("UiFrame", frames);
             pass.setUniform("UiQuads", QUADS[0]);
             pass.setVertexBuffer(0, vertices.slice());

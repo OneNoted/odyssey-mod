@@ -77,6 +77,7 @@ subprojects {
     tasks.withType<Jar>().configureEach {
         from(rootProject.file("../LICENSE")) { rename { "LICENSE_$slug" } }
         from(rootProject.file("LICENSE-Wynntils")) { rename { "LICENSE_${slug}_map_pictures_by_Wynntils" } }
+        from(rootProject.file("NOTICE-swisstopo")) { rename { "NOTICE_${slug}_mountains_by_swisstopo" } }
         manifest.attributes("Implementation-Version" to project.version)
     }
     the<BasePluginExtension>().archivesName = "$slug-${target.minecraft}"
