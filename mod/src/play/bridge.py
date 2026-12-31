@@ -15,6 +15,8 @@ server = frames["server"]
 account = server[0]["accounts"][0]["uuid"]
 protocol = brand["slug"] + ".v3"
 state = {}
+sockets = []
+alone = {key: value for key, value in server[0].items() if key != "relay"}
 
 
 def picture():
@@ -64,6 +66,7 @@ async def serve(req):
         data = await req.read()
         assert data.startswith(b"\x89PNG") and len(data) <= 65536
         state["uploaded"] = True
+        await sockets[-1].send_json(alone)
         return web.Response()
     if "GET " + req.path in frames["https"]:
         return web.json_response(frames["https"]["GET " + req.path])
@@ -73,6 +76,7 @@ async def serve(req):
     hello = await ws.receive_json()
     assert hello["type"] == "hello" and ws.ws_protocol == protocol
     state["opens"] += 1
+    sockets.append(ws)
     if state["opens"] > 1:
         assert hello["after"] == 4126
         await asyncio.sleep(3)
@@ -154,9 +158,9 @@ async def delayed(req):
     await ws.prepare(req)
     assert (await ws.receive_json())["type"] == "hello"
     fault.update(ws=ws, transport=req.transport)
-    await ws.send_json(server[0])
+    await ws.send_json(alone)
     async for msg in ws:
-        fault["sent"] += 1
+        fault["sent"] += msg.json()["type"] == "say"
     return ws
 
 
@@ -184,19 +188,25 @@ async def bad(req):
     elif step == "page":
         ws = fault["ws"]
         people = server[4]["set"]
+        await ws.send_json(server[0])
         wren, pip, jay = people[0]["id"], people[1]["id"], "900000000000000102"
         await ws.send_json(dict(server[4], set=people + [dict(people[0], id=jay, name="Kestrel",
             accounts=[dict(people[0]["accounts"][0], name="Kestrel", uuid="b7a22000-0000-4000-8000-00000000000c")],
             role=dict(label="Warden", colors=[0xff947f, 0xf6d994, 0x9acfff]))]))
         photo = next(row for row in server if row.get("seq") == 4124)["files"]
         wave = "<a:wave:910000000000001000>"
+        away = dict(guild=server[0]["guild"].replace("a", "b"), tag=brand["home_guild"][1]["prefix"])
         lines = [(jay, "discord", "Anyone up for a raid?", {}),
-                 (pip, "channel", "Count me in " + wave, {}),
-                 (wren, "channel", "Meet by the docks?", {}),
-                 (jay, "discord", "Yep! Here's the spot", {"reply": {"id": "m3", "from": wren, "text": "Meet by the docks?"}, "files": photo}),
+                 (jay, "discord", "Meet by the docks", {}),
+                 (None, "guild", "We can bring two! Give us five minutes, we are finishing a war on the other side of the map and then we come over", dict(away, author="Ysolde", rank="captain")),
+                 (None, "guild", "I'll heal " + wave, dict(away, author="Brannoc", rank="chief")),
+                 (jay, "discord", "Here's the spot", {"reply": {"id": "m3", "author": "Ysolde", "text": "We can bring two! Give us five minutes, we are finishing a war on the other side of the map and then we come over"}, "files": photo}),
+                 (jay, "discord", "Nice", {"reply": {"id": "m4", "author": "Brannoc", "text": "I'll heal"}}),
                  (pip, "channel", "On my way <a:yay:910000000000001001>", {})]
         for seq, (author, source, text, fields) in enumerate(lines, 1):
             await ws.send_json({"type": "chat", "id": f"m{seq}", "seq": seq, "source": source, "from": author, "text": text, **fields})
+    elif step == "alone":
+        await fault["ws"].send_json(alone)
     elif step == "down":
         fault["down"] = True
         await fault["site"].stop()

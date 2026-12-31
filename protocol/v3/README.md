@@ -77,7 +77,7 @@ Hall sends changed `me` first, combines steps for the same bar over 200 ms and n
 
 When a pass expires or an inviter ends it, Hall sends `access` with state `none` followed by one `guest_ended` notice. A temporary loss of Discord membership data can also suspend access, but does not send this notice.
 
-Every new `chat` includes `author` with the in-game name for `guild` or the sender’s display name at send time for `channel` and `discord`, to use when `from` is missing from `people`.
+Every new `chat` includes `author` with the in-game name for `guild` or the sender’s display name at send time for `channel` and `discord`, to use when `from` is missing from `people`. A `guild` line also has the guild’s `tag` and the sender’s in-game `rank`, and a quoted one its `author`.
 
 Each client shows a `seq` once. A line from a home guild isn't sent to clients playing in that guild, because the game shows it already.
 

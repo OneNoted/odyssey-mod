@@ -1,9 +1,14 @@
 package odyssey.game;
 
 import java.util.ArrayList;
+import java.util.List;
 import java.util.UUID;
+import java.util.function.Function;
 import net.minecraft.client.Minecraft;
+import net.minecraft.client.StringSplitter;
+import net.minecraft.client.gui.Font;
 import net.minecraft.client.multiplayer.ServerData;
+import net.minecraft.locale.Language;
 import net.minecraft.network.chat.ClickEvent;
 import net.minecraft.network.chat.Component;
 import net.minecraft.network.chat.FormattedText;
@@ -11,6 +16,7 @@ import net.minecraft.network.chat.HoverEvent;
 import net.minecraft.network.chat.MutableComponent;
 import net.minecraft.network.chat.Style;
 import net.minecraft.network.chat.contents.PlainTextContents;
+import net.minecraft.util.FormattedCharSequence;
 import odyssey.Brand;
 import odyssey.chat.Directory;
 import odyssey.chat.Events;
@@ -28,11 +34,14 @@ import odyssey.settings.Settings;
 
 public final class Chat {
     private static final Redactions<MutableComponent> redactions = new Redactions<>((text, quote) -> {
-        text.getSiblings().clear();
-        text.append(Component.literal(quote ? "↳ Message unavailable\n" : "Message deleted").withColor(Lines.QUOTE));
+        var own = Chat.visible.get(text);
+        text.getSiblings().subList(own == null || own.quote == null ? 1 : 2, text.getSiblings().size()).clear();
+        text.append(Component.literal(quote ? "Message unavailable\n" : "Message deleted").withColor(Lines.QUOTE));
     });
+    private record Own(Flags flag, Component quote) {}
     private static final java.util.LinkedHashMap<String, Component> lines = new java.util.LinkedHashMap<>();
-    private static final java.util.IdentityHashMap<Component, Boolean> visible = new java.util.IdentityHashMap<>();
+    private static final java.util.IdentityHashMap<Component, Own> visible = new java.util.IdentityHashMap<>();
+    private static FormattedText last;
     private static Directory names;
     private static ServerData address;
     static volatile Bridge bridge;
@@ -105,6 +114,7 @@ public final class Chat {
         redactions.clear();
         lines.clear();
         visible.clear();
+        last = null;
         NameColors.clear();
         bridge = null;
     }
@@ -147,26 +157,89 @@ public final class Chat {
         } catch (RuntimeException problem) { warn(); }
     }
 
+    public static boolean flagged(Component line) {
+        if (visible.containsKey(line)) return true;
+        while (line.getContents() instanceof PlainTextContents words && words.text().isEmpty() && !line.getSiblings().isEmpty()) line = line.getSiblings().getFirst();
+        return line.getContents() instanceof PlainTextContents words && (words.text().startsWith(Events.BADGE) || words.text().startsWith(Events.BAR));
+    }
+
+    private static Component dress(List<Component> parts) {
+        StringBuilder all = new StringBuilder();
+        Style name = null;
+        for (Component part : parts) all.append(part.getString());
+        int[] at = Guild.head(all.toString());
+        var ink = parts.getFirst().getStyle().getColor();
+        if (at == null || ink == null || !Guild.aqua(ink.getValue())) return null;
+        int start = 0;
+        for (Component part : parts) {
+            if (start <= at[2]) name = part.getStyle();
+            start += part.getString().length();
+        }
+        String shown = all.substring(at[2], at[3]);
+        var found = Model.current().named(Guild.user(shown, name.getHoverEvent() instanceof HoverEvent.ShowText hover ? hover.value().getString() : null));
+        var colors = found == null ? List.<Integer>of() : Lines.nameColors(found.role());
+        if (colors.isEmpty()) return null;
+        var out = Component.empty();
+        cut(out, parts, 0, at[0]);
+        out.append(Flags.badge(new Lines.Badge(found.role().label(), colors)));
+        cut(out, parts, at[1], at[2]);
+        paint(out, shown, colors, name);
+        cut(out, parts, at[3], Integer.MAX_VALUE);
+        return out;
+    }
+
+    private static void cut(MutableComponent out, List<Component> parts, int from, int to) {
+        int start = 0;
+        for (Component part : parts) {
+            String text = part.getString();
+            int first = Math.max(from - start, 0), end = Math.min(to - start, text.length());
+            if (first == 0 && end == text.length()) out.append(part);
+            else if (first < end) out.append(Component.literal(text.substring(first, end)).setStyle(part.getStyle()));
+            start += text.length();
+        }
+    }
+
+    private static void paint(MutableComponent out, String text, List<Integer> colors, Style base) {
+        Lines.gradient(text, colors, (glyph, color) -> out.append(Component.literal(glyph).setStyle(NameColors.style(base, color))));
+    }
+
+    public static List<FormattedCharSequence> lines(FormattedText stored, int width, Font font, Function<FormattedText, List<FormattedCharSequence>> wrap) {
+        FormattedText text = draw(stored);
+        last = stored;
+        Own own = stored instanceof Component ? visible.get(stored) : null;
+        if (own == null || !(text instanceof Component body)) return wrap.apply(text);
+        try {
+            return rows(own, body, width, font);
+        } catch (RuntimeException problem) { warn(); return wrap.apply(text); }
+    }
+
+    private static List<FormattedCharSequence> rows(Own own, Component body, int width, Font font) {
+        List<FormattedCharSequence> out = new ArrayList<>();
+        StringSplitter splitter = font.getSplitter();
+        if (own.quote != null) {
+            body = body.copy();
+            body.getSiblings().removeFirst();
+            var rows = splitter.splitLines(own.quote, width - font.width("…"), Style.EMPTY);
+            boolean whole = rows.size() < 2 || rows.size() == 2 && font.width(rows.getLast()) == 0;
+            out.add(Language.getInstance().getVisualOrder(whole ? rows.getFirst() : FormattedText.composite(rows.getFirst(), FormattedText.of("…", Style.EMPTY.withColor(Lines.QUOTE)))));
+        }
+        Component bar = own.flag.bar();
+        var rows = splitter.splitLines(body, width, Style.EMPTY);
+        if (rows.size() > 1) rows = splitter.splitLines(body, width - font.width(bar), Style.EMPTY);
+        for (int i = 0; i < rows.size(); i++) {
+            var row = Language.getInstance().getVisualOrder(rows.get(i));
+            out.add(i == 0 ? row : FormattedCharSequence.composite(bar.getVisualOrderText(), row));
+        }
+        return out;
+    }
+
     public static FormattedText draw(FormattedText original) {
         if (!(original instanceof Component component)) return original;
         try {
-            var own = visible.get(component);
-            if (own != null) return Emoji.draw(component);
-            if (!Settings.ROLE_COLORS.get() || !reading() || component.getSiblings().size() < 6) return original;
-            var root = part(component);
-            Guild line = root == null ? null : Guild.parse(root);
-            if (line == null) return original;
-            var found = Model.current().named(line.username());
-            if (found == null || found.role() == null || found.role().colors().isEmpty()) return original;
-            var copy = component.copy();
-            var name = copy.getSiblings().get(4);
-            var nick = name.getSiblings().isEmpty() ? name : name.getSiblings().getFirst();
-            var colored = Component.empty().setStyle(name.getStyle());
-            Lines.gradient(line.visible(), Lines.nameColors(found.role()), (glyph, color) ->
-                colored.append(Component.literal(glyph).setStyle(NameColors.style(nick.getStyle(), color))));
-            colored.append(name.getSiblings().isEmpty() ? Component.literal(":") : name.getSiblings().getLast());
-            copy.getSiblings().set(4, colored);
-            return copy;
+            if (visible.containsKey(component)) return Emoji.draw(component);
+            if (!Settings.ROLE_COLORS.get() || !reading() || !flagged(component)) return original;
+            Component dressed = dress(Client.flat(component));
+            return dressed == null ? original : dressed;
         } catch (RuntimeException problem) { warn(); return original; }
     }
 
@@ -224,27 +297,37 @@ public final class Chat {
         }
         if (!(frame instanceof Wire.Chat chat) || !Settings.VISIBLE.get() || redactions.missing(chat.id())) return;
         if (!java.util.Objects.equals(chat.from(), Model.current().access().person())) Sounds.mention(chat.text(), Boolean.TRUE.equals(chat.ping()));
+        Flags flag = Flags.of(chat);
+        var before = last instanceof Component ? visible.get(last) : null;
         var line = Component.empty();
-        for (Lines.Span span : Lines.chat(chat)) {
-            Style style = Style.EMPTY.withColor(span.color());
-            if (span.hint() != null) style = style.withHoverEvent(new HoverEvent.ShowText(Component.literal(span.hint())));
-            String reply = Lines.reply(span.reply());
-            if (reply != null) style = style.withClickEvent(new ClickEvent.SuggestCommand(reply));
-            if (span.gradient() != null) {
-                var base = style;
-                Lines.gradient(span.text(), span.gradient(), (glyph, color) ->
-                    line.append(Component.literal(glyph).setStyle(NameColors.style(base, color))));
-            } else if (span.reply() == null && span.text().startsWith(": ")) Pictures.append(line, span.text(), chat, style);
-            else if (chat.reply() != null && line.getSiblings().isEmpty()) {
-                var quote = Component.empty().append(Component.literal(span.text()).setStyle(style));
-                redactions.watch(chat.reply().id(), quote, true);
-                line.append(quote);
-            } else line.append(Component.literal(span.text()).setStyle(style));
+        MutableComponent quote = null;
+        if (chat.reply() != null) {
+            quote = Component.empty().append(flag.arrow());
+            String face = Lines.face(chat.reply());
+            if (face != null || chat.reply().from() != null) quote.append(Flags.face(face));
+            for (Lines.Span span : Lines.quote(chat.reply())) write(quote, span);
+            line.append(quote.append("\n"));
+            redactions.watch(chat.reply().id(), quote, true);
         }
-        redactions.watch(chat.id(), line, false);
+        boolean goesOn = quote == null && before != null && before.flag.equals(flag);
+        line.append(goesOn ? flag.bar() : flag.flag());
+        var badge = Lines.badge(chat);
+        if (badge != null) line.append(Flags.badge(badge)).append(" ");
+        var spans = Lines.chat(chat);
+        write(line, spans.getFirst());
+        Pictures.append(line, spans.getLast().text(), chat, Style.EMPTY.withColor(spans.getLast().color()));
         visible.remove(lines.put(chat.id(), line));
-        visible.put(line, true);
+        visible.put(line, new Own(flag, quote));
+        redactions.watch(chat.id(), line, false);
         if (lines.size() > 128) visible.remove(lines.pollFirstEntry().getValue());
         Client.line(line);
+    }
+
+    private static void write(MutableComponent out, Lines.Span span) {
+        String reply = Lines.reply(span.reply());
+        Style style = Style.EMPTY.withColor(span.color());
+        if (reply != null) style = style.withClickEvent(new ClickEvent.SuggestCommand(reply));
+        if (span.gradient() == null) out.append(Component.literal(span.text()).setStyle(style));
+        else paint(out, span.text(), span.gradient(), style);
     }
 }

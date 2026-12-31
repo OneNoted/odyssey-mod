@@ -28,7 +28,7 @@ priv fn expire_room(mut db: pg.Conn, ns: str) needs { std.sys.Net, std.sys.Poll,
         WITH expired AS (
           DELETE FROM $ns.room_messages WHERE sent<=now()-interval '24 hours' RETURNING id
         )
-        UPDATE $ns.room_messages SET data=data #- '{chat,reply,text}' #- '{chat,reply,from}'
+        UPDATE $ns.room_messages SET data=data #- '{chat,reply,text}' #- '{chat,reply,from}' #- '{chat,reply,author}'
           WHERE quoted IN (SELECT id FROM expired) AND sent>now()-interval '24 hours';
         DELETE FROM $ns.room_requests WHERE created<=now()-interval '30 days';
         DELETE FROM $ns.room_visits WHERE expires<=now();
@@ -75,7 +75,8 @@ priv fn quote_message(mut m: RoomMessage, target: RoomChat) {
     m.quoted_guild = target.source == "guild"
     m.quoted_seq = target.seq
     m.quoted_at = target.sent_at.clone()
-    m.chat.reply = .Some(Quote { id: target.id.clone(), from: target.from.clone(), text: .Some(bounded(plain(target.text,[]),200,1)) })
+    m.chat.reply = .Some(Quote { id: target.id.clone(), from: target.from.clone(),
+        author: if target.source == "guild" { target.author.clone() } else { .None }, text: .Some(bounded(plain(target.text,[]),200,1)) })
 }
 
 priv fn resume_room(mut db: pg.Conn, mut p: Peer, ns: str, d: Directory, after: u64)
@@ -127,7 +128,7 @@ priv fn remove_messages(mut db: pg.Conn, mut hall: Hall, room: Room, event: std.
           WHERE NOT gone AND discord IN (SELECT jsonb_array_elements_text($1::jsonb))
           RETURNING seq,id,data->'chat'->>'guild' AS guild,data->'chat'->>'sent_at' AS stamp
         ), replies AS (
-          UPDATE $ns.room_messages SET data=data #- '{chat,reply,text}' #- '{chat,reply,from}'
+          UPDATE $ns.room_messages SET data=data #- '{chat,reply,text}' #- '{chat,reply,from}' #- '{chat,reply,author}'
           WHERE quoted IN (SELECT id FROM deleted) AND coalesce(discord,'') NOT IN (SELECT jsonb_array_elements_text($1::jsonb))
         ), erased AS (
           UPDATE bridge_events SET body=NULL,item_shares='[]',redacted_at=now(),retry_at=NULL
@@ -157,7 +158,7 @@ priv fn guild_message(mut db: pg.Conn, h: Hall, r: Round, id: str, actor: Option
     if r.event.is_none() && first && actor is .Some(author) {
         let sent = scalar(mut db,"SELECT to_char(accepted_at AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"') FROM bridge_events WHERE event_id=$1::uuid",[id.clone()])?
         let chat = RoomChat { id: id.clone(), source: "guild", text: r.body.clone(), sent_at: sent,
-            guild: .Some(r.guild.clone()), author: .Some(author.username.clone()) }
+            guild: .Some(r.guild.clone()), tag: .Some(author.guild.prefix.clone()), rank: .Some(author.rank.clone()), author: .Some(author.username.clone()) }
         for item in r.previews.items {
             chat.items.push(Shared { kind: item.kind.clone(), encoded: item.encoded.clone(), color: item.color, name: item.name.clone() })
         }

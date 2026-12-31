@@ -27,4 +27,15 @@ class GuildTest {
         assertEquals(0x55fffe, Lines.safe(5636095));
         assertEquals("ok", Lines.clean("\ue004ok"));
     }
+
+    @Test void theHeadOfAGuildLineIsFoundAlsoWhenAnotherModShowsTheRealName() {
+        String line = Events.BAR + " \ue060\ue002 Colossal_Rat/Wall of Cheese: a: b";
+        int[] at = Guild.head(line);
+        assertEquals("\ue060\ue002", line.substring(at[0], at[1]));
+        assertEquals("Colossal_Rat/Wall of Cheese", line.substring(at[2], at[3]));
+        assertEquals("Colossal_Rat", Guild.user("Colossal_Rat/Wall of Cheese", null));
+        assertEquals("Colossal_Rat", Guild.user("Wall of Cheese", "Wall of Cheese's real name is Colossal_Rat"));
+        assertEquals("Wren", Guild.user("Wren", null));
+        for (String other : List.of(Events.BADGE + " Wren has joined the guild, say hello!", "Wren: hi", Events.BADGE + " \ue060 no name")) assertNull(Guild.head(other));
+    }
 }

@@ -14,7 +14,7 @@ public final class NameColors {
     static Style style(Style base, Lines.Shade shade) {
         var ink = TextColor.fromRgb(shade.rgb(0));
         if (shade.colors().size() > 1) shades.put(ink, shade);
-        return base.withColor(ink);
+        return base.withColor((TextColor) null).withColor(ink);
     }
 
     static void clear() {

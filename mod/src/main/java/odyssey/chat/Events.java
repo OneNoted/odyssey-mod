@@ -7,8 +7,8 @@ import java.util.regex.Pattern;
 import odyssey.chat.Guild.Part;
 
 public final class Events {
-    static final String BADGE = "\udaff\udffc\ue006\udaff\udfff\ue002\udaff\udffe";
-    static final String BAR = "\udaff\udffc\ue001\udb00\udc06";
+    public static final String BADGE = "\udaff\udffc\ue006\udaff\udfff\ue002\udaff\udffe";
+    public static final String BAR = "\udaff\udffc\ue001\udb00\udc06";
     private static final String NAME = "([A-Za-z0-9_ ]{1,32})", GUILD = "([A-Za-z ]{1,32})";
     private static final String RANK = "(Recruit|Recruiter|Captain|Strategist|Chief|Owner)";
     private static final String NUMBER = "([1-9][0-9]{0,3})";

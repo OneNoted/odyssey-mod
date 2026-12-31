@@ -25,6 +25,10 @@ public final class ChatBar {
 
     static int toggle() {
         if (!CHANNEL.selected()) {
+            if (Chat.reading()) {
+                Client.line(Component.literal("Just use /g here.").withColor(Brand.ACCENT));
+                return 0;
+            }
             probing = true;
             try { new ChatScreen("", false).handleChatInput("", false); }
             finally { probing = false; }
@@ -43,6 +47,10 @@ public final class ChatBar {
     static void refused(odyssey.net.Wire.Say say) { CHANNEL.refused(say); }
 
     public static void opened(EditBox input) {
+        if (CHANNEL.selected() && Chat.reading()) {
+            CHANNEL.select(false);
+            gameChat();
+        }
         String draft = CHANNEL.opened(input.getValue());
         if (draft != null) { input.setValue(draft); input.moveCursorToEnd(false); }
     }

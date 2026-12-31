@@ -7,13 +7,26 @@ public record Guild(String username, String visible, String body) {
     private static final Pattern USER = Pattern.compile("[a-zA-Z0-9_]{1,16}");
     private static final Pattern REAL = Pattern.compile("(.+)'s? real (?:user)?name is ([a-zA-Z0-9_]{1,16})");
     private static final Pattern MARKER = Pattern.compile("[\\p{Cf}\\x{e000}-\\x{f8ff}\\x{c0000}-\\x{dffff}]+ ");
+    private static final Pattern HEAD = Pattern.compile("([\\x{e000}-\\x{f8ff}\\x{c0000}-\\x{dffff}]+ ){2}([^:\n]{1,64}):");
 
     public record Part(String text, int color, String hover, String insertion, List<Part> children) {
-        public boolean aqua() { return color >> 16 == 85 && (color & 65535) == 65535; }
+        public boolean aqua() { return Guild.aqua(color); }
         boolean leaf() { return children.isEmpty(); }
         boolean is(String value) { return leaf() && text.equals(value); }
         boolean glyphs() { return !text.isEmpty() && text.codePoints().allMatch(Guild::glyph); }
         public void append(StringBuilder out) { out.append(text); for (Part child : children) child.append(out); }
+    }
+
+    public static boolean aqua(int color) { return color >> 16 == 85 && (color & 65535) == 65535; }
+
+    public static int[] head(String line) {
+        var match = HEAD.matcher(line);
+        return match.lookingAt() ? new int[] {match.start(1), match.end(1) - 1, match.start(2), match.end(2)} : null;
+    }
+
+    public static String user(String shown, String hover) {
+        String real = real(shown, hover);
+        return real != null ? real : shown.substring(0, shown.indexOf('/') < 0 ? shown.length() : shown.indexOf('/'));
     }
 
     private static boolean glyph(int c) { return c >= 0xe000 && c <= 0xf8ff || c >= 0xc0000 && c <= 0xdffff; }

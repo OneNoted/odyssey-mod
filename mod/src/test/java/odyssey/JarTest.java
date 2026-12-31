@@ -158,7 +158,7 @@ final class JarTest {
     void theJarIsSmallAndOurs(Jar jar) throws IOException {
         long size = Files.size(jar.path);
         assertTrue(size < 1024 * 1024, size + " bytes");
-        for (String name : jar.files.keySet()) assertTrue(name.matches("fabric\\.mod\\.json|[a-z0-9_-]+\\.mixins\\.json|META-INF/MANIFEST\\.MF|LICENSE_.*|NOTICE_.*|assets/[a-z0-9_-]+/(icon\\.png|peaks\\.png|lang/en_us\\.json|shaders/(ui\\.[vf]sh|sky\\.fsh))|[a-z0-9_-]*refmap\\.json"), "Unexpected file " + name);
+        for (String name : jar.files.keySet()) assertTrue(name.matches("fabric\\.mod\\.json|[a-z0-9_-]+\\.mixins\\.json|META-INF/MANIFEST\\.MF|LICENSE_.*|NOTICE_.*|assets/[a-z0-9_-]+/(icon\\.png|peaks\\.png|lang/en_us\\.json|shaders/(ui\\.[vf]sh|sky\\.fsh)|font/chat\\.json|textures/font/[a-z]+\\.png)|[a-z0-9_-]*refmap\\.json"), "Unexpected file " + name);
         for (String name : jar.classes.keySet()) assertTrue(name.startsWith("odyssey/"), name);
     }
 

@@ -17,7 +17,7 @@ class MentionsTest {
 
     private List<Pings.Mention> mentions(String text, boolean ping) {
         return Pings.mentions(text, people, new Wire.Chat(2, "b", "discord", "2", null, null, null,
-            text, "now", null, ping, null, null));
+            text, "now", null, ping, null, null, null, null));
     }
 
     @Test void onlyMyPingIsUnderlinedAndMentionsUseTheSameStopsAsNames() {

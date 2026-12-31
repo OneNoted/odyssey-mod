@@ -25,6 +25,7 @@ A Fabric mod for Minecraft 26.4 and 1.21.11: one source tree, two jars. It needs
 | `src/main/java/odyssey/home`, `src/main/java/odyssey/shop` | Who is online and where, a picture from chat, and the looks. Neither knows anything about Minecraft |
 | `src/main/java/odyssey/game` | Everything that uses names both versions share |
 | `src/mc26`, `src/mc1_21_11` | What differs: buffers, passes, the screen class and our hooks |
+| `src/main/resources/assets/brand/font` | The flags, bars and badges of chat lines. `Flags` builds them, and `Chat.lines` lays them out |
 | `src/main/resources/assets/brand/shaders` | The shader, used by both versions and by `ui` |
 | `src/preview`, `src/play` | The picture tool and the script for the real game. Neither is in the jar |
 

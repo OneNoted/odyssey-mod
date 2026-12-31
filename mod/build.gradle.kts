@@ -71,6 +71,7 @@ subprojects {
     main.resources.setSrcDirs(listOf(rootProject.file("src/main/resources"), brand.flatMap { it.resources }))
     tasks.named<ProcessResources>("processResources") {
         filesMatching("assets/brand/**") { path = path.replace("assets/brand/", "assets/$slug/") }
+        filesMatching("**/font/*.json") { filter { it.replace("\"brand:", "\"$slug:") } }
         includeEmptyDirs = false
     }
     tasks.withType<JavaCompile>().configureEach { options.release = target.java }

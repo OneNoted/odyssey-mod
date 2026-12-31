@@ -18,6 +18,7 @@ import net.minecraft.resources.Identifier;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.Items;
 import odyssey.Brand;
+import odyssey.chat.Events;
 import odyssey.chat.Film;
 import odyssey.level.LevelView;
 import odyssey.level.Progress;
@@ -33,6 +34,8 @@ import odyssey.play.mixin.ChatRows;
 import odyssey.ui.Ui;
 
 public final class LocalChat {
+    private static final String[] RANK = {"\ue060\udaff\udfff\ue032\udaff\udfff\ue037\udaff\udfff\ue038\udaff\udfff\ue034\udaff\udfff\ue035\udaff\udfff\ue062\udaff\udfe2", "\ue002\ue007\ue008\ue004\ue005\udb00\udc02"};
+
     private LocalChat() {}
 
     public static void connect() { connect(58482); }
@@ -44,6 +47,7 @@ public final class LocalChat {
         Chat.bridge = new Bridge(new Server("http://127.0.0.1:" + port, true), user, SharedConstants.getCurrentVersion().name());
     }
 
+    public static boolean separate() { return ChatBar.selected(); }
     public static void kick() { Chat.close(); }
 
     public static Ui.View level() { return new LevelView(Progress::current, Home.DOOR); }
@@ -70,6 +74,7 @@ public final class LocalChat {
     }
 
     public static boolean contains(String text) { return rows().stream().anyMatch(row -> rendered(row, false).contains(text)); }
+    public static boolean barred() { return rows().stream().map(row -> rendered(row, false)).anyMatch(row -> row.contains("\ue001\ue016") && row.contains("come over")); }
     public static boolean deleted() { return rendered(rows().getFirst(), false).contains("Message deleted"); }
     public static boolean faces() { return contains("■"); }
     public static boolean labels() { return contains(":wave:") && !faces(); }
@@ -88,7 +93,7 @@ public final class LocalChat {
 
     public static void evict() {
         String wave = "<:wave:910000000000000055>";
-        var row = new Wire.Chat(1, "crowd", "discord", "guest", null, null, null, wave, null, null, null, null, null);
+        var row = new Wire.Chat(1, "crowd", "discord", "guest", null, null, null, wave, null, null, null, null, null, null, null);
         Pictures.append(Component.empty(), wave.repeat(256), row, Style.EMPTY);
     }
 
@@ -131,9 +136,10 @@ public final class LocalChat {
 
     public static void item() { guild(Component.literal(" [fruit]").withStyle(style -> style.withHoverEvent(TestItem.hover(new ItemStack(Items.APPLE))))); }
 
+    public static void said(String text) { guild(Component.literal(" " + text)); }
+
     static void guild(Component body) {
-        var line = Component.empty().withColor(5636095).append("\ue000").append(" ")
-            .append(Component.literal("\ue001").append(Component.literal("\ue002").withColor(0))).append(" ")
+        var line = Component.empty().withColor(0x55ffff).append(Events.BADGE).append(" ").append(Component.literal(RANK[0]).append(Component.literal(RANK[1]).withColor(0))).append(" ")
             .append(Component.literal("Brannoc:").withColor(0x00aaaa)).append(body);
         var saved = line.copy();
         Minecraft.getInstance().getConnection().handleSystemChat(new ClientboundSystemChatPacket(line, false));

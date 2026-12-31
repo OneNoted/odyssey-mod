@@ -58,6 +58,7 @@ final class ChatRun extends Script {
     }
 
     void badDays() {
+        wynncraft();
         int port = Integer.parseInt(fault("start"));
         game.runOnClient(mc -> LocalChat.connect(port));
         slash(" chat");
@@ -76,9 +77,15 @@ final class ChatRun extends Script {
         press(ESCAPE, 1);
         watch(false);
         fault("page");
-        after(5, 120);
-        press(AT, 24);
+        after(7, 120);
+        game.runOnClient(mc -> LocalChat.said("On my way too"));
+        game.waitTicks(20);
         still("chat-page");
+        check("a guild line wears the Discord rank", () -> LocalChat.contains("Brannoc: On my way too") && !LocalChat.contains("\ue032"));
+        check("a long line goes on beside its bar, and a quote takes one line", () -> LocalChat.contains("…") && LocalChat.barred());
+        fault("alone");
+        game.waitFor(mc -> !Chat.reading(), 60);
+        press(AT, 24);
         watch(true);
         fault("down");
         game.waitFor(mc -> !Chat.connection().online(), 160);
@@ -107,7 +114,10 @@ final class ChatRun extends Script {
             after(4126, 450);
             game.waitTicks(4);
             check("the same session went from no link to guild chat", Chat::reading);
+            slash(" chat");
+            check("someone in a home guild just uses guild chat", () -> !LocalChat.separate());
             game.runOnClient(mc -> LocalChat.item());
+            game.waitFor(mc -> !Chat.reading(), 60);
             slash(" chat");
             press(AT, 1);
             edges();
