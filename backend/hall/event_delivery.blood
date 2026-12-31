@@ -33,7 +33,6 @@ priv layer EventQueue(ns: str, guild: str, accent: u32): BotQueue needs { std.sy
     }
 
     fn render(mut db: pg.Conn, job: BotJob) -> BotMessage fails { pg.Error } {
-        let _ = db
         let info = std.json.Value.parse(job.data) ?? fail .Codec("event")
         let plan = field(info,"details")
         let name = "${string(plan,"emoji")} ${string(info,"name")}"
