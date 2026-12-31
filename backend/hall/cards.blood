@@ -1,5 +1,7 @@
 namespace hall
 
+priv const TASTE: str = "ARRAY['world','guild_xp','cave','quest','raid','war','dungeon','lootrun','chat']"
+
 priv fn install_cards(mut db: pg.Conn, ns: str) needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
     let _ = db.simple_query("""
         CREATE TABLE IF NOT EXISTS $ns.card(
@@ -44,11 +46,11 @@ priv fn deal_cards(mut db: pg.Conn, b: Book, at: str, accounts: Vec<str>, homes:
         ), rules AS (
             SELECT day,version,doc FROM $ns.rules,today WHERE guild=$1 AND starts<=day ORDER BY version DESC LIMIT 1
         ), known AS (
-            SELECT DISTINCT discord_user_id AS person,kind FROM $ns.counter c
+            SELECT discord_user_id AS person,kind,sum(high) AS lifetime FROM $ns.counter c
             JOIN linked_accounts ON minecraft_uuid=account
-            WHERE guild=$1 AND seen=$2::timestamptz AND high>0 AND linked_at<=seen
+            WHERE guild=$1 AND seen=$2::timestamptz AND high>0 AND linked_at<=seen GROUP BY person,kind
             UNION
-            SELECT DISTINCT discord_user_id,'chat' FROM linked_accounts i
+            SELECT DISTINCT discord_user_id,'chat',0 FROM linked_accounts i
             WHERE i.linked_at<=$2::timestamptz AND minecraft_uuid IN (SELECT value::uuid FROM jsonb_array_elements_text($3::jsonb))
               AND NOT EXISTS(SELECT FROM $ns.counter c JOIN linked_accounts l ON l.minecraft_uuid=c.account
                 WHERE c.guild=$1 AND c.seen=$2::timestamptz AND c.high>0 AND l.linked_at<=c.seen AND l.discord_user_id=i.discord_user_id)
@@ -66,19 +68,20 @@ priv fn deal_cards(mut db: pg.Conn, b: Book, at: str, accounts: Vec<str>, homes:
             SELECT person,kind,(seen AT TIME ZONE 'UTC')::date AS played,sum(units) AS total
             FROM intervals GROUP BY person,kind,played HAVING sum(units)>0
         ), choices AS (
-            SELECT person,kind,count(played) AS days,max(played) AS recent,
+            SELECT person,kind,lifetime,count(played) AS days,max(played) AS recent,
               coalesce(percentile_disc(0.5) WITHIN GROUP(ORDER BY total),1) AS usual
-            FROM eligible LEFT JOIN history USING(person,kind) GROUP BY person,kind
+            FROM eligible LEFT JOIN history USING(person,kind) GROUP BY person,kind,lifetime
         ), together AS (
             SELECT DISTINCT ON(person) person,kind FROM choices WHERE kind IN ('raid','war')
-              ORDER BY person,days DESC,kind
+              ORDER BY person,days DESC,lifetime DESC
         ), ranked AS (
             SELECT c.*,t.kind AS shared,
-              row_number() OVER(PARTITION BY c.person ORDER BY (t.kind=c.kind) ASC NULLS LAST,days DESC,c.kind) AS favourite
+              row_number() OVER(PARTITION BY c.person ORDER BY (t.kind=c.kind) ASC NULLS LAST,days DESC,array_position($TASTE,c.kind)) AS favourite
             FROM choices c LEFT JOIN together t USING(person)
         ), picked AS (
             SELECT *,row_number() OVER(PARTITION BY person ORDER BY
-              CASE WHEN favourite=1 THEN 1 WHEN kind=shared THEN 2 ELSE 3 END,recent NULLS FIRST,kind) AS slot
+              CASE WHEN favourite=1 THEN 1 WHEN kind=shared THEN 2 ELSE 3 END,
+                days=0 AND kind IN ('dungeon','lootrun'),recent NULLS FIRST,array_position($TASTE,kind)) AS slot
             FROM ranked
         ), sides AS (
             SELECT discord_user_id AS person,
