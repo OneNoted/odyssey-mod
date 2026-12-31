@@ -37,7 +37,12 @@ priv fn push_progress(mut db: pg.Conn, mut h: Hall, states: Map<str,str>, seen: 
         let before = std.json.Value.parse(was) ?? fail .Codec("progress")
         let after = std.json.Value.parse(current) ?? fail .Codec("progress")
         if number(after,"level") > number(before,"level") {
-            send_person(mut h,person,level_moment(number(after,"level")))
+            let ns = h.book.space
+            let earned = scalar(mut db,"""
+                SELECT coalesce(sum(coins),0) FROM $ns.ledger WHERE guild=$1 AND person=$2
+                  AND key IN (SELECT 'level/'||n FROM generate_series($3::bigint+1,$4::bigint) n)
+                """,[h.book.guild.clone(),person.clone(),"${number(before,"level")}","${number(after,"level")}"])?
+            send_person(mut h,person,level_moment(number(after,"level"),std.num.parse_u64(earned) ?? 0))
         }
         let old = array(field(before,"quests"))
         for card in array(field(after,"quests")) {
@@ -50,6 +55,35 @@ priv fn push_progress(mut db: pg.Conn, mut h: Hall, states: Map<str,str>, seen: 
             let by = if shared { raids.get("$id/$person") ?? continue } else { done-was_done }
             queue_step(mut h,person,Step { id, icon: string(card,"icon"), text: string(card,"text"),
                 by, guild: shared, done: std.num.min(done,number(card,"goal")), goal: number(card,"goal") })
+        }
+    }
+}
+
+priv fn cheer(mut db: pg.Conn, mut h: Hall)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { pg.Error } {
+    if one(h.book.doc.root,"levels") != "on" { return }
+    let ns = h.book.space
+    let reached = rows(mut db,"""
+        SELECT DISTINCT ON(person) md5('level/'||l.id)::uuid,person,split_part(key,'/',2),
+          (SELECT minecraft_uuid FROM linked_accounts WHERE discord_user_id=person ORDER BY is_main DESC,linked_at LIMIT 1)
+        FROM $ns.ledger l WHERE guild=$1 AND kind='level' AND key LIKE 'level/%0' AND created>now()-interval '10 minutes'
+          AND NOT EXISTS(SELECT FROM $ns.room_messages WHERE id=md5('level/'||l.id)::uuid)
+        ORDER BY person,l.id DESC
+        """,[h.book.guild.clone()])?
+    for row in reached {
+        let .Some(who) = discord_author(h,row[1],"","") else { continue }
+        let text = "${who.display_name} reached level ${row[2]}!"
+        let sent = std.time.format_rfc3339(std.sys.Clock.wall())
+        let news = RoomMessage { chat: RoomChat { id: row[0].clone(), source: "channel", author: .Some(h.book.name.clone()), text: text.clone(), sent_at: sent.clone() } }
+        let post = Post { event_id: row[0].clone(), channel: "bridge", username: h.book.name.clone(), text: text.clone(), items: [], avatar: row[3].clone() }
+        news.chat.seq = save_message(mut db,ns,news,std.json.encode(post))?
+        h.delivery = 0
+        broadcast(mut db,mut h,news)?
+        publish(mut h,Chat { id: row[0].clone(), author: Author { display_name: h.book.name.clone() }, text, sent },tick())
+        for p in mut h.peers {
+            if p.v3 && p.close==0 && in_room(p.access) && p.access.person!=row[1] {
+                send(mut p,"{\"type\":\"moment\",\"kind\":\"cheer\",\"from\":\"${row[1]}\",\"level\":${row[2]}}")
+            }
         }
     }
 }
@@ -90,6 +124,7 @@ priv fn progress_roster(mut db: pg.Conn, mut h: Hall, fresh: Roster)
         event_steps(mut db,mut h,fresh.refreshed_at)?
     }
     push_progress(mut db,mut h,before,if gains { fresh.refreshed_at.clone() } else { "" })?
+    cheer(mut db,mut h)?
     queue_awards(mut h,awards)
 }
 
@@ -124,5 +159,6 @@ priv fn progress_chat(mut db: pg.Conn, mut h: Hall)
     }
     h.chat_due = false
     push_progress(mut db,mut h,before)?
+    cheer(mut db,mut h)?
     queue_awards(mut h,awards)
 }

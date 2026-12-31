@@ -162,7 +162,7 @@ final class Together extends Script {
         game.waitFor(mc -> !Rewards.showing(), 300);
         game.runOnClient(mc -> {
             Sky.forced = true;
-            Sky.level(level);
+            Sky.level(level, level * 25);
         });
         game.waitFor(mc -> Sky.playing(), 1200);
         game.waitTicks(60);
@@ -170,7 +170,7 @@ final class Together extends Script {
         game.waitFor(mc -> !Sky.playing(), 400);
         game.runOnClient(mc -> {
             Settings.SKY.set(false);
-            Sky.level(level + 1);
+            Sky.level(level + 1, 0);
         });
         game.waitFor(mc -> Rewards.showing(), 200);
         game.waitTicks(10);

@@ -224,7 +224,7 @@ uniform sampler2D Body;
 
 void main() {
   vec2 px = vec2(gl_FragCoord.x, R.y - gl_FragCoord.y), p = (px - C) / R.y; float t = T, born = t - Done, r = length(p); vec4 low = textureLod(Gas, gl_FragCoord.xy / R, 0.); float night = low.a; if (night <= 0.) { o = vec4(0.); return; }
-  vec3 neb = low.rgb * low.rgb, blue = lin(A0), cyan = lin(A1), stars = vec3(0.); float thick = smoothstep(.02, .30, max(neb.r, max(neb.g, neb.b))); vec2 dot_ = floor((px - C) / D);
+  vec3 neb = low.rgb * low.rgb, blue = lin(A0), cyan = lin(A1), rose = lin(mix(vec3(.66, .30, .90), A0, .3)), stars = vec3(0.); float thick = smoothstep(.02, .30, max(neb.r, max(neb.g, neb.b))); vec2 dot_ = floor((px - C) / D);
   if (night > .12) {
   for (int l = 0; l < 2; l++) {
     float cs = l == 0 ? 7. : 15.; vec2 c = floor(dot_ / cs), hh = h2(c + float(l) * 37.), at = floor(hh * cs), dd = dot_ - c * cs - at; float m = h1(c + 91. + float(l) * 13.);
@@ -236,7 +236,14 @@ void main() {
   for (int i = 0; i < 3; i++) { vec2 ce = floor(GLINT[i].xy * R.y / D), v = abs(dot_ - ce); float tw = .5 + .5 * sin(t * .9 + GLINT[i].z), len = 3.6 + 2. * tw, arm = max(v.y == 0. ? 1. - v.x / len : 0., v.x == 0. ? 1. - v.y / len : 0.); stars += (arm * arm * 1.4 + .09 * exp(-dot(v, v) / 20.)) * (.65 + .35 * tw) * mix(vec3(1.), cyan + .3, .45); }
   }
 
-  vec3 sky = neb + stars * 1.15 * smoothstep(.12, .62, night);
+  vec3 fire = vec3(0.);
+  if (t < Done) for (int i = 0; i < 3; i++) {
+    float late = .10 + .09 * float(i), u = pow(clamp((t - late) / (Done - late), 0., 1.), 1.8), a = i == 0 ? -2.62 : i == 1 ? -.40 : -1.15; if (u <= 0.) continue;
+    vec2 dir = vec2(cos(a), sin(a)), e = p - dir * .95 * (1. - u); float along = dot(e, dir), side = abs(e.x * dir.y - e.y * dir.x), wide = mix(.0062, .0010, clamp(along / (.08 + .30 * u), 0., 1.));
+    fire += (exp(-length(e) / .0075) * 3.4 + mix(cyan, rose, .35) * smoothstep(-.002, .004, along) * exp(-along / (.05 + .16 * u)) * exp(-pow(side / wide, 2.)) * 2.4) * smoothstep(0., .10, u);
+  }
+
+  vec3 sky = neb + stars * 1.15 * smoothstep(.12, .62, night) + fire * smoothstep(.08, .45, night);
   float seed = smoothstep(.15, .9, t) * (1. - smoothstep(.95, 1.25, t)), pulse = born > 0. ? exp(-born * 6.5)  : 0., spike = exp(-abs(p.y) / .0016) * exp(-abs(p.x) / (.05 + .25 * pulse)) + exp(-abs(p.x) / .0016) * exp(-abs(p.y) / (.03 + .12 * pulse));
   vec3 white = mix(cyan, vec3(1.), .6), near = mix(white, blue * 1.3, smoothstep(.015, .10, r)); sky += (exp(-r / (.006 + .030 * seed)) * 2.2 * near + spike * .9 * white) * seed + pulse * (exp(-r / .055) * 2.4 * near + exp(-r / .20) * .9 * blue + spike * 1.6);
   float most = max(sky.r, max(sky.g, sky.b)); sky /= max(most, 1. + max(0., most - .7) * .5);

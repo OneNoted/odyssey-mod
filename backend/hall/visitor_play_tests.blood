@@ -51,7 +51,7 @@ test "A visitor earns from public play only during admission and shares the dail
                 assert scalar(mut db,"SELECT reason FROM ledger WHERE kind='raid'")?=="Raid"
             }
         }
-        assert rows(mut db,"SELECT xp,coins FROM profile")?==[["900","10"]]
+        assert rows(mut db,"SELECT xp,coins FROM profile")?==[["900","35"]]
         assert scalar(mut db,"SELECT count(*) FROM gain WHERE for_events")?=="0"
         let frames = v3_out(mut svc.hall.peers[0])?
         assert frames.find_index({ f => number(f,"xp")==900 }).is_some()

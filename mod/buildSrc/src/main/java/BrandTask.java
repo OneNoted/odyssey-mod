@@ -98,13 +98,14 @@ public abstract class BrandTask extends DefaultTask {
 
                 public static final String VERSION_HEADER = %s, DOMAIN = %s;
                 public static final String RELEASES = %s, UPDATE_KEY = %s, CURRENCY = %s;
+                public static final int MILESTONE = %d;
 
                 private Brand() {}
             }
             """.formatted(quote(slug), quote(name), quote(command), quote(server), quote(getModVersion().get()), quote(getBuiltFor().get()), main, accent, brand.getString("emblem").strip().lines().map(String::strip).map(BrandTask::quote).collect(java.util.stream.Collectors.joining(", ")), guilds,
                 quote(wire.getString("version_header")),
                 quote(wire.getString("proof_domain")), quote(brand.getString("updates.releases", () -> "")),
-                quote(brand.getString("updates.key", () -> "")), quote(brand.getString("progression.currency.plural", () -> "coins"))));
+                quote(brand.getString("updates.key", () -> "")), quote(brand.getString("progression.currency.plural", () -> "coins")), brand.getLong("progression.milestone", () -> 0)));
 
         Path resources = getResources().get().getAsFile().toPath();
         write(resources.resolve("fabric.mod.json"), """

@@ -22,6 +22,8 @@ import net.minecraft.resources.Identifier;
 import net.minecraft.util.Util;
 import odyssey.Brand;
 import odyssey.hud.Box;
+import odyssey.level.Amount;
+import odyssey.level.Dots;
 import odyssey.level.News;
 import odyssey.level.Peaks;
 import odyssey.level.Progress;
@@ -44,10 +46,13 @@ public final class Sky {
     private static final ByteBuffer LOOK = ByteBuffer.allocateDirect(Show.LOOK).order(ByteOrder.nativeOrder()), NOW = ByteBuffer.allocateDirect(Show.NOW).order(ByteOrder.nativeOrder());
     private static final Path MARK = Mod.FOLDERS.level();
     private static final Waiting WAITING = new Waiting();
-    private static final int SHADE = 0x070B1F;
+    private static final int SHADE = 0x070B1F, LINE = 25, EDEL = 9;
+    private static final Dots COIN = new Dots();
     private static final News.Heard HEARD = new News.Heard() {
         @Override
-        public void level(int level) { Sky.level(level); }
+        public void level(int level, int coins) { Sky.level(level, coins); }
+        @Override
+        public void cheer(String person) { MC.execute(() -> Fireworks.cheer(person)); }
         @Override
         public void shards(String text, int amount) { MC.execute(() -> Rewards.pop(Sign.SHARD, text, "", amount)); }
         @Override
@@ -73,7 +78,7 @@ public final class Sky {
 
     private Sky() {}
 
-    public static void level(int level) { MC.execute(() -> WAITING.level(level)); }
+    public static void level(int level, int coins) { MC.execute(() -> WAITING.level(level, coins)); }
 
     static void start() {
         broken = Health.replaced();
@@ -318,6 +323,7 @@ public final class Sky {
         if (show.scale(t) > 0) pass(SkyGpu.BODY);
         if (shrink() > 1) pass(SkyGpu.DIM);
         pass(shrink() > 1 ? SkyGpu.LAY : SkyGpu.SKY);
+        if (show.ignites(before, t)) Fireworks.party();
         if (Settings.SKY_SOUND.get()) Sounds.sky(show, before, t);
         before = t;
     }
@@ -363,7 +369,7 @@ public final class Sky {
         health = player.getHealth();
     }
 
-    private static void tell(Show missed) { Rewards.pop(Sign.STAR, missed.text(), "", 0); }
+    private static void tell(Show missed) { Rewards.pop(Sign.STAR, missed.text(), "", missed.coins); }
 
     private static void words(Canvas canvas) {
         if (show == null) return;
@@ -379,6 +385,17 @@ public final class Sky {
         int left = show.left(MC.font.width(words)), top = Math.round(show.y()) + Show.WORDS * dot;
         canvas.text(words, left + size, top + size, size, alpha << 24 | SHADE);
         canvas.text(words, left, top, size, alpha << 24 | 0xFFFFFF);
+        coins(canvas, t, alpha, top + LINE * dot, size);
         canvas.end();
+    }
+
+    private static void coins(Canvas canvas, float t, int alpha, int top, int size) {
+        alpha = Math.round(alpha * show.counts(t));
+        if (show.coins == 0 || alpha < 8) return;
+        Component much = Component.literal("+" + Amount.text(show.paid(t)));
+        int wide = MC.font.width(much), left = Math.round(show.x()) - (wide + EDEL + 1) * size / 2;
+        canvas.text(much, left + size, top + size, size, alpha << 24 | SHADE);
+        canvas.text(much, left, top, size, alpha << 24 | 0xFFFFFF);
+        canvas.dots(COIN.clear().edel(left / size + wide + 2, (top - size) / size, alpha / 255f), size);
     }
 }

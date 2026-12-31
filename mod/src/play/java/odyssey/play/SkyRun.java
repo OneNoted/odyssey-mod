@@ -44,7 +44,7 @@ final class SkyRun extends Script {
     private void accept(Wire.News news) { game.runOnClient(mc -> Model.accept(news)); }
 
     private static Model.Moment moment(String kind, String text, Integer coins) { return new Model.Moment(kind, null, text, coins, null, null, null, null); }
-    private static Model.Moment level(int level) { return new Model.Moment("level", level, null, null, null, null, null, null); }
+    private static Model.Moment level(int level) { return new Model.Moment("level", level, null, level * (level % 10 == 0 ? 25 : 5), null, null, null, null); }
     private static Model.Moment event() { return new Model.Moment("event", null, "Boat race", null, "e1", Instant.now().plusSeconds(86_400).toString(), null, null); }
 
     private void begin(String show) {
@@ -142,7 +142,7 @@ final class SkyRun extends Script {
         check("the shaders were ready on arrival, or compile beside the game", () -> Sky.ready() || aside());
         place("day");
         open(new SettingsView(() -> {}), 0);
-        game.runOnClient(mc -> Sky.level(20));
+        game.runOnClient(mc -> Sky.level(20, 500));
         game.waitTicks(40);
         check("it waits while a screen is open", () -> !Sky.playing());
         command("gamemode survival @a", "damage @a[limit=1] 1");

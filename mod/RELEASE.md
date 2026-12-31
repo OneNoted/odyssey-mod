@@ -1,7 +1,5 @@
-**Guild chat looks right again.** The flags at the edge, rank badges, reply lines and the bar beside long messages are back, like in the old mod.
+**Levels pay Edels.** Every level gives you some, and higher levels give more. Every tenth level pays five times as much.
 
-**Alps and Vale share guild chat.** Just use `/g`. The other guild sees it in game and in Discord. Their lines carry a flag with their letter.
-
-`/o chat` is now only for people who aren't in either guild, like guests.
+**Every tenth level is a party.** Comets hit the mountain, fireworks go off around you, and everyone reads it in guild chat and on Discord. If a friend next to you gets there, you see their fireworks too.
 
 You don't have to do anything. It installs itself when you quit the game.

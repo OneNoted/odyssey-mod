@@ -31,7 +31,7 @@ test "A crash after recording leaves one payable batch and a reversal keeps the 
         settle_levels(mut db,b)?
         settle_levels(mut db,b,"11","2026-12-01T22:00:00Z")?
         assert rows(mut db,"SELECT xp,level FROM profile")? == [["230","2"]]
-        assert scalar(mut db,"SELECT count(*) FROM ledger")? == "2"
+        assert scalar(mut db,"SELECT count(*) FROM ledger")? == "3"
         assert reverse_awards(mut db,b,"1","42","Wrong rate",2)? == [["11","2"]]
         assert reverse_awards(mut db,b,"1","42","Wrong rate",2)?.is_empty()
         assert rows(mut db,"SELECT xp,level FROM profile")? == [["0","2"]]
@@ -60,8 +60,48 @@ test "The busier account counts per interval and all accounts share one daily li
         let off = std.json.Value.parse(me(mut db,b,"11")?)?
         let examples = array(field(v3_examples()?,"server"))
         assert examples.find_index({ frame => same_json(frame,off) }).is_some()
-        let moment = std.json.Value.parse(level_moment(21))?
+        let moment = std.json.Value.parse(level_moment(21,105))?
         assert examples.find_index({ frame => same_json(frame,moment) }).is_some()
+    }
+}
+
+@tag("postgres")
+test "Each level pays once, a tenth pays more and is announced once to everyone" {
+    provide { crypto.Unaudited, std.sys.Host, tls.Disabled } {
+        let (db, b) = test_database(test_book)?
+        defer { db.close() }
+        b.doc.root.fields.insert("coins",["on"])
+        b.name = "Ridge"
+        let h = sample()
+        h.book = b.clone()
+        h.peers[0].account.person = "11"
+        for i in [0u64,1] {
+            h.peers[i].v3 = true
+            h.peers[i].access = RoomAccess { state: "member", person: h.peers[i].account.person.clone() }
+        }
+        h.directory.members.insert("11",Member { name: "Quartz", roles: [] })
+        let _ = db.simple_query("""
+            INSERT INTO ledger(guild,person,day,key,kind,reason,version,xp) VALUES('${b.guild}','11',current_date,'gain/a','raid','Raid',1,8900);
+            """)?
+        settle_levels(mut db,b)?
+        assert rows(mut db,"SELECT level,coins FROM profile")? == [["9","220"]]
+        settle_levels(mut db,b)?
+        assert scalar(mut db,"SELECT coins FROM profile")? == "220"
+        let _ = v3_out(mut h.peers[0])?
+        cheer(mut db,mut h)?
+        assert scalar(mut db,"SELECT count(*) FROM room_messages")? == "0"
+        let before = private_progress(mut db,h,Set.new(),true)?
+        let _ = db.simple_query("INSERT INTO ledger(guild,person,day,key,kind,reason,version,xp) VALUES('${b.guild}','11',current_date,'gain/b','raid','Raid',1,200)")?
+        settle_levels(mut db,b)?
+        push_progress(mut db,mut h,before)?
+        for _ in 0..2 { cheer(mut db,mut h)? }
+        assert rows(mut db,"SELECT level,coins FROM profile")? == [["10","470"]]
+        let mine = v3_out(mut h.peers[0])?
+        assert mine.find_index({ f => string(f,"kind")=="level" && number(f,"level")==10 && number(f,"coins")==250 }).is_some()
+        let theirs = v3_out(mut h.peers[1])?
+        assert theirs.len()==2 && string(theirs[0],"text")=="Quartz reached level 10!" && string(theirs[0],"author")=="Ridge"
+        assert string(theirs[1],"kind")=="cheer" && string(theirs[1],"from")=="11" && number(theirs[1],"level")==10
+        assert scalar(mut db,"SELECT post->>'text' FROM room_messages")? == "Quartz reached level 10!"
     }
 }
 
@@ -205,6 +245,6 @@ test "A first evening starts quietly and pays only play after the switches" {
         next.refreshed_at = "${today}T10:04:00Z"
         next.readings[0].stats.insert("guild_xp",10005000000)
         progress_roster(mut db,mut svc.hall,next)?
-        assert rows(mut db,"SELECT xp,level,coins FROM profile")? == [["200","2","20"]]
+        assert rows(mut db,"SELECT xp,level,coins FROM profile")? == [["200","2","30"]]
     }
 }
