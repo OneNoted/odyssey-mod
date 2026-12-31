@@ -11,7 +11,7 @@ priv fn deal_test_day(mut db: pg.Conn,b: Book,offset: u64) needs { std.sys.Net, 
 priv fn finish_test_day(mut db: pg.Conn,b: Book) needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
     let _ = db.simple_query("""
         INSERT INTO gain(guild,account,home,joined,person,kind,amount,since,seen,for_cards)
-        SELECT guild,account,home,joined,'11',kind,CASE WHEN kind='guild_xp' THEN 1000000000 ELSE 1 END,seen,seen+interval '2 minutes',true FROM counter
+        SELECT guild,account,home,joined,'11',kind,CASE WHEN kind='guild_xp' THEN 5000000 ELSE 1 END,seen,seen+interval '2 minutes',true FROM counter
         """)?
     let at = scalar(mut db,"SELECT (now() AT TIME ZONE 'UTC')::date::text||'T00:02:00Z'")?
     let _ = cards_on_roster(mut db,b,at)?
@@ -30,7 +30,7 @@ test "One swap keeps the slot, replaces the ID and only rewards new play" {
         let day = scalar(mut db,"SELECT (now() AT TIME ZONE 'UTC')::date")?
         let r = sample_roster("00",5)?
         r.refreshed_at = "${day}T00:00:00Z"
-        r.readings[0].stats.insert("world",2)
+        for kind in ["world","cave"] { r.readings[0].stats.insert(kind.clone(),2) }
         let _ = record_roster(mut db,b,r)?
         let _ = cards_on_roster(mut db,b,r.refreshed_at)?
         assert scalar(mut db,"SELECT count(*) FROM card")? == "12"
@@ -49,14 +49,14 @@ test "One swap keeps the slot, replaces the ID and only rewards new play" {
         assert fresh.len()==3
         for c in fresh { assert field(c,"can_swap").is_null() }
         assert string(fresh[0],"id")=="d41" && string(fresh[1],"id")=="d44" && string(fresh[2],"id")=="d43"
-        assert string(fresh[1],"text")=="Finish a world event" && number(fresh[1],"done")==0
+        assert string(fresh[1],"text")=="Explore a cave" && number(fresh[1],"done")==0
         let _ = db.simple_query("UPDATE card_swap SET used_at='${day}T01:00Z'")?
         finish_test_day(mut db,b)?
         assert rows(mut db,"SELECT count(*),sum(coins) FROM ledger")?==[["2","20"]]
         let _ = db.simple_query("""
             INSERT INTO gain(guild,account,home,joined,person,kind,amount,since,seen,for_cards)
-              VALUES('60','$FIRST','$HOME',1,'11','world',1,'${day}T00:59Z','${day}T01:01Z',true),
-                    ('60','$FIRST','$HOME',1,'11','world',1,'${day}T01:01Z','${day}T01:03Z',true)
+              VALUES('60','$FIRST','$HOME',1,'11','cave',1,'${day}T00:59Z','${day}T01:01Z',true),
+                    ('60','$FIRST','$HOME',1,'11','cave',1,'${day}T01:01Z','${day}T01:03Z',true)
             """)?
         let _ = finish_cards(mut db,b,"${day}T01:01Z")?
         assert scalar(mut db,"SELECT done FROM card_progress WHERE id=44")?=="0"
@@ -64,6 +64,25 @@ test "One swap keeps the slot, replaces the ID and only rewards new play" {
         assert rows(mut db,"SELECT key,coins FROM ledger ORDER BY key")?==[["card/41","10"],["card/43","10"],["card/44","10"]]
         let moment = std.json.Value.parse(card_moment("d43","Explore a cave",10))?
         assert array(field(examples,"server")).find_index({ f => same_json(f,moment) }).is_some()
+    }
+}
+
+@tag("postgres")
+test "First quests follow the person's lifetime numbers and leave out dungeons and lootruns" {
+    provide { crypto.Unaudited, std.sys.Host, tls.Disabled } {
+        for (raids,wars,group) in [(40u64,3u64,"raid"),(3,900,"war")] {
+            let (db, b) = test_database(test_book)?
+            defer { db.close() }
+            for key in ["cards","weekly"] { b.doc.root.fields.insert(key.clone(),["on"]) }
+            let at = scalar(mut db,"SELECT (now() AT TIME ZONE 'UTC')::date::text||'T10:00:00Z'")?
+            let _ = db.simple_query("""
+                INSERT INTO counter SELECT '60','$FIRST','$HOME',1,kind,high,'$at' FROM (VALUES('raid',$raids),('war',$wars),
+                  ('cave',90),('dungeon',500),('lootrun',80),('quest',200),('world',20),('guild_xp',7000000)) v(kind,high)
+                """)?
+            cards_on_roster(mut db,b,at,[FIRST],[FIRST])?
+            assert rows(mut db,"SELECT kind FROM card ORDER BY slot")?==[["world"],[group.clone()],["guild_xp"]]
+            assert rows(mut db,"SELECT kind,goal FROM week")?==[["world","4"]] && scalar(mut db,"SELECT kind FROM card_swap")?=="cave"
+        }
     }
 }
 

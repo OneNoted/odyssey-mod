@@ -92,7 +92,7 @@ priv fn install_levels(mut db: pg.Conn, b: Book, rates: Rates)
         """,[b.guild.clone(),std.json.encode(rates)])?
 }
 
-priv const NORMAL_DAY: str = "coalesce(nullif((doc->>'normal')::numeric,0),1000000000)"
+priv const NORMAL_DAY: str = "coalesce(nullif((doc->>'normal')::numeric,0),5000000)"
 
 priv fn calibrate(mut db: pg.Conn, b: Book) needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
     let ns = b.space

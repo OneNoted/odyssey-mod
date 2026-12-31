@@ -73,17 +73,17 @@ test "A normal contribution uses the first two weeks and only takes effect tomor
         let _ = db.simple_query("""
             INSERT INTO gain(guild,account,home,joined,person,kind,amount,since,seen,version,pending)
             SELECT '${b.guild}','$FIRST','$HOME',1,'11','guild_xp',amount,now()-age-interval '2 minutes',now()-age,1,true
-              FROM (VALUES(interval '18 days',1000000000),(interval '17 days',2000000000),(interval '16 days',3000000000),(interval '1 day',5000)) v(age,amount)
+              FROM (VALUES(interval '18 days',5000000),(interval '17 days',10000000),(interval '16 days',15000000),(interval '1 day',5000)) v(age,amount)
             """)?
         settle_levels(mut db,b)?
         assert scalar(mut db,"SELECT xp FROM profile")? == "420"
-        assert scalar(mut db,"SELECT doc->>'normal' FROM rules WHERE starts=(now() AT TIME ZONE 'UTC')::date+1")? == "2000000000"
+        assert scalar(mut db,"SELECT doc->>'normal' FROM rules WHERE starts=(now() AT TIME ZONE 'UTC')::date+1")? == "10000000"
         settle_levels(mut db,b)?
         assert scalar(mut db,"SELECT count(*) FROM rules")? == "2"
         assert rows(mut db,"SELECT xp,level FROM profile")? == [["420","2"]]
         let _ = db.simple_query("""
             INSERT INTO gain(guild,account,home,joined,person,kind,amount,since,seen,version,pending)
-            SELECT guild,'$FIRST','$HOME',1,'11','guild_xp',1000000000,now(),now()+interval '1 day',version,true FROM rules WHERE version=2
+            SELECT guild,'$FIRST','$HOME',1,'11','guild_xp',5000000,now(),now()+interval '1 day',version,true FROM rules WHERE version=2
             """)?
         settle_levels(mut db,b)?
         assert rows(mut db,"SELECT xp,level FROM profile")? == [["475","2"]]
@@ -187,7 +187,7 @@ test "A first evening starts quietly and pays only play after the switches" {
                 first.refreshed_at = "${today}T10:00:00Z"
                 progress_roster(mut db,mut svc.hall,first)?
                 assert scalar(mut db,"SELECT count(*) FROM ledger")? == "0"
-                assert scalar(mut db,"SELECT goal FROM card WHERE kind='guild_xp'")? == "1000000000"
+                assert scalar(mut db,"SELECT goal FROM card WHERE kind='guild_xp'")? == "5000000"
                 let frames = v3_out(mut svc.hall.peers[0])?
                 assert frames.len() == 1 && string(frames[0],"type") == "me"
             }
@@ -203,7 +203,7 @@ test "A first evening starts quietly and pays only play after the switches" {
         assert scalar(mut db,"SELECT count(*) FROM ledger")? == "0"
         let next = sample_roster("04",1103)?
         next.refreshed_at = "${today}T10:04:00Z"
-        next.readings[0].stats.insert("guild_xp",11000000000)
+        next.readings[0].stats.insert("guild_xp",10005000000)
         progress_roster(mut db,mut svc.hall,next)?
         assert rows(mut db,"SELECT xp,level,coins FROM profile")? == [["200","2","20"]]
     }
