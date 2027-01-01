@@ -37,9 +37,8 @@ public final class Evidence {
     public static byte[] read(Path file, String home) throws IOException {
         try (FileChannel in = FileChannel.open(file)) {
             long size = in.size();
-            if (size <= START + LAST) return clean(part(in, 0, (int) size), home).getBytes(UTF_8);
-            String end = part(in, size - LAST, LAST);
-            return (clean(part(in, 0, START), home) + "\n[...]\n" + clean(end.substring(end.indexOf('\n') + 1), home)).getBytes(UTF_8);
+            if (size <= START + LAST) return clean(part(in, 0, (int) size), home, false).getBytes(UTF_8);
+            return (clean(part(in, 0, START), home, false) + "\n[...]\n" + clean(part(in, size - LAST, LAST), home, true)).getBytes(UTF_8);
         }
     }
 
@@ -49,9 +48,9 @@ public final class Evidence {
         return new String(bytes.array(), 0, bytes.position(), UTF_8);
     }
 
-    static String clean(String text, String home) {
+    static String clean(String text, String home, boolean cut) {
         StringBuilder out = new StringBuilder(text.length());
-        boolean chat = false;
+        boolean chat = cut;
         for (String line : text.split("\\R", -1)) {
             if (STAMP.matcher(line).matches()) chat = false;
             chat |= line.contains("[CHAT");

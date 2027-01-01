@@ -21,7 +21,6 @@ import net.minecraft.network.chat.ClickEvent;
 import net.minecraft.resources.Identifier;
 import odyssey.Brand;
 import odyssey.net.Bridge;
-import odyssey.platform.Client;
 import odyssey.report.Evidence;
 import odyssey.report.ReportView;
 import odyssey.ui.Thing;
@@ -33,7 +32,7 @@ final class Reports implements ReportView.Desk {
     private static boolean offered;
     private final Map<String, Path> paths = new LinkedHashMap<>();
 
-    static void open(String text) { Minecraft.getInstance().schedule(() -> Stage.main().open(new ReportView(new Reports(), text), Client.shown())); }
+    static void open(String text) { Minecraft.getInstance().schedule(() -> Stage.main().open(new ReportView(new Reports(), text))); }
 
     static void offer() {
         if (offered) return;

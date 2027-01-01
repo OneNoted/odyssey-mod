@@ -56,4 +56,6 @@ test "the channel for reports is never guild chat and needs Attach Files" {
     assert validate_field(s,v,doc,Directory {},"60").is_empty()
     v.fields.insert("reports",["80"])
     assert validate_field(s,v,doc,Directory {},"60").contains("guild chat")
+    doc.root.fields.insert("reports",["80"])
+    assert validate_field(setting("bridge") ?? fail NotFound {},doc.root,doc,Directory {},"60").contains("guild chat")
 }

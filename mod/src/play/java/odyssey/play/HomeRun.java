@@ -87,6 +87,13 @@ public final class HomeRun extends Script {
         check("chat and the folder's name stay here", () -> !got.contains("our private plan") && !got.contains(System.getProperty("user.home")));
         press("Done");
         check("Done goes back to the game", () -> Client.shown() == null);
+        show("Settings");
+        press("Report a bug");
+        game.waitTicks(20);
+        press(ESCAPE, 4);
+        check("Esc after opening it from Settings goes back to the game", () -> Client.shown() == null);
+        show("Settings");
+        shut();
     }
 
     void play() {

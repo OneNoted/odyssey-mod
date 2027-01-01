@@ -17,7 +17,7 @@ import org.junit.jupiter.api.io.TempDir;
 final class EvidenceTest {
     @TempDir Path folder;
 
-    private static String clean(String text) { return Evidence.clean(text, "C:\\Users\\Wren Smith"); }
+    private static String clean(String text) { return Evidence.clean(text, "C:\\Users\\Wren Smith", false); }
 
     @Test
     void chatIsLeftOutWithItsSecondLinesAndNothingElseIs() {
@@ -48,6 +48,8 @@ final class EvidenceTest {
         String kept = new String(Evidence.read(log, null), StandardCharsets.UTF_8);
         assertTrue(kept.startsWith("[14:00:00] start") && kept.endsWith("[14:00:02] end") && kept.contains("\n[...]\n"));
         assertTrue(kept.length() <= Evidence.START + Evidence.LAST + 10);
+        Files.writeString(log, "[14:00:00] [CHAT] hello\n" + "a private line\n".repeat(200_000) + "[14:00:02] end");
+        assertEquals("\n[...]\n[14:00:02] end", new String(Evidence.read(log, null), StandardCharsets.UTF_8), "a cut inside a message shows none of it");
         Files.writeString(log, "short");
         assertArrayEquals("short".getBytes(StandardCharsets.UTF_8), Evidence.read(log, null));
     }
