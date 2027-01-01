@@ -115,10 +115,17 @@ final class QuestsTest {
         assertFalse(texts(1).contains("Swap"), "it has been started");
         stage.press("Finish 3 world events").press("Swap");
         assertEquals(List.of("swap d4"), all.asked);
-        all.answer.accept("slow_down");
-        assertTrue(texts(2).contains("Wait a few seconds"), texts(2).toString());
+        all.answer.accept("swap_already_used");
+        assertTrue(texts(2).contains("One swap a day"), texts(2).toString());
         all.standing(odyssey.net.Standing.UNREACHABLE, "As of 14:05");
         assertFalse(texts(3).contains("Swap"), "nothing to ask without a connection");
+    }
+
+    @Test
+    void everyRefusalSaysWhy() {
+        for (String code : List.of("unavailable", "slow_down", "not_owned", "already_owned", "offer_changed", "too_expensive", "no_access", "swap_already_used", "already_started", "quest_ended", "quest_unavailable", "no_other_activity"))
+            assertNotEquals("That didn't work", odyssey.net.Asks.reason(code), code);
+        assertEquals("That didn't work", odyssey.net.Asks.reason("future_code"));
     }
 
     private float at(float now, String text) { return labels(now, false).stream().filter(label -> label.text().equals(text)).findFirst().orElseThrow(() -> new AssertionError(text)).y(); }

@@ -24,6 +24,10 @@ public interface Asks {
             case "already_owned" -> "You already own it";
             case "offer_changed" -> "The price changed";
             case "no_access" -> "You don't have access";
+            case "swap_already_used" -> "One swap a day";
+            case "already_started" -> "You already started it";
+            case "quest_ended", "quest_unavailable" -> "This quest is over";
+            case "no_other_activity" -> "Nothing to swap it for";
             case "slow_down" -> "Wait a few seconds";
             default -> "That didn't work";
         };
