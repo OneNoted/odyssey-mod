@@ -21,6 +21,7 @@ public final class Letters implements Type {
 
     public final List<BufferedImage> pages = new ArrayList<>();
     private final Map<Integer, Letter> letters = new HashMap<>();
+    private final Map<String, Integer> widths = new HashMap<>();
 
     public static Letters game(Path client) throws IOException {
         Letters out = new Letters();
@@ -96,7 +97,7 @@ public final class Letters implements Type {
     }
 
     @Override
-    public int width(String text, boolean bold) { return text.codePoints().map(code -> letter(code).advance + (bold ? 1 : 0)).sum(); }
+    public int width(String text, boolean bold) { return widths.computeIfAbsent(text, key -> key.codePoints().map(code -> letter(code).advance).sum()) + (bold ? text.codePointCount(0, text.length()) : 0); }
 
     @Override
     public boolean shape(String text, boolean bold, Glyphs out) {

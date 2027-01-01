@@ -185,6 +185,7 @@ public final class Bridge implements AutoCloseable {
     private void receive(WebSocket socket, Socket listener) throws Exception {
         if (!(Brand.ID + ".v3").equals(socket.getSubprotocol())) throw new Server.Refusal("protocol_invalid");
         send(socket, new Hello(Brand.VERSION, minecraft, inbox.after()));
+        Ahead.join();
         boolean authorized = false;
         while (!closed) {
             long wait = 60_000_000_000L - (System.nanoTime() - listener.last);
