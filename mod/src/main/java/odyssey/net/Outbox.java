@@ -58,7 +58,10 @@ final class Outbox {
         return allowed(item) && pending.size() < 256 && pending.putIfAbsent(item.id(), item) == null;
     }
 
-    synchronized void replay() { sent.clear(); }
+    synchronized void replay() {
+        pending.values().removeIf(item -> item instanceof Action action && action.report());
+        sent.clear();
+    }
 
     synchronized Request next() {
         if (pending.size() == sent.size()) return null;

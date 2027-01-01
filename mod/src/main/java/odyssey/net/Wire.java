@@ -22,7 +22,9 @@ public sealed interface Wire {
     record Event(String id, long grant, java.util.Map<String, Object> event, String actor) implements Observed {
         public Event { event = java.util.Map.copyOf(event); }
     }
-    record Action(String id, String action, String slot, String item, String to, String card, String event, Long revision, Integer price, String kind) implements Request {}
+    record Action(String id, String action, String slot, String item, String to, String card, String event, Long revision, Integer price, String kind) implements Request {
+        public boolean report() { return "finish".equals(action); }
+    }
     record Reply(String id, String from, String text, String author) {}
     record File(String url, String name, String type, long size, Integer width, Integer height) {}
     record Chat(long seq, String id, String source, String from, String account, String guild, String author, String text,
