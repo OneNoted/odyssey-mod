@@ -1,6 +1,5 @@
 package odyssey.game;
 
-import com.google.common.collect.Ordering;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
@@ -10,8 +9,6 @@ import net.minecraft.client.gui.components.AbstractWidget;
 import net.minecraft.client.gui.screens.inventory.AbstractContainerScreen;
 import net.minecraft.client.gui.screens.inventory.AbstractRecipeBookScreen;
 import net.minecraft.client.gui.screens.inventory.CreativeModeInventoryScreen;
-import net.minecraft.network.chat.Component;
-import net.minecraft.world.effect.MobEffectInstance;
 import net.minecraft.world.entity.player.Inventory;
 import net.minecraft.world.inventory.Slot;
 import net.minecraft.world.item.ItemStack;
@@ -24,7 +21,7 @@ import odyssey.sidebar.Chest;
 
 final class Slots implements Chest {
     private static final boolean WYNNTILS = FabricLoader.getInstance().isModLoaded("wynntils");
-    private static final int COUNTS = 30, SQUARE = 32, CLOCK = 36, TABS = 28, BOOK = 181, PAGE = 166;
+    private static final int COUNTS = 30, TABS = 28, BOOK = 181, PAGE = 166;
     private final AbstractContainerScreen<?> screen;
     private final int[] frame = new int[4], before = new int[4];
     private final List<Box> taken = new ArrayList<>();
@@ -59,7 +56,7 @@ final class Slots implements Chest {
     }
 
     private int spread() {
-        int sum = Minecraft.getInstance().player == null || !screen.showsActiveEffects() ? 0 : Minecraft.getInstance().player.getActiveEffects().stream().mapToInt(effect -> effect.getEffect().hashCode() * 31 + effect.getAmplifier() + 1).sum();
+        int sum = 0;
         List<AbstractWidget> widgets = Client.widgets(screen);
         for (int i = 0; i < widgets.size(); i++) {
             AbstractWidget widget = widgets.get(i);
@@ -77,20 +74,6 @@ final class Slots implements Chest {
         }
         if (frame[0] != (screen.width - frame[2]) / 2) taken.add(new Box(0, 0, container.x(), screen.height));
         if (WYNNTILS) taken.add(new Box(container.x() - COUNTS, 0, COUNTS, screen.height));
-        effects(container);
-    }
-
-    private void effects(Box container) {
-        int x = container.right() + 2, room = screen.width - x, y = container.y();
-        if (Minecraft.getInstance().player == null || !screen.showsActiveEffects() || room < SQUARE) return;
-        List<MobEffectInstance> all = Ordering.natural().sortedCopy(Minecraft.getInstance().player.getActiveEffects());
-        int step = all.size() > 5 ? 132 / (all.size() - 1) : SQUARE + 1;
-        for (MobEffectInstance effect : all) {
-            String level = effect.getAmplifier() > 0 && effect.getAmplifier() < 10 ? " " + Component.translatable("enchantment.level." + (effect.getAmplifier() + 1)).getString() : "";
-            int text = Math.max(Minecraft.getInstance().font.width(effect.getEffect().value().getDisplayName().getString() + level), CLOCK);
-            taken.add(new Box(x, y, room < 120 ? SQUARE : Math.min(room - 7, SQUARE + text + 7), SQUARE));
-            y += step;
-        }
     }
 
     private void read() {

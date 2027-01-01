@@ -36,7 +36,7 @@ import odyssey.ui.Key;
 import odyssey.ui.Quads;
 import odyssey.ui.Ui;
 
-final class Sidebar {
+public final class Sidebar {
     private static final int AHEAD = 4, REHEARSALS = 60;
     private static final float GONE = .3f;
     private static Bookmarks pins;
@@ -107,6 +107,8 @@ final class Sidebar {
 
     static void stop() { pins.flush(); }
     static List<Box> places() { return broken || shown == null || !SEEN.lately(System.nanoTime(), 1) || !Settings.SIDEBAR.get() ? List.of() : view.places(); }
+
+    public static boolean covers() { return !broken && Settings.SIDEBAR.get() && !Settings.SIDE.get().equals("Left") && Library.snapshot().catalogue() != null; }
 
     private static boolean live(Screen screen) { return screen == shown && SEEN.lately(System.nanoTime(), 0) && Settings.SIDEBAR.get() && Stage.overlay().alive(); }
     private static Ui ui() { return Stage.overlay().ui(); }

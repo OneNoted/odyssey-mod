@@ -52,7 +52,7 @@ public final class Client {
     public static void firework(double x, double y, double z, List<net.minecraft.world.item.component.FireworkExplosion> stars) { MC.level.createFireworks(x, y, z, 0, 0, 0, stars, true); }
     public static void show(Screen screen) { MC.gui.setScreen(screen); }
     public static Screen shown() { return MC.gui.screen(); }
-    public static int bosses() { return (Object) MC.gui.hud.getBossOverlay() instanceof odyssey.platform.mixin.BossMixin bosses ? bosses.odyssey$bosses().size() : 0; }
+    public static java.util.Collection<?> bosses() { return (Object) MC.gui.hud.getBossOverlay() instanceof odyssey.platform.mixin.BossMixin bosses ? bosses.odyssey$bosses().values() : List.of(); }
     public static boolean loading() { return MC.gui.overlay() != null; }
     public static boolean reloaded() { return false; }
     public static ItemStack hovered(Screen screen) { return screen instanceof ContainerScreenMixin container && container.odyssey$hovered() != null ? container.odyssey$hovered().slot().getItem() : ItemStack.EMPTY; }

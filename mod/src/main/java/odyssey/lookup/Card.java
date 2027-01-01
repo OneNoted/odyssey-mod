@@ -222,7 +222,7 @@ public final class Card {
         return map.paint(p -> {
             int w = map.width(), h = map.height();
             atlas.paint(p, 0, 0, w, h);
-            atlas.guide(spots.stream().map(spot -> new World.Spot(id, spot.name(), spot.type(), World.Layer.QUESTS, spot.x(), spot.y(), spot.z())).toList());
+            atlas.guide(spots.stream().map(spot -> new WorldMap.Guide(spot.x(), spot.z(), spot.reach())).toList());
             p.box(0, 0, w, h).ring(t.line);
             int wide = Math.min(w - 10, p.width(where) + 8);
             atlas.cover(0, map.left() + 4, map.top() + h - 16, wide, 12);

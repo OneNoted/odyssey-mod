@@ -63,7 +63,7 @@ subprojects {
         builtFor = target.minecraft
         minecraft = target.accepts
         java = target.java
-        mixins = target.mixins + listOf("PacketMixin", "BossMixin", "MessageMixin", "ChatComponentMixin", "ChatScreenMixin", "FontMixin", "NameMixin", "TooltipMixin")
+        mixins = target.mixins + listOf("PacketMixin", "BossMixin", "MessageMixin", "ChatComponentMixin", "ChatScreenMixin", "EffectsMixin", "FontMixin", "NameMixin", "TooltipMixin")
         sources = layout.buildDirectory.dir("brand/java")
         resources = layout.buildDirectory.dir("brand/resources")
     }

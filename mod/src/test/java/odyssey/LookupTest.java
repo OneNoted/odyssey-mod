@@ -90,10 +90,10 @@ class LookupTest {
         assertTrue(d.notes().contains("2 pieces · Walk speed 9"));
         assertTrue(d.stats().contains(new Stat("1st spell cost", -7, -2, false, true)));
         assertTrue(d.stats().contains(new Stat("Main attack damage", 21, 21, true, true)));
-        assertEquals(new Source("Flint Park", "Event / Merchant", 10, 20, 30, true), d.sources().getFirst());
+        assertEquals(new Source("Flint Park", "Event / Merchant", 10, 20, 30, true, 40), d.sources().getFirst());
         var mobs = C.details(4).sources();
         assertFalse(mobs.getFirst().placed());
-        assertEquals(new Source("Lark", "Mob", 5, 6, 7, true), mobs.get(2));
+        assertEquals(new Source("Lark", "Mob", 5, 6, 7, true, 8), mobs.get(2));
         assertFalse(mobs.getLast().placed());
         assertEquals(-10, C.details(id("South arch")).sources().getFirst().z());
         assertEquals(-7, C.details(id("Gray plains")).sources().getFirst().z());

@@ -12,6 +12,7 @@ The wire between the mod and Hall for one person with several accounts, guests, 
 - The mod can send up to 400 characters in `say.text` or `line.text`. Hall sends at most 4,000 characters in `chat.text` for every source, including expanded emoji and resolved names. Count Unicode code points.
 - Hall checks the final Discord post after expanding emoji and mentions. If a `say` would exceed 2,000 UTF-16 code units on Discord or 4,000 characters in the room, Hall refuses it with `too_long`. Neither side gets a partial line.
 - The client never earns, pays or decides anything. It asks, the server answers.
+- The mod may show a raid, war, world event or lootrun it just saw before Hall can read it from Wynncraft. That is only a picture: Hall’s count replaces it and alone decides the reward.
 
 ## Who may do what
 

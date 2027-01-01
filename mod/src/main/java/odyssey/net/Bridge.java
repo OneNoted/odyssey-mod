@@ -99,20 +99,20 @@ public final class Bridge implements AutoCloseable {
         return true;
     }
 
-    private final java.util.concurrent.ConcurrentMap<String, java.util.List<odyssey.chat.ItemCard.Row>> previews = new java.util.concurrent.ConcurrentHashMap<>();
+    private final java.util.concurrent.ConcurrentMap<String, java.util.concurrent.Callable<byte[]>> previews = new java.util.concurrent.ConcurrentHashMap<>();
 
-    public void line(Line line, java.util.List<odyssey.chat.ItemCard.Row> rows) {
-        if (!rows.isEmpty() && previews.size() < 16) previews.put(line.id(), java.util.List.copyOf(rows));
+    public void line(Line line, java.util.concurrent.Callable<byte[]> picture) {
+        if (picture != null && previews.size() < 16) previews.put(line.id(), picture);
         if (!submit(line)) previews.remove(line.id());
     }
 
     private Request acknowledged(Ack ack) {
         var item = out.acknowledge(ack);
-        var rows = previews.remove(ack.id());
-        if (rows == null || !ack.ok() || ack.image() == null || !(item instanceof Line line)) return item;
+        var picture = previews.remove(ack.id());
+        if (picture == null || !ack.ok() || ack.image() == null || !(item instanceof Line line)) return item;
         Thread.startVirtualThread(() -> {
             try {
-                byte[] png = odyssey.chat.ItemCard.png(rows);
+                byte[] png = picture.call();
                 var relay = grant();
                 if (relay != null && relay.grant() == line.grant()) server.upload(ack.image(), png);
             } catch (Exception ignored) {}
@@ -206,7 +206,8 @@ public final class Bridge implements AutoCloseable {
                     connected = true;
                     state = state.change(Standing.access(access), 101, "access", log);
                 } else if (!authorized) continue;
-                display.put(new Delivery(news, news instanceof Ack ack ? acknowledged(ack) : null, drafts));
+                news = Ahead.heard(news);
+                if (news != null) display.put(new Delivery(news, news instanceof Ack ack ? acknowledged(ack) : null, drafts));
             }
             if (online && active && !closed && listener.events.isEmpty()) {
                 Request item = out.next();
