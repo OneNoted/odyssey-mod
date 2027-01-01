@@ -1,0 +1,66 @@
+namespace hall
+
+priv fn staff_note(guild: str, id: str) -> str needs { std.sys.Clock } {
+    """
+    {"id":"$id","guild_id":"$guild","channel_id":"71","author":{"id":"52","username":"Fern"},
+    "timestamp":"${std.time.format_rfc3339(std.sys.Clock.wall())}","content":"only for staff","attachments":[]}
+    """
+}
+
+priv fn staff_schema() -> pg.Conn
+    needs { std.sys.Env, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls, crypto.Crypto } fails { pg.Error } {
+    let db = local_database()?
+    match try db.simple_query("SELECT pg_advisory_lock(7033); DROP SCHEMA IF EXISTS $STAFF CASCADE") {
+        .Ok(_) => db,
+        .Err(e) => { db.close(); fail e },
+    }
+}
+
+priv fn drop_staff(move db: pg.Conn) needs { std.sys.Net, std.sys.Poll, tls.Tls } {
+    let _ = try db.simple_query("DROP SCHEMA IF EXISTS $STAFF CASCADE")
+    db.close()
+}
+
+@tag("postgres")
+test "the staff server's log stays in its own tables and its own channel" {
+    provide { crypto.Unaudited, std.sys.Host, tls.Disabled, discord.Offline, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let lock = staff_schema()?
+        defer drop_staff(move lock)
+        let db = local_database()?
+        defer { db.close() }
+        let main = audit_lab(mut db)?
+        install_copies(mut db,"pg_temp")?
+        let staff = AuditLog { guild: "70", channel: "77", bot: "90", ns: STAFF.clone() }
+        install_staff(mut db,staff)?
+        install_staff(mut db,staff)?
+        let at = std.sys.Clock.wall().ns/1000000
+        enter_staff(mut db)?
+        assert staff_recorded(mut db,"70",5)?.is_none()
+        let seq = 0u64
+        for (kind,data) in [("GUILD_CREATE",r#"{"id":"70","members":[],"threads":[],"channels":[]}"#),
+            ("MESSAGE_CREATE",staff_note("70","21")),("MESSAGE_CREATE",staff_note("60","22")),
+            ("MESSAGE_DELETE",r#"{"id":"21","guild_id":"70","channel_id":"71"}"#),("MESSAGE_DELETE",r#"{"id":"22","guild_id":"60","channel_id":"71"}"#),
+            ("GUILD_MEMBER_REMOVE",r#"{"guild_id":"70","user":{"id":"52","username":"Fern"}}"#)] {
+            seq += 1
+            assert audit_ingest(mut db,staff,AuditFrame { session: "5", seq, at, kind: kind.clone(), data: data.clone() })?
+        }
+        assert staff_recorded(mut db,"70",5)? == .Some(6) && staff_recorded(mut db,"70",6)?.is_none()
+        assert audit_settle(mut db,staff,true)? == 2
+        let logged = rows(mut db,"SELECT payload::text FROM audit_log_events ORDER BY event_id")?
+        assert logged.len() == 2 && logged[0][0].contains("only for staff") && logged[0][0].contains("<#71>")
+        let job: Option<BotJob> = .None
+        provide { AuditQueue(staff.channel,staff.ns) } { job = BotQueue.claim(mut db,60)? }
+        assert (job ?? fail NotFound {}).channel == "77"
+        let _ = db.simple_query("RESET search_path")?
+        for table in ["audit_log_events","audit_message_cache","audit_pending","audit_context"] {
+            assert scalar(mut db,"SELECT count(*) FROM pg_temp.$table")? == "0"
+        }
+        let rest = test_bot()?
+        defer rest.close()
+        let _ = db.simple_query("UPDATE $STAFF.audit_log_events SET delivery_state='delivered',discord_message_id='501',terminal_at=now()+interval '1 second'")?
+        assert copy_next(mut db,rest,"pg_temp",main.guild,"audit",main.channel,"77")?.is_none() && discord.Fake.requests().is_empty()
+        let _ = db.simple_query("INSERT INTO $STAFF.audit_context(kind,id,body) VALUES('member','52','{}'),('member','53','{}')")?
+        forget_staff(mut db,"'52'")?
+        assert rows(mut db,"SELECT id FROM $STAFF.audit_context WHERE kind='member'")? == [["53"]]
+    }
+}

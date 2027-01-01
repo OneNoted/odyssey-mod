@@ -30,6 +30,7 @@ priv struct Config {
     tree: Option<str> = .None,
     audit_channel: str = "",
     audit_copy: str = "",
+    staff_guild: str = "",
     territory_copy: str = "",
     report_channel: str = "",
     territory_channel: str = "",

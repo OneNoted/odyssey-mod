@@ -1,0 +1,29 @@
+namespace hall
+
+priv const STAFF: str = "hall_staff"
+
+priv fn staff_journal(cfg: Config) -> Option<AuditLog> {
+    if !owns(cfg,.Audit) || cfg.staff_guild.is_empty() || cfg.audit_copy.is_empty() { return .None }
+    .Some(AuditLog { guild: cfg.staff_guild.clone(), channel: cfg.audit_copy.clone(), bot: cfg.application.clone(), brand: cfg.brand.clone(), ns: STAFF.clone() })
+}
+
+priv fn install_staff(mut db: pg.Conn, log: AuditLog) needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+    let _ = db.simple_query("CREATE SCHEMA IF NOT EXISTS $STAFF")?
+    for table in ["audit_attachment_cache","audit_log_events","audit_log_settings","audit_message_cache"] {
+        let _ = db.simple_query("CREATE TABLE IF NOT EXISTS $STAFF.$table (LIKE $table INCLUDING ALL)")?
+    }
+    install_audit(mut db,log)?
+}
+
+priv fn enter_staff(mut db: pg.Conn) needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+    let _ = db.simple_query("SET search_path=$STAFF,pg_temp")?
+}
+
+priv fn staff_recorded(mut db: pg.Conn, guild: str, session: u64) -> Option<u64> needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+    audit_recorded(mut db,STAFF,guild,session)?
+}
+
+priv fn forget_staff(mut db: pg.Conn, who: str) needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+    if scalar(mut db,"SELECT to_regclass('$STAFF.audit_context')")?.is_empty() { return }
+    forget_audit(mut db,STAFF,who)?
+}

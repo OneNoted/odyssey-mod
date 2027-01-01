@@ -83,3 +83,14 @@ test "recovery checks counts once, ignores the old baseline, backfills recent hi
         assert audit_blocked(journal,"87",true)
     }
 }
+
+test "the staff server's log takes only its own events and knows nothing is missing between them" {
+    let q = AuditBus {}
+    defer release_audit(move q)
+    for (seq,guild) in [(1u64,"60"),(2u64,"70"),(3u64,"60"),(4u64,"60"),(5u64,"70")] {
+        let _ = audit_capture(q,audit_event(seq,"MESSAGE_DELETE","{\"guild_id\":\"$guild\",\"channel_id\":\"80\",\"id\":\"2$seq\"}"),1,"",false,"70")
+    }
+    let frames: Vec<AuditFrame> = []
+    audit_drain(q,mut frames,1)
+    assert frames.len() == 2 && frames[0].seq == 2 && frames[1].seq == 5 && frames[1].first == 3 && !frames[1].gap
+}

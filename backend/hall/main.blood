@@ -182,6 +182,10 @@ priv fn work(mut db: pg.Conn, mut svc: Service, mut due: Timers, bus: Bus, mut s
         if !svc.live.catchup && bus.audit.refresh_members.swap(false,.AcqRel) { svc.live.sync_at = now }
         audit_tick(bus.audit,svc.config.room.channel,now)
         due.audit = audit_deadline(bus.audit)
+        if staff_journal(svc.config).is_some() {
+            audit_tick(bus.staff,"",now)
+            due.audit = std.num.min(due.audit,audit_deadline(bus.staff))
+        }
     }
     if svc.hall.revisit { refresh_room(mut db,mut svc)? }
     if svc.live.events_at<=now {

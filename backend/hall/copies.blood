@@ -32,7 +32,7 @@ priv fn copied_part(part: std.json.Value, keys: Vec<str>, mut files: Map<str,str
     "{${std.text.join(out,",")}}"
 }
 
-priv fn copied_card(message: std.json.Value, mut files: Map<str,str>) -> str {
+priv fn copied_card(message: std.json.Value, mut files: Map<str,str>, origin: str = "") -> str {
     let embeds: Vec<str> = []
     for embed in array(field(message,"embeds")) {
         let card = copied_part(embed,["title","description","url","color","timestamp"],mut files)
@@ -43,6 +43,11 @@ priv fn copied_card(message: std.json.Value, mut files: Map<str,str>) -> str {
         let fields: Vec<str> = []
         for item in array(field(embed,"fields")) { fields.push(copied_part(item,["name","value","inline"],mut files)) }
         if !fields.is_empty() { more.push("\"fields\":[${std.text.join(fields,",")}]") }
+        let foot = string(field(embed,"footer"),"text")
+        if !origin.is_empty() && !foot.is_empty() {
+            let named = "\"text\":${std.json.encode("$origin · $foot")}"
+            more = more.map { part => if part.starts_with("\"footer\"") { part.replace("\"text\":${std.json.encode(foot)}",named) } else { part.clone() } }
+        }
         let inner = card[1..card.len()-1].clone()
         if !inner.is_empty() { more.push(inner) }
         embeds.push("{${std.text.join(more,",")}}")
@@ -101,7 +106,7 @@ priv fn copy_next(mut db: pg.Conn, rest: discord.Rest, ns: str, guild: str, sour
     let outcome = match try discord_object(rest,"/channels/$from/messages/$id") {
         .Ok(message) => {
             let links: Map<str,str> = Map.new()
-            let plain = copied_card(message,mut links)
+            let plain = copied_card(message,mut links,if source == "audit" { "Main server" } else { "" })
             let files = copied_files(links)
             let bare = plain.clone()
             for name in links.keys() {
