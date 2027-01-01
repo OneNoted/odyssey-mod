@@ -1,5 +1,5 @@
-**Quests pay out at once.** Finish a guild raid, war, world event or lootrun and the Edels and XP are yours right away. Before, a full quest only paid after you left the world.
+**The mod's own messages look like chat again.** An icon, a badge and a colour show what each one is about.
 
-Caves, dungeons and Wynncraft quests still count when you leave the world.
+**"Some messages were missed" is gone.** It was a false alarm.
 
 You don't have to do anything. It installs itself when you quit the game.

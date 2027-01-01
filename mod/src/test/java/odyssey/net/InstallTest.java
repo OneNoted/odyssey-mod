@@ -186,7 +186,7 @@ class InstallTest {
         assertEquals(expected, Install.hash(target));
         assertEquals(expected, Files.readString(folder.resolve("receipt")));
         try (var next = new Game()) {
-            next.expect(Brand.NAME + " updated to " + (expected.equals(first) ? "2.9.0" : "2.10.0") + ".");
+            next.expect("Updated to " + (expected.equals(first) ? "2.9.0" : "2.10.0") + ".");
             next.quit();
         }
         try (var again = new Game()) {

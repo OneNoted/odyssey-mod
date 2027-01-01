@@ -82,7 +82,11 @@ final class ChatRun extends Script {
         game.waitTicks(20);
         still("chat-page");
         check("a guild line wears the Discord rank", () -> LocalChat.contains("Brannoc: On my way too") && !LocalChat.contains("\ue032"));
-        check("a long line goes on beside its bar, and a quote takes one line", () -> LocalChat.contains("…") && LocalChat.barred());
+        check("a long line goes on beside its bar, and a quote takes one line", () -> LocalChat.contains("…") && LocalChat.barred("come over"));
+        game.runOnClient(mc -> LocalChat.notes());
+        game.waitTicks(20);
+        still("notes");
+        check("our own messages wear our badge and go on beside their bar", () -> LocalChat.contains("Updated to") && LocalChat.barred("signed up"));
         fault("alone");
         game.waitFor(mc -> !Chat.reading(), 60);
         press(AT, 24);

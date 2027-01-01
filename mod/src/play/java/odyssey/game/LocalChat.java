@@ -74,7 +74,7 @@ public final class LocalChat {
     }
 
     public static boolean contains(String text) { return rows().stream().anyMatch(row -> rendered(row, false).contains(text)); }
-    public static boolean barred() { return rows().stream().map(row -> rendered(row, false)).anyMatch(row -> row.contains("\ue001\ue016") && row.contains("come over")); }
+    public static boolean barred(String words) { return rows().stream().map(row -> rendered(row, false)).anyMatch(row -> row.contains("\ue001\ue016") && row.contains(words)); }
     public static boolean deleted() { return rendered(rows().getFirst(), false).contains("Message deleted"); }
     public static boolean faces() { return contains("■"); }
     public static boolean labels() { return contains(":wave:") && !faces(); }
@@ -137,6 +137,16 @@ public final class LocalChat {
     public static void item() { guild(Component.literal(" [fruit]").withStyle(style -> style.withHoverEvent(TestItem.hover(new ItemStack(Items.APPLE))))); }
 
     public static void said(String text) { guild(Component.literal(" " + text)); }
+
+    public static void notes() {
+        Note.SYSTEM.say("Role colors: On");
+        Note.UPDATE.say("Updated to 1.0.5.");
+        Note.UPDATE.say("1.0.6 is available.", "Install on quit", Chat.LINK);
+        Note.EVENT.say("Raid night is cancelled: The server is down, so we try again tomorrow at the same time with everybody who signed up.");
+        Note.GUEST.say("Your visit ends tomorrow.");
+        Note.LINK.say("Run /link in Discord.", "Open Discord", Chat.LINK);
+        Note.TROUBLE.say("Couldn’t confirm delivery. Your text is saved.");
+    }
 
     public static void system(String text) { Minecraft.getInstance().getConnection().handleSystemChat(new ClientboundSystemChatPacket(Component.literal(text), false)); }
 

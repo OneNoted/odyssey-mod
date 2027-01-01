@@ -16,10 +16,11 @@ import odyssey.net.Wire;
 import odyssey.platform.Client;
 import odyssey.ui.Color;
 
-record Flags(int cloth, int ink, String initial, String hint) {
+record Flags(int cloth, int ink, String mark, String hint) {
+    static final String FACE = "\ue003";
     private static final FontDescription FONT = new FontDescription.Resource(Identifier.fromNamespaceAndPath(Brand.ID, "chat"));
-    private static final Flags DISCORD = new Flags(0x454e8f, 0xaeb4df, "", "Discord"), OWN = new Flags(Color.mix(0, Brand.MAIN, .55) & 0xffffff, Brand.ACCENT, Brand.NAME, Brand.NAME);
-    private static final String INITIALS = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789", FACE = "\ue003", HALF = "\ue004\ue011", PULL = Client.EDGE == 4 ? "\ue013" : "\ue019", BACK = Client.EDGE == 4 ? "" : "\ue019";
+    private static final Flags DISCORD = new Flags(0x454e8f, 0xaeb4df, FACE, "Discord"), OWN = new Flags(Color.mix(0, Brand.MAIN, .55) & 0xffffff, Brand.ACCENT, Brand.NAME, Brand.NAME);
+    private static final String INITIALS = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789", HALF = "\ue004\ue011", PULL = Client.EDGE == 4 ? "\ue013" : "\ue019", BACK = Client.EDGE == 4 ? "" : "\ue019";
     private static final int CELL = 6, STEP = 2, LABEL = 0x1f2126, LONGEST = 16;
 
     static Flags of(Wire.Chat chat) {
@@ -34,9 +35,10 @@ record Flags(int cloth, int ink, String initial, String hint) {
     private static MutableComponent flat(String text, int color) { return ink(text, color).withStyle(Style::withoutShadow); }
 
     Component flag() {
-        int letter = initial.isEmpty() ? -1 : INITIALS.indexOf(Character.toUpperCase(initial.charAt(0)));
-        String mark = initial.isEmpty() ? FACE + "\ue014" : letter < 0 ? "\ue018" : (char) (0xe100 + letter) + "\ue015";
-        return ink(PULL + "\ue000\ue017", cloth).append(flat(mark + BACK, ink)).withStyle(style -> style.withHoverEvent(new HoverEvent.ShowText(Component.literal(hint))));
+        char first = (mark + " ").charAt(0);
+        int letter = INITIALS.indexOf(Character.toUpperCase(first));
+        String drawn = first >= 0xe000 ? first + "\ue014" : letter < 0 ? "\ue018" : (char) (0xe100 + letter) + "\ue015";
+        return ink(PULL + "\ue000\ue017", cloth).append(flat(drawn + BACK, ink)).withStyle(style -> style.withHoverEvent(new HoverEvent.ShowText(Component.literal(hint))));
     }
 
     Component bar() { return flat(PULL + "\ue001\ue016" + BACK, cloth); }

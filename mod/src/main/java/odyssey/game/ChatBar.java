@@ -5,7 +5,6 @@ import java.util.List;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.components.EditBox;
 import net.minecraft.client.gui.screens.ChatScreen;
-import net.minecraft.network.chat.Component;
 import odyssey.Brand;
 import odyssey.chat.Channel;
 import odyssey.chat.Pings;
@@ -26,20 +25,20 @@ public final class ChatBar {
     static int toggle() {
         if (!CHANNEL.selected()) {
             if (Chat.reading()) {
-                Client.line(Component.literal("Just use /g here.").withColor(Brand.ACCENT));
+                Note.SYSTEM.say("Just use /g here.");
                 return 0;
             }
             probing = true;
             try { new ChatScreen("", false).handleChatInput("", false); }
             finally { probing = false; }
             if (!wrapped || Chat.connection() == null) {
-                Client.line(Component.literal(Brand.NAME + " chat is unavailable here."));
+                Note.TROUBLE.say("Chat is unavailable here.");
                 return 0;
             }
         }
         CHANNEL.select(!CHANNEL.selected());
         if (Settings.CHANNEL_SOUND.get()) Client.sound(net.minecraft.sounds.SoundEvents.NOTE_BLOCK_CHIME, 1.4f, .35f);
-        if (!(Client.shown() instanceof ChatScreen)) Client.line(Component.literal(CHANNEL.selected() ? Brand.NAME + " chat" : "Game chat").withColor(Brand.ACCENT));
+        if (!(Client.shown() instanceof ChatScreen)) Note.SYSTEM.say(CHANNEL.selected() ? Brand.NAME + " chat" : "Game chat");
         return 1;
     }
 
@@ -66,7 +65,7 @@ public final class ChatBar {
 
     public static void removed() { CHANNEL.edited(""); Pictures.clear(); }
     static boolean left(boolean enabled, boolean otherServer) { return CHANNEL.left(enabled, otherServer); }
-    static void gameChat() { Client.line(Component.literal("Game chat").withColor(Brand.ACCENT)); }
+    static void gameChat() { Note.SYSTEM.say("Game chat"); }
 
     public final Canvas canvas = new Canvas();
     private List<Pings.Match> options = List.of();
