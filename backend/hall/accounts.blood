@@ -51,7 +51,8 @@ priv fn link_account(mut db: pg.Conn, pick: Selection, ns: str = "pg_temp", requ
                   (a.discord_user_id=$2 OR a.minecraft_uuid IN (SELECT (p->>'uuid')::uuid FROM jsonb_array_elements(oauth_profiles) p)))
             FROM link_attempts l WHERE id=$1::uuid AND discord_user_id=$2 AND completed_at IS NULL
               AND expires_at>now() AND browser_session_hash IS NOT NULL AND oauth_completed_at IS NOT NULL
-              AND csrf_token_hash=decode($4,'hex') AND oauth_profiles @> jsonb_build_array(jsonb_build_object('uuid',$3::text))
+              AND csrf_token_hash=decode($4,'hex') AND (oauth_profiles @> jsonb_build_array(jsonb_build_object('uuid',$3::text))
+                OR EXISTS(SELECT FROM $ns.accounts WHERE discord_user_id=$2 AND minecraft_uuid=$3::uuid))
             FOR UPDATE
             """,args)?
         if claimed.is_empty() { return 400u16 }
@@ -82,6 +83,7 @@ priv fn link_account(mut db: pg.Conn, pick: Selection, ns: str = "pg_temp", requ
             SELECT uuid,$2,username,uuid=$3::uuid FROM jsonb_to_recordset($1::jsonb) p(uuid uuid,username text)
             ON CONFLICT(minecraft_uuid) DO UPDATE SET minecraft_username=excluded.minecraft_username,is_main=excluded.is_main
             """,[claimed[0][0].clone(),pick.person.clone(),pick.profile.uuid.clone()])?
+        let _ = rows(mut tx,"UPDATE $ns.accounts SET is_main=true WHERE discord_user_id=$1 AND minecraft_uuid=$2::uuid",[pick.person.clone(),pick.profile.uuid.clone()])?
         mirror_main(mut tx,ns,pick.person)?
         let _ = rows(mut tx,"""
             UPDATE link_attempts SET selected_minecraft_uuid=$2::uuid,completed_at=clock_timestamp(),

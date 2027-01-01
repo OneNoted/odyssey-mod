@@ -105,3 +105,38 @@ test "An older picker cannot undo a new main choice among accounts already linke
         assert rows(mut db,"SELECT minecraft_uuid,linked_at FROM accounts ORDER BY 1")?==links
     }
 }
+
+@tag("postgres")
+test "an alt on another Wynncraft login is added without touching the main, which can still be moved" {
+    provide { crypto.Unaudited, std.sys.Host, tls.Disabled } {
+        let cfg = sandbox_links()?
+        let (db, _) = test_database(fixture)?
+        defer { db.close() }
+        let _ = rows(mut db,"INSERT INTO identity_links VALUES ('1',$1,'Ash'),('2',$2,'Moss')",[FIRST,THIRD])?
+        install_accounts(mut db,"pg_temp")?
+        let before = rows(mut db,"SELECT minecraft_uuid,linked_at FROM identity_links WHERE discord_user_id='1'")?
+        let cookie = random_token()?
+        assert open_link(mut db,issue_link(mut db,"1")?,cookie,"state")?
+        let attempt = consume_code(mut db,cookie,"state","code")?
+        assert save_profiles(mut db,attempt,[Owned { uuid: SECOND, username: "Quartz" }])?
+        let page = visit(mut db,cfg,PICKER,cookie)?.body
+        assert page.contains("<strong>Ash</strong> is your main") && page.find(">Ash</button>")? < page.find(">Quartz</button>")? && !page.contains("Moss")
+        let csrf = between(page,"name=\"csrf\" value=\"","\"")
+        assert visit(mut db,cfg,PICKER,cookie,"POST","profile_uuid=$THIRD&csrf=$csrf")?.status == 400
+        let submit = visit(mut db,cfg,PICKER,cookie,"POST","profile_uuid=$FIRST&csrf=$csrf")?
+        let .Some(.Link { task: .Check(pick), .. }) = submit.proof else { fail NotFound {} }
+        assert link_account(mut db,pick)? == 200
+        for _ in 0..2 {
+            assert rows(mut db,"SELECT minecraft_username,is_main FROM accounts WHERE discord_user_id='1' ORDER BY is_main DESC")? == [["Ash","t"],["Quartz","f"]]
+            assert rows(mut db,"SELECT minecraft_uuid,linked_at FROM identity_links WHERE discord_user_id='1'")? == before
+            install_accounts(mut db,"pg_temp")?
+        }
+        let _ = db.simple_query("UPDATE link_attempts SET created_at=created_at-interval '1 minute',completed_at=completed_at-interval '1 minute'; UPDATE accounts SET linked_at=linked_at-interval '1 minute'; UPDATE identity_links SET linked_at=linked_at-interval '1 minute'")?
+        let moved = selection(mut db,"1",SECOND,FIRST)?
+        assert link_account(mut db,moved)? == 200
+        assert rows(mut db,"SELECT minecraft_username,is_main FROM accounts WHERE discord_user_id='1' ORDER BY is_main DESC")? == [["Quartz","t"],["Quartz","f"]]
+        assert scalar(mut db,"SELECT minecraft_uuid FROM identity_links WHERE discord_user_id='1'")? == SECOND
+        install_accounts(mut db,"pg_temp")?
+        assert scalar(mut db,"SELECT count(*) FROM accounts WHERE discord_user_id='1'")? == "2"
+    }
+}

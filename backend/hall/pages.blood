@@ -92,8 +92,14 @@ priv fn picker(p: Pages, options: Options, username: str) -> Response {
     if username.is_empty() { return retry_picker(p) }
     let csrf: view str = options.csrf.expose()
     let form = "<form method=\"post\" action=\"$PICKER\"><input type=\"hidden\" name=\"csrf\" value=\"$csrf\">"
-    form.push("<p>These all get linked, just pick your main one. If one's on another Discord account it moves over here.</p>")
+    let all = options.linked.clone()
     for profile in options.profiles {
+        if all.find_index({ one => one.uuid == profile.uuid }).is_none() { all.push(profile.clone()) }
+    }
+    let ask = if options.linked.is_empty() { "These all get linked, just pick your main one." }
+        else { "These all get linked. <strong>${html.escape_text(options.linked[0].username)}</strong> is your main, keep it or pick another one." }
+    form.push("<p>$ask If one's on another Discord account it moves over here.</p>")
+    for profile in all {
         form.push("<button name=\"profile_uuid\" value=\"${html.escape_attr(profile.uuid)}\">${html.escape_text(profile.username)}</button>")
     }
     form.push("</form>")
