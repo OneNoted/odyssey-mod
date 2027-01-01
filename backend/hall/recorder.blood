@@ -94,7 +94,8 @@ priv fn record_roster(mut db: pg.Conn, b: Book, roster: Roster, published: bool 
             ON CONFLICT(guild,account,home,joined,kind) DO UPDATE
               SET high=greatest(c.high,excluded.high), seen=excluded.seen, told=coalesce(excluded.told,c.told)
               WHERE c.seen<excluded.seen
-            RETURNING new.*, old.high AS previous, old.seen AS since
+            RETURNING new.*, old.high AS previous,
+              CASE WHEN $10::bool THEN old.seen ELSE greatest(old.seen,$3::timestamptz-interval '10 seconds') END AS since
         )
         INSERT INTO $ns.gain(guild,account,home,joined,person,kind,amount,since,seen,version,pending,for_cards,for_events,for_weekly,for_guild,covered)
         SELECT guild,account,home,joined,discord_user_id,kind,high-previous,since,seen,

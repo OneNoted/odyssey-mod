@@ -87,13 +87,23 @@ test "Play the mod reports pays at once and Wynncraft's later number adds only t
         let start = scalar(mut db,"SELECT to_json(greatest('$day'::timestamp AT TIME ZONE 'UTC',now()-interval '2 minutes'))#>>'{}'")?
         room_frame(mut db,mut svc,0,r#"{"type":"do","id":"early","action":"finish","kind":"world"}"#)?
         assert v3_out(mut svc.hall.peers[0])?.find_index({ f => string(f,"reason")=="unavailable" }).is_some()
-        progress_roster(mut db,mut svc.hall,world_roster(start,339)?)?
+        let first = world_roster(start,339)?
+        svc.hall.roster.players = first.players.clone()
+        progress_roster(mut db,mut svc.hall,first)?
+        let _ = db.simple_query("""
+            INSERT INTO counter(guild,account,home,joined,kind,high,seen) SELECT guild,account,home,1,kind,high,seen FROM counter WHERE kind='world';
+            ALTER TABLE room_requests ADD CONSTRAINT lost CHECK(answer NOT LIKE '%true%')
+            """)?
+        assert (try room_frame(mut db,mut svc,0,r#"{"type":"do","id":"one","action":"finish","kind":"world"}"#)).is_err()
+        assert scalar(mut db,"SELECT count(*) FROM gain")?=="0"
+        let _ = db.simple_query("ALTER TABLE room_requests DROP CONSTRAINT lost")?
         let _ = v3_out(mut svc.hall.peers[0])?
         for id in ["one","one","two"] {
             room_frame(mut db,mut svc,0,"{\"type\":\"do\",\"id\":\"$id\",\"action\":\"finish\",\"kind\":\"world\"}")?
         }
         assert rows(mut db,"SELECT kind,coins FROM ledger WHERE kind IN ('card','weekly') ORDER BY id")?==[["card","10"],["weekly","80"]]
         assert scalar(mut db,"SELECT count(*) FROM ledger WHERE kind='world'")?=="2"
+        assert scalar(mut db,"SELECT bool_and(seen-since<=interval '10 seconds') FROM gain")?=="t"
         flush_steps(mut svc.hall)
         let sent = v3_out(mut svc.hall.peers[0])?
         assert sent.filter({ f => string(f,"type")=="ack" && (field(f,"ok").as_bool() ?? false) }).len()==3
@@ -103,7 +113,7 @@ test "Play the mod reports pays at once and Wynncraft's later number adds only t
             progress_roster(mut db,mut svc.hall,world_roster(at,n)?)?
             assert scalar(mut db,"SELECT sum(amount) FROM gain WHERE kind='world'")?==total
         }
-        let _ = db.simple_query("UPDATE counter SET told=high-50,seen=now()")?
+        let _ = db.simple_query("UPDATE counter SET told=high-50,seen=now() WHERE joined>1")?
         for (id,kind) in [("cap","world"),("odd","guild_xp")] {
             room_frame(mut db,mut svc,0,"{\"type\":\"do\",\"id\":\"$id\",\"action\":\"finish\",\"kind\":\"$kind\"}")?
             assert v3_out(mut svc.hall.peers[0])?.find_index({ f => string(f,"reason")=="unavailable" }).is_some()

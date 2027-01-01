@@ -15,7 +15,7 @@ priv fn relay_event(raw: std.json.Value) -> Option<Event> {
 }
 
 priv fn room_frame(mut db: pg.Conn, mut svc: Service, i: u64, raw: str)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { pg.Error } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, tls.Tls } fails { pg.Error } {
     if !json_input(raw) { return }
     let value = std.json.Value.parse(raw) ?? return
     let kind = string(value,"type")
