@@ -51,6 +51,8 @@ priv fn install_progression(mut db: pg.Conn, ns: str) needs { std.sys.Net, std.s
         """)?
 }
 
+priv const REPORT: str = "interval '10 seconds'"
+
 priv fn record_roster(mut db: pg.Conn, b: Book, roster: Roster, published: bool = true) -> Set<str>
     needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
     let ns = b.space
@@ -92,10 +94,14 @@ priv fn record_roster(mut db: pg.Conn, b: Book, roster: Roster, published: bool 
             SELECT $2,account,home,joined,key,value::bigint,$3::timestamptz,CASE WHEN $10::bool THEN value::bigint END
               FROM sample, jsonb_each_text(stats) ORDER BY account,key
             ON CONFLICT(guild,account,home,joined,kind) DO UPDATE
-              SET high=greatest(c.high,excluded.high), seen=excluded.seen, told=coalesce(excluded.told,c.told)
+              SET seen=excluded.seen, told=CASE WHEN $10::bool THEN greatest(c.told,excluded.told) ELSE c.told END,
+                high=CASE WHEN $10::bool AND c.high>c.told THEN greatest(c.told,excluded.told,least(c.high,greatest(c.told,excluded.told)+(
+                  SELECT count(*) FROM $ns.gain g WHERE g.guild=c.guild AND g.account=c.account AND g.home=c.home AND g.joined=c.joined
+                    AND g.kind=c.kind AND g.seen-g.since<=$REPORT AND g.seen>excluded.seen-interval '1 day')))
+                  ELSE greatest(c.high,excluded.high) END
               WHERE c.seen<excluded.seen
             RETURNING new.*, old.high AS previous,
-              CASE WHEN $10::bool THEN old.seen ELSE greatest(old.seen,$3::timestamptz-interval '10 seconds') END AS since
+              CASE WHEN $10::bool THEN old.seen ELSE greatest(old.seen,$3::timestamptz-$REPORT) END AS since
         )
         INSERT INTO $ns.gain(guild,account,home,joined,person,kind,amount,since,seen,version,pending,for_cards,for_events,for_weekly,for_guild,covered)
         SELECT guild,account,home,joined,discord_user_id,kind,high-previous,since,seen,

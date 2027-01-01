@@ -154,7 +154,7 @@ priv fn finish_play(mut db: pg.Conn, mut h: Hall, i: u64, key: str, id: str, kin
     let high = scalar(mut db,"""
         SELECT high+1 FROM $ns.counter JOIN linked_accounts ON minecraft_uuid=account
         WHERE guild=$1 AND account=$2::uuid AND discord_user_id=$3 AND kind=$4 AND home=$5::uuid AND joined=$6::bigint
-          AND linked_at<=now()-interval '10 seconds' AND (NOT $7::bool OR seen>=to_timestamp($8::bigint/1e9))
+          AND linked_at<=now()-$REPORT AND (NOT $7::bool OR seen>=to_timestamp($8::bigint/1e9))
           AND high-coalesce(told,high)<$UNCONFIRMED
         """,[h.book.guild.clone(),uuid.clone(),person.clone(),kind.clone(),home.clone(),"$joined","$outside","$admitted"])?
     let next = std.num.parse_i64(high) ?? return reject_request(mut db,mut h,i,key,id,"unavailable")?
