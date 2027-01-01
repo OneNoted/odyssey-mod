@@ -72,6 +72,17 @@ priv fn sanitized(data: str) -> Option<str> {
     .Some(std.enc.base64_str(clean,.Standard))
 }
 
+priv fn newer(a: str, b: str) -> bool {
+    let left = a.split(".")
+    let right = b.split(".")
+    for i in 0u64..3 {
+        let x = std.num.parse_u64(left.get_cloned(i) ?? "") ?? 0
+        let y = std.num.parse_u64(right.get_cloned(i) ?? "") ?? 0
+        if x != y { return x > y }
+    }
+    false
+}
+
 priv fn enrich(mut previews: Previews, items: Vec<Item>, reporter: str, version: str) {
     let used: Vec<u64> = []
     for item in items {

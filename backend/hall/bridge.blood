@@ -49,6 +49,9 @@ priv struct Round {
     witnesses: Vec<Report> = [],
     author_epochs: Vec<u64> = [],
     previews: Previews = Previews {},
+    drawn: str = "",
+    drawer: str = "",
+    redrawn: bool = false,
     accepted: str = "",
     until: u64,
 }
@@ -184,11 +187,11 @@ priv fn persist(mut db: pg.Conn, h: Hall, r: Round, actor: Option<Player>, confi
         if !r.accepted.is_empty() && !r.previews.items.is_empty() {
             let _ = rows(mut tx, """
                 UPDATE bridge_events SET
-                  item_shares=CASE WHEN item_shares->0->>'png' IS NULL THEN $2::jsonb ELSE jsonb_set($2::jsonb,'{0}',item_shares->0) END,
-                  item_image_sources=CASE WHEN item_shares->0->>'png' IS NULL THEN $3::jsonb ELSE jsonb_set($3::jsonb,'{0}',item_image_sources->0) END
+                  item_shares=CASE WHEN $4::bool OR item_shares->0->>'png' IS NULL THEN $2::jsonb ELSE jsonb_set($2::jsonb,'{0}',item_shares->0) END,
+                  item_image_sources=CASE WHEN $4::bool OR item_shares->0->>'png' IS NULL THEN $3::jsonb ELSE jsonb_set($3::jsonb,'{0}',item_image_sources->0) END
                 WHERE event_id=$1::uuid AND delivery_attempts=0 AND delivery_state='pending' AND redacted_at IS NULL
                   AND (item_shares IS DISTINCT FROM $2::jsonb OR item_image_sources IS DISTINCT FROM $3::jsonb)
-                """,[id.clone(),std.json.encode(r.previews.items),std.json.encode(r.previews.sources)])?
+                """,[id.clone(),std.json.encode(r.previews.items),std.json.encode(r.previews.sources),"${r.redrawn}"])?
         }
         for w in r.witnesses {
             let _ = rows(mut tx, """
@@ -387,6 +390,13 @@ priv fn observe(mut db: pg.Conn, mut hall: Hall, index: u64, frame: Client, requ
     let item = !items.is_empty() || plain(r.body,[]) != r.body
     let pos = occurrence(hall.recent,r,w,item)
     if pos is .Some(i) { r = hall.recent[i].clone() }
+    r.redrawn = false
+    if !items.is_empty() && !w.request.is_empty() && (r.previews.items.is_empty() || newer(w.version,r.drawn)) {
+        r.redrawn = !r.accepted.is_empty() && !r.previews.items.is_empty()
+        r.previews = Previews {}
+        r.drawn = w.version.clone()
+        r.drawer = w.id.clone()
+    }
     enrich(mut r.previews,items,w.uuid,w.version)
     r.witnesses.push(w)
     let keep = settle(mut db,mut hall,mut r,now,true)?

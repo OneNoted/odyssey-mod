@@ -155,7 +155,7 @@ priv fn guild_message(mut db: pg.Conn, h: Hall, r: Round, id: str, actor: Option
         }
         if !chat.items.is_empty() && r.previews.items[0].png.is_none() {
             for w in r.witnesses {
-                if !w.request.is_empty() { uploader = w.digest.clone(); break }
+                if w.id == r.drawer { uploader = w.digest.clone() }
             }
         }
         let m = RoomMessage { chat }
@@ -171,6 +171,18 @@ priv fn guild_message(mut db: pg.Conn, h: Hall, r: Round, id: str, actor: Option
         fresh = .Some(move m)
     } else if r.event.is_none() {
         seq = (try std.num.parse_u64(scalar(mut db,"SELECT seq FROM $ns.room_messages WHERE id=$1::uuid",[id.clone()])?)).ok()
+        if r.redrawn {
+            let w = r.witnesses[r.witnesses.len()-1]
+            let items: Vec<Shared> = []
+            for item in r.previews.items {
+                items.push(Shared { kind: item.kind.clone(), encoded: item.encoded.clone(), color: item.color, name: item.name.clone() })
+            }
+            let waiting = scalar(mut db,"""
+                UPDATE $ns.room_messages SET uploader=$2,data=jsonb_set(data,'{chat,items}',$3::jsonb) WHERE id=$1::uuid AND NOT gone
+                  AND EXISTS(SELECT FROM bridge_events WHERE event_id=$1::uuid AND delivery_attempts=0 AND delivery_state='pending') RETURNING id
+                """,[id.clone(),w.digest.clone(),std.json.encode(items)])?
+            if !waiting.is_empty() { uploader = w.digest.clone() }
+        }
     }
     for w in r.witnesses {
         if w.request.is_empty() || (!first && w.id != r.witnesses[r.witnesses.len()-1].id) { continue }
