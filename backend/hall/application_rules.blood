@@ -48,8 +48,8 @@ priv fn rule_groups(svc: Service, s: std.json.Value, page: str) -> Vec<Applicati
             app_field("down","Maximum downvotes for fast track",.Number,.from_u64(if r.fast_track is .Some(f) { f.max_down } else { 0 }),"",4294967295)] })
     }
     groups.push(ApplicationGroup { id: "emoji:$key", title: "Vote emoji for all tracks", fields: [
-        app_field("up","In favour",.Name,literal(vote_glyph(s,"up")),"Unicode or a server emoji like <:name:id>.",64),
-        app_field("down","Against",.Name,literal(vote_glyph(s,"down")),"Unicode or a server emoji like <:name:id>.",64)] })
+        app_field("up","In favour",.Name,literal(vote_glyph(s,"up")),"A standard emoji, or one from this server like <:name:id>.",64),
+        app_field("down","Against",.Name,literal(vote_glyph(s,"down")),"A standard emoji, or one from this server like <:name:id>.",64)] })
     groups
 }
 

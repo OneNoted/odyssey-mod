@@ -82,7 +82,7 @@ priv fn application_groups(svc: Service, s: std.json.Value, page: str = "") -> V
             app_field("voters","Voters",.Roles,field(staff,"voters"),"Can vote on applications.",25),
             app_field("managers","Managers",.Roles,field(staff,"managers"),"Decide, override or reopen an application.",25),
             app_field("inviters","Inviters",.Roles,field(staff,"inviters"),"Send the invitation in game.",25),
-            app_field("new_ping","New application ping",.Role,field(staff,"new_application_ping"),"A separate role staff can toggle with the bell.")] },
+            app_field("new_ping","New application ping",.Role,field(staff,"new_application_ping"),"Give this ping its own role. Staff turn it on and off with the bell.")] },
         ApplicationGroup { id: "queue", title: "Queue", fields: [
             app_field("mode","Show queue decisions",.Choice,field(q,"mode"),"",1,app_choices([("auto","When full"),("on","Always"),("off","Never")])),
             app_field("capacity","Guild capacity",.Number,field(q,"capacity_override"),"Leave blank to use the guild level.",4294967295)] },
@@ -150,7 +150,7 @@ priv fn app_modal(p: Panel, group: ApplicationGroup, draft: Values = Values {}) 
 
 priv fn app_values(svc: Service, group: ApplicationGroup, i: discord.Interaction, mut v: Values) -> str {
     let fields = popup_fields(i.components) ?? return FORM_CHANGED
-    if i.custom_id.starts_with("odyssey_settings:") && i.custom_id.split(":")[1] != form_stamp(group) { return "Settings changed. Review the current values." }
+    if i.custom_id.starts_with("odyssey_settings:") && i.custom_id.split(":")[1] != form_stamp(group) { return "The settings changed since you opened this. Check them and try again." }
     for f in group.fields {
         if f.key == "draft" && i.custom_id.starts_with("odyssey_settings:") {
             v.fields.insert(f.key.clone(),f.initial.clone())
@@ -173,7 +173,7 @@ priv fn app_values(svc: Service, group: ApplicationGroup, i: discord.Interaction
         } else if f.kind is .Aliases {
             if one(v,f.key).char_count()>f.max { return FORM_CHANGED }
         } else if f.kind is .Name {
-            if setting_emoji(svc,one(v,f.key)).is_none() { return "Use a Unicode emoji or an available emoji from this server." }
+            if setting_emoji(svc,one(v,f.key)).is_none() { return "Use a standard emoji or one from this server." }
         } else if f.kind is .Role || f.kind is .Roles {
             let issue = validate_field(f,v,svc.hall.book.doc,svc.hall.directory,svc.hall.book.guild)
             if !issue.is_empty() { return issue }
@@ -181,7 +181,7 @@ priv fn app_values(svc: Service, group: ApplicationGroup, i: discord.Interaction
             if (f.kind is .Choice && items.is_empty()) || items.len()>f.max { return FORM_CHANGED }
             for item in items {
                 if f.kind is .Channel {
-                    let channel = svc.hall.directory.access.get_view(item) ?? return "Choose an available channel."
+                    let channel = svc.hall.directory.access.get_view(item) ?? return "The bot can't see that channel. Pick another one."
                     if channel.kind!=0 || !snowflake(item) { return "Choose a text channel." }
                 } else if !f.options.any({ opt => opt.value==item }) { return FORM_CHANGED }
             }
@@ -192,10 +192,10 @@ priv fn app_values(svc: Service, group: ApplicationGroup, i: discord.Interaction
     if group.id=="staff" {
         let roles = ReviewRoles { voters: values(v,"voters"), managers: values(v,"managers"), inviters: values(v,"inviters"),
             new_application_ping: optional_text(one(v,"new_ping")) }
-        if roles.new_application_ping.is_some() && notification_role(roles).is_none() { return "Choose a ping role without staff access." }
+        if roles.new_application_ping.is_some() && notification_role(roles).is_none() { return "Pick a ping role that isn't a staff role." }
     }
     if group.id=="channels" && !one(v,"apply").is_empty() && one(v,"apply")==one(v,"review") { return "Use different apply and review channels." }
-    if group.id.starts_with("roles:") && has_any(values(v,"add"),values(v,"remove")) { return "A role can’t be both given and removed." }
+    if group.id.starts_with("roles:") && has_any(values(v,"add"),values(v,"remove")) { return "A role can't be both given and removed." }
     ""
 }
 
@@ -254,7 +254,7 @@ priv fn app_change(svc: Service, s: std.json.Value, group: str, v: Values) -> st
 priv fn application_setting(mut db: pg.Conn, mut svc: Service, p: Panel, i: discord.Interaction, action: str, arg: str) -> discord.Reply
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { pg.Error } {
     let doc = svc.hall.book.doc.clone()
-    let s = doc.applications ?? return applicant_note("Application settings are unavailable.")
+    let s = doc.applications ?? return applicant_note("Applications are turned off.")
     let key = arg.clone()
     let editor: Vec<str> = ["questions","form","pick","page","published","inspect","edit","add","up","down","ask_remove","remove","ask_discard","discard","publish"]
     if editor.contains(arg.split(":")[0]) { return questions(mut db,mut svc,p,i,arg,action)? }
@@ -280,7 +280,7 @@ priv fn application_setting(mut db: pg.Conn, mut svc: Service, p: Panel, i: disc
         return .Update { body: screen(svc,p,"applications","⚠️ $problem",false,true) }
     }
     let updated = app_change(svc,s,key,v)?
-    if scalar(mut db,"SELECT $1::jsonb=$2::jsonb",[updated.encode(),s.encode()])? == "t" { return .Update { body: screen(svc,p,"applications","No change.") } }
+    if scalar(mut db,"SELECT $1::jsonb=$2::jsonb",[updated.encode(),s.encode()])? == "t" { return .Update { body: screen(svc,p,"applications","Nothing changed.") } }
     if !confirm && key.starts_with("rule:") { return preview_rule(mut db,mut svc,p,i.user.text(),group,v)? }
     doc.applications = .Some(updated)
     .Update { body: save_settings(mut db,mut svc,p,i,doc,"applications",false,"Applications  ·  ${group.title} updated")? }

@@ -95,7 +95,7 @@ public final class HomeView implements Ui.View {
         String count = !find.text().isBlank() ? found.size() + " found" : told() ? online + " online" : everyone.size() + (everyone.size() == 1 ? " person" : " people");
         boolean wide = ui.wide() >= 560;
         jobs = Math.clamp(everyone.stream().mapToInt(one -> ui.type().width(one.person().guest() ? "Guest" : People.role(one.person()), false)).max().orElse(0), 40, 146);
-        Node list = found.isEmpty() ? Node.column(Node.text(everyone.isEmpty() ? "Nobody else yet" : "Nobody found", t.bare)).fill() : worlds(found);
+        Node list = found.isEmpty() ? Node.column(Node.text(everyone.isEmpty() ? "Nobody else is here yet" : "Nobody found", t.bare)).fill() : worlds(found);
         Node field = parts.field("find", "Find someone", Icon.SEARCH, 0, find, ""), foot = Where.foot(ui, door);
         Node left = Node.column(Node.row(field.width(wide ? 190 : 150), Node.space(), Node.text(count, t.bare)).center().fill(), list.scroll().rail(-7).grow(1)).gap(8).grow(1);
         return parts.page(null, Node.row(left, other == null ? me() : someone(other)).gap(wide ? 16 : 10).grow(1), foot);

@@ -62,8 +62,8 @@ class ReplyTest {
             String wording = Lines.refusal(say, code);
             assertFalse(wording.isBlank() || wording.contains(code));
         }
-        assertEquals("Couldn’t send your message.", Lines.refusal(say, "future_code"));
-        assertEquals("Wait a moment.", Lines.refusal(say, "slow_down"));
+        assertEquals("Your message wasn't sent.", Lines.refusal(say, "future_code"));
+        assertEquals("You're sending too fast. Wait a few seconds.", Lines.refusal(say, "slow_down"));
         assertEquals(Lines.reply("m") + "private", Lines.draft(new Wire.Say("b", "private", "m")));
     }
 

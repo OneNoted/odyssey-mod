@@ -53,7 +53,7 @@ public final class Setting<T> {
         @Override
         public String read(String raw) {
             if (raw.matches(shape)) return raw;
-            throw new IllegalArgumentException("Not a value this can keep.");
+            throw new IllegalArgumentException("That value doesn't work here.");
         }
 
         @Override

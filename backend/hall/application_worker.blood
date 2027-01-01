@@ -41,7 +41,7 @@ priv fn application_worker(bus: Bus, rest: discord.Rest, cfg: Config, connection
                 if result.is_ok() && (i.kind == 5 || defer_reply || i.custom_id.starts_with("odyssey_apply:confirm:")) { report_back(bus,.Applications(0)) }
                 let reply = result.ok() ?? {
                     log("application_unavailable",0)
-                    applicant_note("We couldn’t finish that. Please try again.")
+                    applicant_note("That didn't work. Try again.")
                 }
                 if defer_reply {
                     if reply is .Message { body, .. } && (try i.edit_original(rest,body)).is_err() { log("review_reply_failed",0) }

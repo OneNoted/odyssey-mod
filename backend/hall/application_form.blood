@@ -103,7 +103,7 @@ priv fn check_answers(form: Form, mut answers: Map<str,FormAnswer>) -> str {
                 continue
             }
             let ok = if answers.get_view(q.key) is .Some(answer) { accepts(q,answer) } else { !q.required }
-            if !ok && problem.is_empty() { problem = "Please check “${q.label}”." }
+            if !ok && problem.is_empty() { problem = "Check your answer to \"${q.label}\"." }
         }
     }
     problem

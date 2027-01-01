@@ -7,7 +7,7 @@ priv fn command_worker(bus: Bus, rest: discord.Rest, cfg: Config, connection: pg
         while !bus.stop.load(.Acquire) {
             let job = queue.recv() ?? return
             let i = job.interaction
-            let result = prune_result("Could not complete the request. Please try again.")
+            let result = prune_result("That didn't work. Try again.")
             if std.sys.Clock.now().saturating_sub(i.taken) < 60000000000 && (try pg.connect(connection)) is .Ok(db) {
                 defer { db.close() }
                 if feature == .Territory && (try ffa_answer(mut db,cfg,job)) is .Ok(msg) {
@@ -23,7 +23,7 @@ priv fn command_worker(bus: Bus, rest: discord.Rest, cfg: Config, connection: pg
                 }
                 if feature == .Audit { result = audit_answer(mut db,cfg,job) ?? result.clone() }
                 if feature == .Prune { result = prune_command(mut db,rest,cfg,i) ?? result.clone() }
-                if feature == .Panel { result = content(panel_click(mut db,rest,cfg,job) ?? "Could not check the panel.") }
+                if feature == .Panel { result = content(panel_click(mut db,rest,cfg,job) ?? "That didn't work. Try again.") }
             }
             if (try i.edit_original(rest,result)).is_err() { log("command_response_failed",0) }
         }

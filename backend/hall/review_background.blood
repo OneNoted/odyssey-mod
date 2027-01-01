@@ -103,7 +103,7 @@ priv fn staff_background(mut db: pg.Conn, a: GuildApplication, settings: std.jso
 }
 
 priv fn change_text(q: Question, v: std.json.Value) -> str {
-    let answer = std.json.decode<FormAnswer>(v.encode()) ?? return "—"
+    let answer = std.json.decode<FormAnswer>(v.encode()) ?? return "No answer"
     if answer.text is .Some(text) { return literal_answer(bounded(text,90,1)) }
     bounded(displayed_answer(q,answer),90,1)
 }

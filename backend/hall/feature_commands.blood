@@ -1,19 +1,19 @@
 namespace hall
 
 priv fn rust_commands(mut list: Vec<Command>, cfg: Config) {
-    list.push(Command { name: "prune", action: .Feature(.Prune), description: "Preview and prune messages in this channel",
+    list.push(Command { name: "prune", action: .Feature(.Prune), description: "Delete many messages in this channel after a preview",
         options: """
-        [{"type":4,"name":"count","description":"Maximum matching messages to delete (1–1000)","min_value":1,"max_value":1000},
-        {"type":3,"name":"from","description":"Inclusive start: YYYY-MM-DD (UTC) or RFC3339 timestamp"},
-        {"type":3,"name":"before","description":"Exclusive end: YYYY-MM-DD (UTC) or RFC3339 timestamp"},
-        {"type":6,"name":"user","description":"Only messages authored by this Discord user"},
-        {"type":3,"name":"player","description":"Only bridge messages from this Minecraft username","min_length":1,"max_length":16},
-        {"type":5,"name":"bridge-only","description":"Only guild-chat bridge messages"},
-        {"type":3,"name":"contains","description":"Only messages containing this text (case-insensitive)","min_length":1,"max_length":100},
-        {"type":5,"name":"include-pinned","description":"Include pinned messages (default: false)"},
-        {"type":5,"name":"oldest-first","description":"Start at from, rather than the newest matching message"}]
+        [{"type":4,"name":"count","description":"How many messages to delete at most, 1 to 1000","min_value":1,"max_value":1000},
+        {"type":3,"name":"from","description":"Only from this time on (UTC), like 2027-01-03 or 2027-01-03T20:00:00Z"},
+        {"type":3,"name":"before","description":"Only before this time (UTC), like 2027-01-03 or 2027-01-03T20:00:00Z"},
+        {"type":6,"name":"user","description":"Only messages from this Discord user"},
+        {"type":3,"name":"player","description":"Only guild chat messages from this Minecraft player","min_length":1,"max_length":16},
+        {"type":5,"name":"bridge-only","description":"Only messages that came from guild chat"},
+        {"type":3,"name":"contains","description":"Only messages with this text. Capital letters don't matter","min_length":1,"max_length":100},
+        {"type":5,"name":"include-pinned","description":"Also delete pinned messages. They are kept otherwise"},
+        {"type":5,"name":"oldest-first","description":"Start with the oldest message instead of the newest. Needs a start time"}]
         """ })
-    list.push(Command { name: "prune-access", action: .Feature(.Prune), description: "Manage the live prune role allowlist", manager: true,
+    list.push(Command { name: "prune-access", action: .Feature(.Prune), description: "Choose which roles can use /prune", manager: true,
         options: """
         [{"type":3,"name":"action","description":"List, add or remove allowed roles","required":true,"choices":[{"name":"List","value":"list"},
         {"name":"Add","value":"add"},
@@ -21,12 +21,12 @@ priv fn rust_commands(mut list: Vec<Command>, cfg: Config) {
         {"type":8,"name":"role","description":"Role to add or remove"}]
         """ })
     if !cfg.territory_channel.is_empty() {
-        list.push(Command { name: "ffa", action: .Feature(.Territory), description: "Look up territories and manage free-for-all losses",
+        list.push(Command { name: "ffa", action: .Feature(.Territory), description: "Look up territories and mark them as FFA",
             options: """
             [{"type":1,"name":"list","description":"Show FFA territories by region","options":[{"type":4,"name":"page","description":"Page to show","min_value":1}]},
             {"type":1,"name":"check","description":"See a territory's map, owner and FFA status","options":[{"type":3,"name":"territory","description":"Search by territory or region","required":true,"max_length":100,"autocomplete":true}]},
-            {"type":1,"name":"add","description":"Mark territories FFA and silence loss pings (Manage Server)","options":[{"type":3,"name":"territories","description":"One name or up to 25 separated by commas","required":true,"max_length":1600,"autocomplete":true}]},
-            {"type":1,"name":"remove","description":"End FFA for future losses (Manage Server)","options":[{"type":3,"name":"territories","description":"One name or up to 25 separated by commas","required":true,"max_length":1600,"autocomplete":true}]}]
+            {"type":1,"name":"add","description":"Mark territories as FFA, so losing them doesn't ping. Needs Manage Server","options":[{"type":3,"name":"territories","description":"One name or up to 25 separated by commas","required":true,"max_length":1600,"autocomplete":true}]},
+            {"type":1,"name":"remove","description":"Stop treating territories as FFA. Needs Manage Server","options":[{"type":3,"name":"territories","description":"One name or up to 25 separated by commas","required":true,"max_length":1600,"autocomplete":true}]}]
             """ })
     }
     if !cfg.territory_channel.is_empty() {

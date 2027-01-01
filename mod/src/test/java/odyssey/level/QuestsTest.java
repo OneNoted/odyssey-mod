@@ -100,9 +100,9 @@ final class QuestsTest {
         stage.press("Boat race").press("Join");
         assertEquals(List.of("join e9"), all.asked);
         all.answer.accept("unavailable");
-        assertTrue(texts(2).contains("Not available now"), texts(2).toString());
+        assertTrue(texts(2).contains("Not available anymore"), texts(2).toString());
         all.answer.accept(null);
-        assertFalse(texts(3).contains("Not available now"));
+        assertFalse(texts(3).contains("Not available anymore"));
         all.events = new Lists.Events(List.of(Errands.race(true)));
         assertTrue(texts(4).contains("You're in"), texts(4).toString());
     }
@@ -115,8 +115,8 @@ final class QuestsTest {
         assertFalse(texts(1).contains("Swap"), "it has been started");
         stage.press("Finish 3 world events").press("Swap");
         assertEquals(List.of("swap d4"), all.asked);
-        all.answer.accept("swap_already_used");
-        assertTrue(texts(2).contains("Swap already used"), texts(2).toString());
+        all.answer.accept("slow_down");
+        assertTrue(texts(2).contains("Wait a few seconds"), texts(2).toString());
         all.standing(odyssey.net.Standing.UNREACHABLE, "As of 14:05");
         assertFalse(texts(3).contains("Swap"), "nothing to ask without a connection");
     }

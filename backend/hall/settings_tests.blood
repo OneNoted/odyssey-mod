@@ -130,19 +130,19 @@ test "two admins cannot overwrite each other, reuse controls or save after losin
         assert press(mut db,mut svc,first,["82"],"","2")?.contains("Reopen")
         assert press(mut db,mut svc,first,["82"],"","1","0")?.contains("Manage Server")
         svc.config.audit_channel = "82"
-        assert press(mut db,mut svc,first,["82"])?.contains("separate from audit")
+        assert press(mut db,mut svc,first,["82"])?.contains("already use that channel")
         svc.config.audit_channel = ""
         svc.config.check_channel = "82"
-        assert press(mut db,mut svc,first,["82"])?.contains("chat checks")
+        assert press(mut db,mut svc,first,["82"])?.contains("the chat check")
         svc.config.check_channel = ""
         assert press(mut db,mut svc,first,["82"])?.contains("Undo")
         svc.config.territory_channel = "82"
         assert (try load_book(mut db,svc.config)).is_err()
         svc.config.territory_channel = ""
         assert press(mut db,mut stale,second,["81"],"","2")?.contains("different channels")
-        assert press(mut db,mut stale,second,["82"],"","2")?.contains("Another edit")
+        assert press(mut db,mut stale,second,["82"],"","2")?.contains("Someone else saved")
         assert stale.hall.book.revision == 1 && stale.config.room.channel == "82"
-        assert press(mut db,mut svc,second,["80"],"","2")?.contains("Settings changed")
+        assert press(mut db,mut svc,second,["80"],"","2")?.contains("settings changed since")
         let access = signed(svc,"set","editors")
         assert press(mut db,mut svc,access,["45"])?.contains("Undo")
         let add = signed(svc,"add","", "2")
@@ -155,7 +155,7 @@ test "two admins cannot overwrite each other, reuse controls or save after losin
         let undo = signed(svc,"undo","","2")
         assert press(mut db,mut svc,undo,[],"","2","0","42")?.contains("Manage Server")
         let _ = rows(mut db,"UPDATE pg_temp.history SET changed=now()-interval '16 minutes'")?
-        assert press(mut db,mut svc,undo,[],"","2")?.contains("expired")
+        assert press(mut db,mut svc,undo,[],"","2")?.contains("only undo within")
         assert scalar(mut db,"SELECT count(*) FROM pg_temp.history")? == "3"
     }
 }
@@ -182,15 +182,15 @@ test "the hub stays private and reports channel overwrites and missing roles as 
         assert issue.contains("Manage Webhooks") && !issue.contains("Send Messages")
         let incomplete = svc.hall.directory.clone()
         let _ = incomplete.members.remove("90")
-        assert channel_problem(incomplete,"60","80").contains("permissions are unavailable")
+        assert channel_problem(incomplete,"60","80").contains("permissions haven't loaded")
         let remove = r#"{"guild_id":"60","id":"80"}"#
         amend(mut svc.hall.directory,svc.config.room,"CHANNEL_DELETE",std.json.Value.parse(remove)?)
         let channels = press(mut db,mut svc,jump,["channels"])?
-        assert channels.contains("available text or announcement channel") && !channels.contains(r#""id":"80""#)
+        assert channels.contains("can't see that channel") && !channels.contains(r#""id":"80""#)
         assert channels.contains(r#""default_values":[{"id":"81","type":"channel"}]"#)
         amend(mut svc.hall.directory,svc.config.room,"GUILD_ROLE_DELETE",std.json.Value.parse(r#"{"guild_id":"60","role_id":"42"}"#)?)
         let roles = press(mut db,mut svc,jump,["roles"])?
-        assert roles.contains("role is unavailable") && !roles.contains("default_values")
+        assert roles.contains("role no longer exists") && !roles.contains("default_values")
         let home = press(mut db,mut svc,jump,["home"])?
         assert home.contains("⚠️ Guild chat") && home.contains("⚠️ Rank roles")
         assert press(mut db,mut svc,jump,["pings"])?.contains("Add a ping")

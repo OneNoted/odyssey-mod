@@ -107,7 +107,7 @@ public final class Terrain {
                 if (open(folder) != null) return;
             } catch (IOException | RuntimeException cut) {
                 if (!wanted.getAsBoolean()) break;
-                state = "Couldn’t load the land";
+                state = "Couldn't load the land";
                 problems.accept("The map's pictures are not complete yet, trying again in " + pause / 60_000 + " min: " + cut);
                 LockSupport.parkNanos(pause * 1_000_000);
             }

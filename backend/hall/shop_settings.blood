@@ -83,7 +83,7 @@ priv fn shop_modal(p: Panel,s: Stock,sale: bool) -> discord.Reply {
             let label = if s.item.is_empty() { "Picture" } else { "Picture (leave blank to keep)" }
             let hint = if s.slot=="frame" { "At 12 × 12 the face fills the inner 8 × 8." } else { "Use 24 × 24 for finer dots." }
             parts.push(discord.Component.label(label,discord.Component.upload("file",s.item.is_empty()),"$SHOP_PICTURE $hint"))
-        } else { parts.push(quest_input("style","One or two colors",style_text(s.style),"Use #ffaa88 or #ffaa88 #ff7766.")) }
+        } else { parts.push(quest_input("style","One or two colours",style_text(s.style),"Use #ffaa88 or #ffaa88 #ff7766.")) }
     }
     let key = if s.item.is_empty() { "+${s.slot}" } else { s.item.clone() }
     .Modal { custom_id: panel_id(p,if sale { "shoplimit" } else { "shopsave" },key),
@@ -140,7 +140,7 @@ priv fn save_stock(mut db: pg.Conn,mut svc: Service,p: Panel,i: discord.Interact
         }
         true
     })?
-    if !saved { return applicant_note("The shop changed. Reopen /settings.") }
+    if !saved { return applicant_note("Someone changed the shop. Open /settings again.") }
     svc.hall.book.revision += 1
     let next = p.clone()
     next.revision += 1
@@ -199,7 +199,7 @@ priv fn shop_setting(mut db: pg.Conn,mut svc: Service,p: Panel,i: discord.Intera
                 s.style = std.json.Value.parse(data) ?? return applicant_note("$SHOP_PICTURE Reopen /settings.")
             } else if number(s.style,"width")==0 { return applicant_note("Choose a picture.") }
         } else {
-            s.style = shop_style(s.slot,quest_value(fields,"style")) ?? return applicant_note("Check the colors or title.")
+            s.style = shop_style(s.slot,quest_value(fields,"style")) ?? return applicant_note("Check the colours and the title.")
         }
     } else {
         s.position = std.num.parse_u64(quest_value(fields,"position")) ?? 0

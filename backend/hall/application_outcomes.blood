@@ -85,7 +85,7 @@ priv fn apply_roles(mut db: pg.Conn, rest: discord.Rest, room: Room, a: GuildApp
                     """,[a.id.clone(),"${a.revision}",rev.clone(),lease.clone()])?.is_empty() { return false }
                 if (try set_member_role(rest,room.guild,member,id,enable)).is_err() {
                     problem = if member.user.username.is_empty() { "The member left Discord. Ask them to rejoin." }
-                        else { "Check Manage Roles and the role order. We’ll retry automatically." }
+                        else { "The bot needs Manage Roles and a role above this one. It will try again by itself." }
                     break
                 }
             }

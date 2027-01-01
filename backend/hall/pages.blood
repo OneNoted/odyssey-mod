@@ -66,7 +66,7 @@ priv fn link_error(p: Pages, status: u16) -> Response {
         405 => "Open the link in your browser",
         409 => "Accounts changed",
         429 => "Try again in a minute",
-        502 | 503 => "Sign-in unavailable",
+        502 | 503 => "Sign-in isn't working right now",
         _ => "This link is invalid or expired",
     }
     let help = "Run /link again in Discord."
@@ -92,7 +92,7 @@ priv fn picker(p: Pages, options: Options, username: str) -> Response {
     if username.is_empty() { return retry_picker(p) }
     let csrf: view str = options.csrf.expose()
     let form = "<form method=\"post\" action=\"$PICKER\"><input type=\"hidden\" name=\"csrf\" value=\"$csrf\">"
-    form.push("<p>Link all accounts shown. Choose your main. Accounts linked elsewhere will move here.</p>")
+    form.push("<p>All accounts below get linked. Choose your main one. An account linked to another Discord account moves to this one.</p>")
     for profile in options.profiles {
         form.push("<button name=\"profile_uuid\" value=\"${html.escape_attr(profile.uuid)}\">${html.escape_text(profile.username)}</button>")
     }
@@ -101,5 +101,5 @@ priv fn picker(p: Pages, options: Options, username: str) -> Response {
 }
 
 priv fn retry_picker(p: Pages) -> Response {
-    browser(p,503,p.text.missing,"<form method=\"get\" action=\"$PICKER\"><button>Choose again</button></form>")
+    browser(p,503,p.text.missing,"<form method=\"get\" action=\"$PICKER\"><button>Try again</button></form>")
 }

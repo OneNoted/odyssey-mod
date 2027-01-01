@@ -56,9 +56,9 @@ priv fn channel_permissions(d: Directory, guild: str, channel: str) -> u64 {
 }
 
 priv fn channel_problem(d: Directory, guild: str, id: str, files: bool = false) -> str {
-    let .Some(info) = d.access.get_view(id) else { return "Choose an available text or announcement channel." }
+    let .Some(info) = d.access.get_view(id) else { return "The bot can't see that channel. Pick another one." }
     if info.kind != 0 && info.kind != 5 { return "Choose a text or announcement channel." }
-    if !d.members.contains(d.bot) { return "Bot permissions are unavailable. Try again shortly." }
+    if !d.members.contains(d.bot) { return "The bot's permissions haven't loaded yet. Try again in a minute." }
     let mask = channel_permissions(d,guild,id)
     for pair in [(1024u64,"View Channel"),(2048u64,"Send Messages"),(65536u64,"Read Message History"),if files { (32768u64,"Attach Files") } else { (536870912u64,"Manage Webhooks") }] {
         if mask & pair.0 == 0 { return "Give the bot **${pair.1}** in <#$id>." }
@@ -67,8 +67,8 @@ priv fn channel_problem(d: Directory, guild: str, id: str, files: bool = false) 
 }
 
 priv fn ping_problem(d: Directory, guild: str, channel: str, id: str) -> str {
-    let .Some(role) = d.info.get_view(id) else { return "A role is unavailable. Choose a replacement." }
-    if id == guild || role.managed { return "Choose a regular role." }
+    let .Some(role) = d.info.get_view(id) else { return "That role no longer exists. Pick another one." }
+    if id == guild || role.managed { return "Pick a role that isn't everyone or managed by a bot." }
     let problem = channel_problem(d,guild,channel)
     if !problem.is_empty() { return problem }
     if !role.mentionable && channel_permissions(d,guild,channel) & 131072 == 0 {

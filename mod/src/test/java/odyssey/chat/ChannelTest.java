@@ -56,7 +56,7 @@ class ChannelTest {
     @Test void theChannelNamesTheProblemAndUsesLocalTimeForGuestPasses() {
         assertEquals(Brand.NAME, Channel.label(Channel.Status.MEMBER, null, NOW));
         assertEquals(Brand.NAME + " · Offline", Channel.label(Channel.Status.OFFLINE, null, NOW));
-        assertEquals(Brand.NAME + " · No access right now", Channel.label(Channel.Status.DENIED, null, NOW));
+        assertEquals(Brand.NAME + " · No access", Channel.label(Channel.Status.DENIED, null, NOW));
         assertEquals(Brand.NAME + " · Guest pass ended", Channel.label(Channel.Status.ENDED, null, NOW));
         assertEquals(Brand.NAME + " · Guest until 22:00", Channel.label(Channel.Status.GUEST, "2026-12-28T21:00:00Z", NOW));
         assertEquals(Brand.NAME + " · Guest until 29 Dec 00:30", Channel.label(Channel.Status.GUEST, "2026-12-28T23:30:00Z", NOW));

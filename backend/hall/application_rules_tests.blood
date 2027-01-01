@@ -33,6 +33,6 @@ test "preview a decision against open applications and save only the confirmed t
         assert r.fast_track is .Some(f) && f.min_up==6 && f.max_down==1
         assert (track_rule(s,"northbound",false,"invite") ?? fail NotFound {}).min_votes==3
         assert scalar(mut db,"SELECT count(*) FROM applications WHERE state='submitted'")? == "2"
-        assert press(mut db,mut svc,submit)?.contains("Settings changed")
+        assert press(mut db,mut svc,submit)?.contains("settings changed since")
     }
 }

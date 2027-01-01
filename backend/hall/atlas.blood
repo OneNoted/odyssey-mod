@@ -9,7 +9,7 @@ priv struct Plot { bounds: Bounds, prefix: Option<str>, color: Vec<u8> }
 @derive(std.Json)
 priv struct Section { focus: Plot, neighbours: Vec<Plot> = [] }
 
-priv struct Place { name: str, prefix: str, hq: bool, ffa: bool, plot: Option<Plot> = .None, area_name: str = "Awaiting map data" }
+priv struct Place { name: str, prefix: str, hq: bool, ffa: bool, plot: Option<Plot> = .None, area_name: str = "Unknown area" }
 
 priv fn valid_bounds(b: Bounds) -> bool {
     if b.start.len() != 2 || b.end.len() != 2 { return false }

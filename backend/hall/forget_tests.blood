@@ -52,7 +52,7 @@ test "Forget requires two private confirmations, signs out every account and let
                 BEGIN RAISE EXCEPTION USING ERRCODE = ''40P01''; END';
             CREATE TRIGGER deadlock BEFORE INSERT ON link_pause FOR EACH ROW EXECUTE FUNCTION pg_temp.deadlock()
             """)?
-        assert (command(mut db,mut svc,"","1",id)? ?? fail NotFound {}).body.contains("Please try again in a moment.")
+        assert (command(mut db,mut svc,"","1",id)? ?? fail NotFound {}).body.contains("The bot is busy. Try again in a minute.")
         assert v3_session(mut db,hash("1"))?.is_some()
         assert scalar(mut db,"SELECT count(*) FROM ledger")?=="4"
         let _ = db.simple_query("DROP TRIGGER deadlock ON link_pause")?

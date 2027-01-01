@@ -325,6 +325,6 @@ public final class Pictures {
         canvas.end();
     }
 
-    private static final Component FAILED = Component.literal("Couldn’t load");
+    private static final Component FAILED = Component.literal("Couldn't load");
     private static final Component LOADING = Component.literal("Loading picture…");
 }

@@ -24,8 +24,8 @@ priv fn choices_for(d: Directory, doc: Document) -> Vec<discord.Choice> {
 }
 
 priv fn role_problem(d: Directory, guild: str, id: str) -> str {
-    let .Some(role) = d.info.get_view(id) else { return "A role is unavailable. Choose a replacement." }
-    if !snowflake(id) || id == guild || role.managed { return "Choose a regular role." }
+    let .Some(role) = d.info.get_view(id) else { return "That role no longer exists. Pick another one." }
+    if !snowflake(id) || id == guild || role.managed { return "Pick a role that isn't everyone or managed by a bot." }
     ""
 }
 
@@ -36,7 +36,7 @@ priv fn validate_field(s: Setting, v: Values, doc: Document, d: Directory, guild
     if s.kind is .Number {
         let n = std.num.parse_u64(item) ?? return "${s.label} needs a whole number."
         if s.key == "stay" && !(n is 1 | 7 | 30) { return "Choose 1, 7 or 30 days." }
-        if n < s.min || n > s.max { return "${s.label} must be ${s.min}–${s.max}." }
+        if n < s.min || n > s.max { return "${s.label} must be ${s.min} to ${s.max}." }
         return ""
     }
     if s.kind is .Name {
@@ -48,15 +48,15 @@ priv fn validate_field(s: Setting, v: Values, doc: Document, d: Directory, guild
     }
     if list.is_empty() && s.min > 0 && !s.placeholder.is_empty() { return "${s.placeholder}." }
     if list.len() < s.min || list.len() > s.max {
-        if s.kind is .Aliases { return "Enter ${s.min}–${s.max} comma-separated shortcuts." }
+        if s.kind is .Aliases { return "Enter ${s.min} to ${s.max} shortcuts, separated by commas." }
         if s.max == 1 { return "Choose one option." }
-        return "Choose ${s.min}–${s.max} options."
+        return "Choose ${s.min} to ${s.max} options."
     }
     let seen: Set<str> = Set.new()
     for value in list {
-        if !seen.insert(value.clone()) { return "Remove duplicate entries." }
+        if !seen.insert(value.clone()) { return "Something is in the list twice." }
         match s.kind {
-            .Categories => { if category_name(value).is_empty() { return "Choose a listed category." } },
+            .Categories => { if category_name(value).is_empty() { return "Pick a category from the list." } },
             .Ignored => { if !snowflake(value) { return "Choose a Discord channel." } },
             .Switch => { if value != "on" && value != "off" { return "Choose on or off." } },
             .Role | .Roles => {
@@ -66,7 +66,7 @@ priv fn validate_field(s: Setting, v: Values, doc: Document, d: Directory, guild
             .Channel => {
                 let logs = s.key == "reports"
                 let others: Vec<str> = if logs { [one(doc.root,"bridge"),one(doc.root,"eco")] } else { [one(doc.root,"reports"),""] }
-                if others.contains(value) { return "Logs don’t belong in guild chat. Pick another channel." }
+                if others.contains(value) { return "Logs don't belong in guild chat. Pick another channel." }
                 if logs { return channel_problem(d,guild,value,true) }
                 if one(doc.root,"bridge") == one(doc.root,"eco") { return "Choose different channels for guild chat and the guild log." }
                 return channel_problem(d,guild,value)
@@ -76,7 +76,7 @@ priv fn validate_field(s: Setting, v: Values, doc: Document, d: Directory, guild
             },
             .Aliases => {
                 if !valid_ign(value) || value.len() > 12 || std.text.ascii_lower_str(value) != value
-                    || value == "here" || value == "everyone" { return "Use 1–12 characters from a–z, A–Z, 0–9 or _. Everyone and here are reserved." }
+                    || value == "here" || value == "everyone" { return "Use up to 12 letters, digits or _ for a shortcut. You can't use everyone or here." }
             },
             _ => (),
         }

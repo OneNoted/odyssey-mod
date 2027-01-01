@@ -34,7 +34,7 @@ priv fn request_access(mut db: pg.Conn, job: ApplicationJob, a: GuildApplication
         RETURNING person
         """,[i.user.text(),target.clone(),op.clone(),a.id.clone(),i.id.text(),"$enabled"])?
     if change.is_empty() { return applicant_note("Already requested.") }
-    if bell { return applicant_note(if enabled { "🔔 We’ll turn on new application pings for you." } else { "We’ll turn off new application pings for you." }) }
+    if bell { return applicant_note(if enabled { "You'll get a ping for each new application." } else { "You won't get pings for new applications anymore." }) }
     let guild = i.guild ?? return applicant_note(REVIEW_CHANGED)
     let link = discord.Component.link("https://discord.com/channels/${guild.text()}/$target","Open applicant thread")
     applicant_prompt(a,"Adding you to the private thread…",[link])

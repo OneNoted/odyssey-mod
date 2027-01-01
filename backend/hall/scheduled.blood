@@ -124,7 +124,7 @@ priv fn event_options(mut db: pg.Conn,svc: Service,i: discord.Interaction,cid: d
         let each = field(fields.get_view("each") ?? return bad,"value").as_bool() ?? return bad
         let join = field(fields.get_view("join") ?? return bad,"value").as_bool() ?? return bad
         let goal = std.num.parse_u64(quest_value(fields,"goal")) ?? 0
-        if kind!="joined" && (goal==0 || goal>1000000000000) { return applicant_note("Choose a positive goal.") }
+        if kind!="joined" && (goal==0 || goal>1000000000000) { return applicant_note("The goal needs a number above 0.") }
         let pay = std.num.parse_u64(quest_value(fields,"pay")) ?? 81
         if pay>80 { return applicant_note("Choose a reward from 0 to 80.") }
         let _ = rows(mut db,"""

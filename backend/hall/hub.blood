@@ -14,7 +14,7 @@ priv fn settings_action(mut db: pg.Conn, mut svc: Service, i: discord.Interactio
     let doc = svc.hall.book.doc.clone()
     let pings = setting("pings") ?? return expired
     if !can_edit(pings,i,manager,doc) {
-        return .Message { body: content("You need Manage Server, Administrator or a ping editor role."), ephemeral: true }
+        return .Message { body: content("You need the Manage Server permission or a ping editor role."), ephemeral: true }
     }
     let p = Panel { cid, manager, admin: permissions & 8 != 0, lower: lower.clone(), revision: svc.hall.book.revision }
     if i.kind == 2 { return .Message { body: screen(svc,p,"home"), ephemeral: true } }
@@ -26,7 +26,7 @@ priv fn settings_action(mut db: pg.Conn, mut svc: Service, i: discord.Interactio
     let .Some((1,"hub",payload)) = p.cid.open(i.custom_id) else { return expired }
     let path = payload.split("/")
     if path.len() != 4 { return expired }
-    if path[0] != "${p.revision}" { return .Update { body: screen(svc,p,"home","Settings changed. Review the latest values.") } }
+    if path[0] != "${p.revision}" { return .Update { body: screen(svc,p,"home","The settings changed since you opened this. Check them and try again.") } }
     p.index = std.num.parse_u64(path[1]) ?? return expired
     let action = path[2]
     let arg = path[3]

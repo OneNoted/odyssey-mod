@@ -163,7 +163,7 @@ priv fn questions(mut db: pg.Conn, mut svc: Service, p: Panel, i: discord.Intera
         let _ = doc.forms.remove(track)
         notice = "Draft discarded"
         if op=="publish" {
-            if !single_popup(form) { return applicant_note("Use up to five written answers and twelve dropdowns, with one written question always visible.") }
+            if !single_popup(form) { return applicant_note("A form can have up to 5 written answers and 12 dropdowns. One written question must always show.") }
             let next = std.num.parse_u64(rows[0][2]) ?? fail .Codec("version")
             doc.applications = .Some(select_version(s,track,next)?)
             publish = track.clone()
@@ -176,7 +176,7 @@ priv fn questions(mut db: pg.Conn, mut svc: Service, p: Panel, i: discord.Intera
             pages[n/5].questions.push(list[n].clone())
         }
         let next = Form { pages }
-        if !valid_form(next) || list.len()>25 { return applicant_note("Keep between one and 25 questions in the draft.") }
+        if !valid_form(next) || list.len()>25 { return applicant_note("A form needs 1 to 25 questions.") }
         doc.forms.insert(track.clone(),std.json.Value.parse("{\"base_version\":$live,\"definition\":${std.json.encode(next)}}") ?? fail .Codec("draft"))
         notice = "Draft saved"
     }

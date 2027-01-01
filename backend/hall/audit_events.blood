@@ -78,7 +78,7 @@ priv fn audit_ingest(mut db: pg.Conn, log: AuditLog, frame: AuditFrame) -> bool
         let fresh = audit_advance(mut tx,log,frame.session,frame.seq,frame.at,frame.kind == "OVERFLOW",frame.first)?
         if fresh {
             let data = std.json.Value.parse(frame.data) ?? .Null
-            if !data.is_object() { audit_gap(mut tx,log,frame.at,"Discord sent an unreadable event.")? }
+            if !data.is_object() { audit_gap(mut tx,log,frame.at,"Discord sent an event the bot couldn't read.")? }
             else { audit_dispatch(mut tx,log,frame,data)? }
         }
         fresh

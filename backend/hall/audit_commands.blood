@@ -4,7 +4,7 @@ priv fn audit_command() -> Command {
     let labels: Vec<str> = []
     for (value,label) in AUDIT_CATEGORIES { labels.push("{\"name\":\"$label\",\"value\":\"$value\"}") }
     let choices = "[${std.text.join(labels,",")}]"
-    Command { name: "audit-log", action: .Feature(.Audit), description: "Inspect, configure and search the Discord audit log", manager: true,
+    Command { name: "audit-log", action: .Feature(.Audit), description: "Search and set up the audit log", manager: true,
             options: """
             [{"type":1,"name":"status","description":"Show the log channel, filters, missing permissions and backlog"},
             {"type":1,"name":"toggle","description":"Start or stop logging a category of events","options":[{"type":3,"name":"category","description":"The category to change","required":true,"choices":$choices},
@@ -18,7 +18,7 @@ priv fn audit_command() -> Command {
             {"type":3,"name":"category","description":"Events of this category","choices":$choices},
             {"type":4,"name":"event","description":"Event number from a log card","min_value":1},
             {"type":4,"name":"before","description":"Show older results, starting before this event number","min_value":1},
-            {"type":4,"name":"limit","description":"How many results to show (1–20, default 10)","min_value":1,"max_value":20}]}]
+            {"type":4,"name":"limit","description":"How many results to show, 1 to 20. Shows 10 otherwise","min_value":1,"max_value":20}]}]
             """ }
 }
 
@@ -37,7 +37,7 @@ priv fn audit_job(mut db: pg.Conn, mut svc: Service, i: discord.Interaction, raw
         job.reply = .Some(.Defer { ephemeral: true })
         if name == "status" {
             let p = Panel { cid, manager: true, revision: svc.hall.book.revision }
-            job.body = screen(svc,p,"audit","Checking the journal…")
+            job.body = screen(svc,p,"audit","Checking the audit log…")
         }
     } else { job.reply = .Some(.Message { body: audit_action(mut db,mut svc,i,raw)?, ephemeral: true }) }
     job
@@ -47,7 +47,7 @@ priv fn audit_answer(mut db: pg.Conn, cfg: Config, job: ResponseJob) -> str
     needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
     let _ = db.simple_query("SET statement_timeout='5s'")?
     if !job.body.is_empty() {
-        return job.body.replace(std.json.encode("Checking the journal…"),std.json.encode(audit_status(mut db)?))
+        return job.body.replace(std.json.encode("Checking the audit log…"),std.json.encode(audit_status(mut db)?))
     }
     let options = std.json.Value.parse(job.interaction.options) ?? fail .Codec("audit options")
     let sub = options.at(0) ?? fail .Codec("audit query")
@@ -56,7 +56,7 @@ priv fn audit_answer(mut db: pg.Conn, cfg: Config, job: ResponseJob) -> str
 
 priv fn audit_action(mut db: pg.Conn, mut svc: Service, i: discord.Interaction, raw: std.json.Value) -> str
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { pg.Error } {
-    if !server_manager(raw) { return content("You need Manage Server or Administrator to use the audit log.") }
+    if !server_manager(raw) { return content("You need the Manage Server permission to use the audit log.") }
     let cid = settings_cid(svc,i.user.text()) ?? return content("Reopen /audit-log.")
     let p = Panel { cid, manager: true, revision: svc.hall.book.revision }
     let sub = field(field(raw,"data"),"options").at(0) ?? return content("Choose an audit command.")
@@ -67,7 +67,7 @@ priv fn audit_action(mut db: pg.Conn, mut svc: Service, i: discord.Interaction, 
     let list = values(doc.root,key)
     if name == "toggle" {
         let category = audit_option(opts,"category").as_str() ?? ""
-        if category_name(category).is_empty() { return screen(svc,p,"audit","Choose a listed category.") }
+        if category_name(category).is_empty() { return screen(svc,p,"audit","Pick a category from the list.") }
         let enabled = audit_option(opts,"enabled").as_bool() ?? return screen(svc,p,"audit","Choose on or off.")
         filter_item(mut list,category,!enabled)
     } else if name == "ignore-channel" {
@@ -110,7 +110,7 @@ priv fn audit_query(mut db: pg.Conn, cfg: Config, opts: std.json.Value) -> str
         let summary = audit_quote(audit_clip(row[3].replace("\n"," "),120))
         let line = "$link  ·  <t:${row[1]}:R>  ·  **${category_name(row[2])}**  $summary\n"
         if snowflake(row[5]) { line.push(if row[7] == "t" { "Likely <@${row[5]}>" } else { "By <@${row[5]}>" }) }
-        else { line.push("Actor unknown") }
+        else { line.push("By someone unknown") }
         if snowflake(row[6]) { line.push("  ·  Target <@${row[6]}>") }
         if snowflake(row[9]) { line.push("  ·  From <#${row[9]}>") }
         if snowflake(row[8]) { line.push("  ·  <#${row[8]}>") }

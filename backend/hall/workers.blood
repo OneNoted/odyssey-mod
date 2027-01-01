@@ -294,7 +294,7 @@ priv fn reply_worker(bus: Bus, rest: discord.Rest)
                 || (job.feature == .Some(.Audit) && bus.audit_reads.try_send(job.clone()).is_err())
                 || (job.upload.is_some() && bus.uploads.try_send(job.clone()).is_err())
                 || (job.feature == .Some(.Panel) && bus.panel.try_send(job.clone()).is_err()) {
-                if (try job.interaction.edit_original(rest,prune_result("Busy. Please try again later."))).is_err() { log("command_response_failed",0) }
+                if (try job.interaction.edit_original(rest,prune_result("The bot is busy. Try again in a minute."))).is_err() { log("command_response_failed",0) }
             }
             if !job.attachment.is_empty() && bus.uploads.try_send(job.clone()).is_err() { log("upload_dropped",0) }
         }

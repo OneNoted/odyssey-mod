@@ -87,7 +87,7 @@ priv fn guest_action(mut db: pg.Conn, rest: discord.Rest, cfg: Config, i: discor
         let action = value.split_once("/") ?? return bad
         let n = std.num.parse_u64(action.after) ?? return bad
         if action.before == "page" && n <= 1000000 { return guest_list(mut db,book,cid,n)? }
-        if action.before == "keep" { return prune_result("The pass will expire as scheduled.") }
+        if action.before == "keep" { return prune_result("The pass ends as planned.") }
         let days = std.num.parse_u64(action.before) ?? return bad
         if !(days is 0 | 1 | 7 | 30) || days > max { return bad }
         return prune_result(change_pass(mut db,book,action.after,actor,days)?)
@@ -105,9 +105,9 @@ priv fn guest_action(mut db: pg.Conn, rest: discord.Rest, cfg: Config, i: discor
     if days > max { return prune_result("Choose a stay of at most $max days.") }
     if actor == who || !guest_member(rest,cfg.room,who) { return prune_result("Pick another member of this Discord server.") }
     let pass = issue_pass(mut db,book,actor,who,days,reason,chat)?
-    if pass.is_empty() { return prune_result("A pass already exists or settings changed. Run /guest to check.") }
+    if pass.is_empty() { return prune_result("They already have a pass, or the settings changed. Run /guest to check.") }
     let download = if cfg.download.is_empty() { "" } else { "\nDownload the mod from <${cfg.download}>." }
-    let invite = "You’re a guest in ${cfg.brand} until <t:${pass[1]}:f>.$download\nRun /link in the server, then sign in at Wynncraft and choose your main account. Your own guild’s chat stays private."
-    if !direct_message(rest,who,"invite${pass[0]}",content(invite)) { return prune_result("I couldn’t send a DM. Forward this to <@$who>.\n\n$invite") }
+    let invite = "You're a guest in ${cfg.brand} until <t:${pass[1]}:f>.$download\nRun /link in the server, then sign in at Wynncraft and choose your main account. Your own guild's chat stays private."
+    if !direct_message(rest,who,"invite${pass[0]}",content(invite)) { return prune_result("I couldn't send a DM. Forward this to <@$who>.\n\n$invite") }
     prune_result("Invited <@$who> until <t:${pass[1]}:f>.")
 }

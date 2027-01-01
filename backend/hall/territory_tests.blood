@@ -165,7 +165,7 @@ test "FFA suggestions, atomic edits, buttons and context lookups honour guild ow
         let _ = db.simple_query("UPDATE territory_transitions SET discord_message_id='77',delivery_state='delivered',terminal_at=now()")?
         let menu = r#"{"name":"Territory details","target_id":"77"}"#
         let other = atlas_job(mut db,mut svc,menu,2,"32","80")? ?? fail NotFound {}
-        assert ffa_answer(mut db,svc.config,other)?.body.contains("Select a territory alert")
+        assert ffa_answer(mut db,svc.config,other)?.body.contains("isn't a territory alert")
         let posted = atlas_job(mut db,mut svc,menu,2,"0")? ?? fail NotFound {}
         let lookup = ffa_answer(mut db,svc.config,posted)?
         assert lookup.body.contains("Hill") && lookup.body.contains("FFA") && !lookup.body.contains(FFA_CODE)

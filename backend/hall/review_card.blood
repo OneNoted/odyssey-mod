@@ -64,7 +64,7 @@ priv fn review_card(a: GuildApplication, settings: std.json.Value, queue: bool, 
     } else {
         info = if a.profile is .Some(p) {
             let problem = player_problem(p)
-            if problem.is_empty() { "See the review thread for the player’s stats." } else { "⚠️ $problem" }
+            if problem.is_empty() { "See the review thread for the player's stats." } else { "⚠️ $problem" }
         } else { "Checking Wynncraft…" }
         parts.push(discord.Component.text(info))
     }
