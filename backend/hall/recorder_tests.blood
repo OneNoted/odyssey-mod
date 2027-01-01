@@ -113,11 +113,20 @@ test "Play the mod reports pays at once and Wynncraft's later number adds only t
             progress_roster(mut db,mut svc.hall,world_roster(at,n)?)?
             assert scalar(mut db,"SELECT sum(amount) FROM gain WHERE kind='world'")?==total
         }
+        svc.hall.limits.clear()
+        let _ = db.simple_query("UPDATE counter SET seen=now()")?
+        room_frame(mut db,mut svc,0,r#"{"type":"do","id":"uncounted","action":"finish","kind":"world"}"#)?
+        for (hours,n,high) in [(1u64,0i64,"343"),(23,342,"343"),(25,342,"342"),(26,0,"342"),(27,343,"343")] {
+            let at = scalar(mut db,"SELECT to_json(clock_timestamp()+interval '$hours hours')#>>'{}'")?
+            let _ = record_roster(mut db,svc.hall.book,world_roster(at,n)?)?
+            assert scalar(mut db,"SELECT high FROM counter WHERE kind='world' AND joined>1")?==high
+        }
+        assert scalar(mut db,"SELECT sum(amount) FROM gain WHERE kind='world'")?=="5"
         let _ = db.simple_query("UPDATE counter SET told=high-50,seen=now() WHERE joined>1")?
         for (id,kind) in [("cap","world"),("odd","guild_xp")] {
             room_frame(mut db,mut svc,0,"{\"type\":\"do\",\"id\":\"$id\",\"action\":\"finish\",\"kind\":\"$kind\"}")?
             assert v3_out(mut svc.hall.peers[0])?.find_index({ f => string(f,"reason")=="unavailable" }).is_some()
         }
-        assert scalar(mut db,"SELECT sum(amount) FROM gain WHERE kind='world'")?=="3"
+        assert scalar(mut db,"SELECT sum(amount) FROM gain WHERE kind='world'")?=="5"
     }
 }

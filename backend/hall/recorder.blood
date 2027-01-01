@@ -46,7 +46,8 @@ priv fn install_progression(mut db: pg.Conn, ns: str) needs { std.sys.Net, std.s
             person text, kind text NOT NULL, amount bigint NOT NULL CHECK(amount>0),
             since timestamptz NOT NULL, seen timestamptz NOT NULL CHECK(seen>since),
             UNIQUE(guild,account,home,joined,kind,seen));
-        ALTER TABLE $ns.gain ADD COLUMN IF NOT EXISTS covered bigint NOT NULL DEFAULT 0;
+        ALTER TABLE $ns.gain ADD COLUMN IF NOT EXISTS covered bigint NOT NULL DEFAULT 0,
+          ADD COLUMN IF NOT EXISTS reported boolean NOT NULL DEFAULT false;
         CREATE INDEX IF NOT EXISTS gain_time ON $ns.gain(guild,seen);
         """)?
 }
@@ -92,16 +93,20 @@ priv fn record_roster(mut db: pg.Conn, b: Book, roster: Roster, published: bool 
             SELECT $2,account,home,joined,key,value::bigint,$3::timestamptz,CASE WHEN $10::bool THEN value::bigint END
               FROM sample, jsonb_each_text(stats) ORDER BY account,key
             ON CONFLICT(guild,account,home,joined,kind) DO UPDATE
-              SET high=greatest(c.high,excluded.high), seen=excluded.seen, told=coalesce(excluded.told,c.told)
+              SET seen=excluded.seen, told=CASE WHEN $10::bool THEN greatest(c.told,excluded.told) ELSE c.told END,
+                high=CASE WHEN $10::bool AND c.high>c.told THEN greatest(c.told,excluded.told,least(c.high,greatest(c.told,excluded.told)+(
+                  SELECT count(*) FROM $ns.gain g WHERE g.guild=c.guild AND g.account=c.account AND g.home=c.home AND g.joined=c.joined
+                    AND g.kind=c.kind AND g.reported AND g.seen>excluded.seen-interval '1 day')))
+                  ELSE greatest(c.high,excluded.high) END
               WHERE c.seen<excluded.seen
             RETURNING new.*, old.high AS previous,
               CASE WHEN $10::bool THEN old.seen ELSE greatest(old.seen,$3::timestamptz-interval '10 seconds') END AS since
         )
-        INSERT INTO $ns.gain(guild,account,home,joined,person,kind,amount,since,seen,version,pending,for_cards,for_events,for_weekly,for_guild,covered)
+        INSERT INTO $ns.gain(guild,account,home,joined,person,kind,amount,since,seen,version,pending,for_cards,for_events,for_weekly,for_guild,reported,covered)
         SELECT guild,account,home,joined,discord_user_id,kind,high-previous,since,seen,
           CASE WHEN earn THEN (SELECT version FROM $ns.rules WHERE guild=$2
             AND starts<=($3::timestamptz AT TIME ZONE 'UTC')::date ORDER BY version DESC LIMIT 1) END,
-          earn AND discord_user_id IS NOT NULL,deal,participate AND (home!='$OUTSIDE' OR invited),weekly,shared,
+          earn AND discord_user_id IS NOT NULL,deal,participate AND (home!='$OUTSIDE' OR invited),weekly,shared,NOT $10::bool,
           CASE WHEN kind IN ('raid','war','world') AND discord_user_id IS NOT NULL THEN
             least(high-previous,coalesce((SELECT sum(units) FROM (
               SELECT max(g.amount-g.covered) AS units FROM $ns.gain g
