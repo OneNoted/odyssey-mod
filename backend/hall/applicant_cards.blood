@@ -7,7 +7,7 @@ priv fn application_color(a: GuildApplication) -> u32 {
 }
 
 priv fn application_card(parts: Vec<discord.Component>, accent: u32) -> str {
-    let list = discord.components([discord.Component.container(parts,.Some(accent))]) ?? return content("Please reopen your application.")
+    let list = discord.components([discord.Component.container(parts,.Some(accent))]) ?? return content("Open your application again.")
     "{\"flags\":32768,\"components\":$list}"
 }
 
@@ -30,9 +30,9 @@ priv fn applicant_prompt(a: GuildApplication, text: str, buttons: Vec<discord.Co
 priv fn application_progress(a: GuildApplication, guild: str, update: bool = false) -> discord.Reply {
     let status = match a.state {
         "submitted" => "Your application is with the reviewers.",
-        "queued" => "You’re in the queue. We’ll let you know when a spot opens.",
+        "queued" => "You're in the queue. We'll let you know when a spot opens.",
         "accepted" if a.route.prefix.is_empty() => a.route.welcome.clone(),
-        "accepted" => "You’re approved. An inviter will look for you in game.",
+        "accepted" => "You're approved. An inviter will look for you in game.",
         "invited" => "Your in-game invite has been sent.",
         "joined" => a.route.welcome.clone(),
         "withdrawn" => "You withdrew your application.",
@@ -103,6 +103,6 @@ priv fn application_modal(a: GuildApplication, mode: str) -> discord.Reply {
             fields.push(discord.Component.label(q.label,input,q.description ?? ""))
         }
     }
-    let components = discord.components(fields) ?? return applicant_note("We couldn’t open the form. Your answers are saved.")
+    let components = discord.components(fields) ?? return applicant_note("We couldn't open the form. Your answers are saved.")
     .Modal { custom_id: "odyssey_apply:$mode:${a.id}:${a.input_revision}", title: "${a.route.name} application", components }
 }

@@ -37,7 +37,7 @@ priv layer EventQueue(ns: str, guild: str, accent: u32): BotQueue needs { std.sy
         let plan = field(info,"details")
         let name = "${string(plan,"emoji")} ${string(info,"name")}"
         let invite = job.proof=="invite"
-        let body = if invite { "<t:${number(info,"start")}:F> – <t:${number(info,"end")}:t>" } else { "Starting now" }
+        let body = if invite { "<t:${number(info,"start")}:F> to <t:${number(info,"end")}:t>" } else { "Starting now" }
         if number(info,"goal")>0 {
             let mode = if field(info,"individual").as_bool() ?? false { "Each" } else { "Together" }
             body.push("\n**$mode**  ${number(info,"goal")} · ${activity_name(string(info,"kind"))}")

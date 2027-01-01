@@ -98,19 +98,19 @@ test "prune defers only owned commands and binds one answer to actor channel and
         assert command(mut db,mut svc,"prune")?.is_none() && command(mut db,mut svc,"","1",confirm)?.is_none()
         svc.config.features = [.Prune]
         for other in [Moderator { user: "2", channel: "80" }, Moderator { user: "1", channel: "81" }] {
-            assert finish_prune(mut db,rest,svc.config,other,confirm)?.contains("no longer")
+            assert finish_prune(mut db,rest,svc.config,other,confirm)?.contains("has expired")
         }
-        assert finish_prune(mut db,rest,svc.config,moderator(),"${confirm}x")?.contains("no longer")
+        assert finish_prune(mut db,rest,svc.config,moderator(),"${confirm}x")?.contains("has expired")
         assert finish_prune(mut db,rest,svc.config,moderator(),cancel)?.contains("Cancelled")
-        assert finish_prune(mut db,rest,svc.config,moderator(),confirm)?.contains("no longer")
+        assert finish_prune(mut db,rest,svc.config,moderator(),confirm)?.contains("has expired")
         let plan = PrunePlan { filters: PruneFilters {}, ids: ["110"] }
         let expired = prune_id(preview_prune(mut db,svc.config,moderator(),plan)?)?
         let _ = db.simple_query("UPDATE pg_temp.prune_previews SET expires=now()")?
-        assert finish_prune(mut db,rest,svc.config,moderator(),expired)?.contains("no longer")
+        assert finish_prune(mut db,rest,svc.config,moderator(),expired)?.contains("has expired")
         let fresh = prune_id(preview_prune(mut db,svc.config,moderator(),plan)?)?
         mod_guild("1","66560","45")
-        assert finish_prune(mut db,rest,svc.config,moderator(),fresh)?.contains("1 unconfirmed")
-        assert finish_prune(mut db,rest,svc.config,moderator(),fresh)?.contains("no longer")
+        assert finish_prune(mut db,rest,svc.config,moderator(),fresh)?.contains("1 may still be there")
+        assert finish_prune(mut db,rest,svc.config,moderator(),fresh)?.contains("has expired")
         for req in discord.Fake.requests() { assert req.method is .Get }
     }
 }
@@ -137,7 +137,7 @@ test "prune rechecks edits pins and access and only sends eligible IDs to bulk d
         mod_scope()
         discord.Fake.reply(204,"")
         let message = finish_prune(mut db,rest,svc.config,moderator(),control)?
-        assert message == "Cleared 3 · Skipped 2 · Already gone 1"
+        assert message == "Deleted 3 · Skipped 2 · Already gone 1"
         let calls = discord.Fake.requests()
         let .Json { data } = calls[11].body else { fail NotFound {} }
         assert calls[11].method is .Post && calls[11].url.ends_with("/bulk-delete")

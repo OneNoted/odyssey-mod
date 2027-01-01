@@ -131,7 +131,7 @@ priv fn dispatch(mut db: pg.Conn, mut svc: Service, bus: Bus, event: discord.Eve
             let message = string(field(value,"message"),"id")
             let roster = if i.custom_id.starts_with("odyssey_review:") { svc.hall.roster.clone() } else { Roster {} }
             if bus.applications.try_send(ApplicationJob { interaction: i.clone(), message, roster, permissions }).is_err() {
-                let _ = bus.responses.try_send(ResponseJob { interaction: i.clone(), body: content("Please try again in a moment.") })
+                let _ = bus.responses.try_send(ResponseJob { interaction: i.clone(), body: content("The bot is busy. Try again in a minute.") })
             }
             return
         }

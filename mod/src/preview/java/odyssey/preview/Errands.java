@@ -36,7 +36,7 @@ public final class Errands implements QuestsView.Source, Door {
         return new ReportView.Desk() {
             @Override public List<ReportView.File> files() { return List.of(new ReportView.File("latest.log", "Game log", "1.2 MB", Thing.SCROLL), new ReportView.File("crash.txt", "Crash report", "Today at 14:31", Thing.CAMP)); }
             @Override public boolean live() { return live; }
-            @Override public void send(String text, java.util.Set<String> names, Consumer<String> answer) { answer.accept(text.startsWith("No") ? "Couldn’t send it. Try again." : null); }
+            @Override public void send(String text, java.util.Set<String> names, Consumer<String> answer) { answer.accept(text.startsWith("No") ? "The report wasn't sent. Try again." : null); }
             @Override public void close() {}
         };
     }

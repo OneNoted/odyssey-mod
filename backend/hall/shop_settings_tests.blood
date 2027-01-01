@@ -16,7 +16,7 @@ test "A manager lists a hidden item, sets limits and reorders its section" {
         let save = string(form,"custom_id")
         let details = popup_text([("label","Dawn"),("price","90"),("style","#ffaa88 #ff7766")])
         assert press(mut db,mut svc,save,[],details)?.contains("Hidden")
-        assert press(mut db,mut svc,save,[],details)?.contains("Settings changed")
+        assert press(mut db,mut svc,save,[],details)?.contains("settings changed since")
         let id = scalar(mut db,"SELECT item FROM shop_item")?
         let b = svc.hall.book.clone()
         assert !progression_list(mut db,b,"11","/api/v3/shop","")?.contains("Dawn")
@@ -132,7 +132,7 @@ test "A signed shop form accepts only its own attachment and rechecks the settin
         let edit = signed(svc,"shopsave",first)
         assert press(mut db,mut svc,edit,[],popup_text([("label","Dawn"),("price","90")]))?.contains("12 × 12")
         let stale = finish_picture(mut db,mut svc,actor,mask,style)?
-        assert stale.body.contains("Settings changed")
+        assert stale.body.contains("settings changed since")
         assert scalar(mut db,"SELECT count(*) FROM shop_item")?=="1"
         assert scalar(mut db,"SELECT style=$1::jsonb AND label='Dawn' FROM shop_item",[style.clone()])?=="t"
         let show = signed(svc,"shopshow",first)

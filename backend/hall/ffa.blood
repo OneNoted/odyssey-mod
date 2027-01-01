@@ -92,9 +92,9 @@ priv fn ffa_list(atlas: Vec<Place>, page: u64) -> str {
 
 priv fn ffa_edit(mut db: pg.Conn, atlas: Vec<Place>, action: str, input: str, manager: bool) -> str
     needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
-    if !manager { return "You need Manage Server to change the FFA list." }
+    if !manager { return "You need the Manage Server permission to change the FFA list." }
     if !(action is "add" | "remove") { return "Use /ffa check to reopen this territory." }
-    let names = ffa_names(atlas,input) ?? return "Pick 1–25 known territories separated by commas. Nothing changed."
+    let names = ffa_names(atlas,input) ?? return "Nothing changed. Give 1 to 25 territory names, separated by commas."
     let add = action == "add"
     let sql = if add {
         "INSERT INTO territory_ffa SELECT jsonb_array_elements_text($1::jsonb) ON CONFLICT DO NOTHING RETURNING territory"
@@ -163,5 +163,5 @@ priv fn ffa_answer(mut db: pg.Conn, cfg: Config, job: ResponseJob) -> BotMessage
         if action == "check" { return ffa_detail(atlas,input,job.manager,job.attach,cfg.terrain) }
         return BotMessage { body: prune_result(ffa_edit(mut db,atlas,action,input,job.manager)?) }
     }
-    BotMessage { body: content("Select a territory alert or use /ffa check.") }
+    BotMessage { body: content("That message isn't a territory alert. Use /ffa check to look up a territory.") }
 }

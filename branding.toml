@@ -38,8 +38,8 @@ choose = "Choose your main account"
 linked = "Accounts linked"
 role = "You need a guild role in Discord to link."
 recipient = "For {name} on Discord"
-missing = "Discord name unavailable"
-private = "This link is only for you. Don’t share it."
+missing = "Your Discord name didn't load"
+private = "This link is only for you. Don't share it."
 
 [tracks.northbound]
 name = "Northbound"

@@ -41,7 +41,7 @@ test "old application buttons open the shared hub, with manager checks, original
         let saved = press(mut db,mut svc,id,[],data,"1","8")?
         assert saved.contains("Undo") && saved.contains("<@&45>")
         assert scalar(mut db,"SELECT document#>>'{staff_roles,voters,0}' FROM application_settings")? == "45"
-        assert press(mut db,mut svc,id,[],data,"1","8")?.contains("Settings changed")
+        assert press(mut db,mut svc,id,[],data,"1","8")?.contains("settings changed since")
         let history = signed(svc,"view","history")
         assert press(mut db,mut svc,history)?.contains("Staff roles updated")
         let undo = signed(svc,"undo")

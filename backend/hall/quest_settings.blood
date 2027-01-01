@@ -20,9 +20,9 @@ priv fn quest_hub(svc: Service,p: Panel,r: Rates,notice: str = "") -> discord.Re
         choices.push(discord.Choice { value: key.clone(), label: label.clone() })
     }
     choices.push(discord.Choice { value: "outside_raid", label: "Raids outside the guild" })
-    choices.push(discord.Choice { value: "mixed_raid", label: "Raids on both kinds of account" })
-    let guild = r.cards.get("together") ?? return applicant_note("Guild quests are unavailable.")
-    let parts: Vec<discord.Component> = [discord.Component.text("## Quests\n-# Changes start at midnight UTC. Existing quests keep their terms.")]
+    choices.push(discord.Choice { value: "mixed_raid", label: "Raids inside or outside the guild" })
+    let guild = r.cards.get("together") ?? return applicant_note("Guild quests aren't set up.")
+    let parts: Vec<discord.Component> = [discord.Component.text("## Quests\n-# Changes start at midnight UTC. Current quests stay as they are.")]
     if !notice.is_empty() { parts.push(discord.Component.text(notice)) }
     for (key,label,detail) in [("daily","Daily","$unit ${r.daily} each\n-# ${std.text.join(active," · ")}"),
         ("weekly","Weekly","$unit ${r.weekly}\n-# ${r.weekly_factor} × the daily goal or ${r.weekly_days} active days"),
@@ -51,7 +51,7 @@ priv fn quest_modal(p: Panel,r: Rates,key: str) -> discord.Reply {
         }
         let count = options.len()
         fields.push(discord.Component.label("Activities",discord.Component.select("active",.Checkboxes(options),"",1,count,[],.Some(true)),
-            "Weekly quests use these too. Players only get activities they know."))
+            "Weekly quests use these too. Players only get what they have done before."))
     } else if key=="weekly" {
         fields.push(quest_input("pay","Reward","${r.weekly}"))
         fields.push(quest_input("factor","Multiply the daily goal by","${r.weekly_factor}","Choose 1 to 100."))
@@ -116,7 +116,7 @@ priv fn change_quests(mut r: Rates,key: str,form: str) -> str {
         return ""
     }
     if !r.cards.contains(key) { return bad }
-    if !goal.is_empty() && (target==0 || target>1000000000000) { return "Use a positive whole number for the goal." }
+    if !goal.is_empty() && (target==0 || target>1000000000000) { return "The goal needs a whole number above 0." }
     let many = quest_value(fields,"many")
     let note = quest_value(fields,"note")
     if (!many.is_empty() && !safe_text(many,120)) || (!note.is_empty() && !safe_text(note,120)) { return bad }

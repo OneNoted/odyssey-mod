@@ -37,7 +37,7 @@ priv fn link_button(mut db: pg.Conn, svc: Service, cfg: Linking, person: str, el
 
 priv fn ask_unlink(mut svc: Service, person: str, deleting: bool = false) -> str
     needs { std.sys.Random, std.sys.Clock } fails { pg.Error } {
-    let cid = private_controls(svc.config,person) ?? return content("Linking is unavailable.")
+    let cid = private_controls(svc.config,person) ?? return content("Linking is turned off.")
     let token = random_token()?
     svc.confirmations.insert(person.clone(),Confirmation { digest: hash(token), expires: tick()+120000 })
     if deleting {
@@ -63,7 +63,7 @@ priv fn confirm_unlink(mut db: pg.Conn, mut svc: Service, person: str, kind: str
         let .Some(cfg) = svc.config.links else { return expired }
         let owned = rows(mut db,"SELECT minecraft_uuid FROM linked_accounts WHERE discord_user_id=$1",[person.clone()])?
         let deleted = forget(mut db,svc.hall.book.space,person,cfg.oauth.secret,svc.hall.roster) catch {
-            pg.Error.Server(e) if e.code=="40P01" => return content("Please try again in a moment."),
+            pg.Error.Server(e) if e.code=="40P01" => return content("The bot is busy. Try again in a minute."),
             e => fail e,
         }
         let _ = svc.confirmations.remove(person)

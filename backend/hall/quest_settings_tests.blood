@@ -20,7 +20,7 @@ test "A manager sets rewards, activities and goals once and existing quests keep
         let save = string(std.json.Value.parse(modal)?,"custom_id")
         let form = r#"[{"component":{"custom_id":"pay","value":"17"}},{"component":{"custom_id":"active","values":["raid"]}}]"#
         assert press(mut db,mut svc,save,[],form)?.contains("Saved")
-        assert press(mut db,mut svc,save,[],form)?.contains("Settings changed")
+        assert press(mut db,mut svc,save,[],form)?.contains("settings changed since")
         let activity = r#"[{"component":{"custom_id":"goal","value":"3"}},{"component":{"custom_id":"one","value":"One raid"}},{"component":{"custom_id":"many","value":"Finish {goal} raids"}}]"#
         let raid = signed(svc,"qsave","raid")
         assert press(mut db,mut svc,raid,[],activity)?.contains("Saved")

@@ -76,8 +76,8 @@ priv fn online(h: Hall, page: u64, brand: str) -> str {
 }
 
 priv fn online_reply(svc: Service, eligible: bool, raw: std.json.Value) -> str needs { std.sys.Clock } {
-    if !eligible { return content("A configured rank role is required.") }
-    if tick() >= svc.hall.roster.until { return content("Guild roster unavailable. Try again shortly.") }
+    if !eligible { return content("You need a guild role in Discord for this.") }
+    if tick() >= svc.hall.roster.until { return content("The guild's member list hasn't loaded. Try again in a minute.") }
     let page: u64 = 1
     for option in array(field(field(raw,"data"),"options")) {
         if string(option,"name") == "page" { page = number(option,"value") }

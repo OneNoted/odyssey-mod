@@ -43,18 +43,18 @@ priv fn save_settings(mut db: pg.Conn, mut svc: Service, p: Panel, i: discord.In
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { pg.Error } {
     let b = svc.hall.book.clone()
     let s = setting(key) ?? return screen(svc,p,"home")
-    if s.topic == "guests" && !owns(svc.config,.Guests) { return screen(svc,p,"home","Guest passes are unavailable.") }
-    if s.topic == "progression" && !owns(svc.config,.Progression) { return screen(svc,p,"home","Progression is unavailable.") }
-    if s.topic == "audit" && !owns(svc.config,.Audit) { return screen(svc,p,"home","Audit settings are unavailable.") }
-    if !can_edit(s,i,p.manager,b.doc) { return screen(svc,p,"home","Access changed. Nothing saved.") }
+    if s.topic == "guests" && !owns(svc.config,.Guests) { return screen(svc,p,"home","Guest passes are turned off.") }
+    if s.topic == "progression" && !owns(svc.config,.Progression) { return screen(svc,p,"home","Progression is turned off.") }
+    if s.topic == "audit" && !owns(svc.config,.Audit) { return screen(svc,p,"home","The audit log is turned off.") }
+    if !can_edit(s,i,p.manager,b.doc) { return screen(svc,p,"home","You can't change this anymore. Nothing was saved.") }
     let is_ping = s.kind is .Pings
     let topic = if is_ping && p.index < doc.pings.len() && doc.pings.len() >= b.doc.pings.len() { "ping" } else { s.topic.clone() }
-    if reserved_channel(svc.config,doc) { return screen(svc,p,topic,"Choose a channel separate from audit, territory and chat checks.") }
+    if reserved_channel(svc.config,doc) { return screen(svc,p,topic,"The audit log, the territory alerts or the chat check already use that channel. Pick another one.") }
     let app = s.kind is .Applications
-    if app && (!owns(svc.config,.Applications) || doc.applications.is_none()) { return screen(svc,p,"home","Applications are unavailable.") }
+    if app && (!owns(svc.config,.Applications) || doc.applications.is_none()) { return screen(svc,p,"home","Applications are turned off.") }
     if app && !allowed_grants(svc,p,doc) { return screen(svc,p,topic,"You can only pick roles below your own.") }
     let summary = if app { change.clone() } else { changed(b.doc,doc,key,p.index) }
-    if summary.is_empty() { return screen(svc,p,topic,"No change.") }
+    if summary.is_empty() { return screen(svc,p,topic,"Nothing changed.") }
     let issue = validate_field(s,doc.root,doc,svc.hall.directory,b.guild)
     if !is_ping && !doc.root.fields.contains(key) { issue = "" }
     if topic == "ping" && issue.is_empty() {
@@ -62,7 +62,7 @@ priv fn save_settings(mut db: pg.Conn, mut svc: Service, p: Panel, i: discord.In
         if !disabling { issue = validate_ping(svc.hall,doc,p.index) }
         let existing = if p.index < b.doc.pings.len() { values(b.doc.pings[p.index],"aliases") } else { [] }
         if issue.is_empty() && player_shortcut(svc.hall.roster,doc.pings[p.index],existing) is .Some(alias) {
-            issue = "@$alias is a home guild player’s Minecraft name. Pick another shortcut."
+            issue = "@$alias is a home guild player's Minecraft name. Pick another shortcut."
         }
     }
     if !issue.is_empty() {
@@ -97,7 +97,7 @@ priv fn save_settings(mut db: pg.Conn, mut svc: Service, p: Panel, i: discord.In
         if app { import_applications(mut db,mut latest)? }
         next.revision = latest.revision
         apply_book(mut svc,move latest)
-        return screen(svc,next,"home","Another edit landed first. Review the current settings.")
+        return screen(svc,next,"home","Someone else saved first. Check the settings and try again.")
     }
     let updated = b.clone()
     updated.doc = doc.clone()
@@ -133,7 +133,7 @@ priv fn undo_latest(mut db: pg.Conn, mut svc: Service, p: Panel, i: discord.Inte
     let latest = rows(mut db,"""
         SELECT key,was FROM $ns.history WHERE guild=$1 AND rev=$2::bigint AND changed > now()-interval '15 minutes'
         """,[b.guild.clone(),"${p.revision}"])?
-    if latest.is_empty() { return screen(svc,p,"history","Undo expired after 15 minutes.") }
+    if latest.is_empty() { return screen(svc,p,"history","You can only undo within 15 minutes.") }
     let path = latest[0][0].split("/")
     if path.len() != 2 { fail .Codec("history key") }
     let panel = p.clone()
@@ -152,5 +152,5 @@ priv fn undo_latest(mut db: pg.Conn, mut svc: Service, p: Panel, i: discord.Inte
             }
         }
     }
-    save_settings(mut db,mut svc,panel,i,previous,path[0],false,"Restored previous application settings.")?
+    save_settings(mut db,mut svc,panel,i,previous,path[0],false,"Restored the previous application settings.")?
 }

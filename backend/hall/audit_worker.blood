@@ -184,7 +184,7 @@ priv fn audit_pass(mut db: pg.Conn, mut state: AuditState, mut journal: AuditLog
                 if q.inbox.len() > 0 { arm_audit(q.store,0) }
             }
             if q.reduced.swap(false,.AcqRel) {
-                audit_gap(mut db,journal,at,"Discord refused audit intents. Guild chat is connected with reduced coverage.")?
+                audit_gap(mut db,journal,at,"Discord didn't allow the bot to see members and messages, so this log has gaps. Guild chat still works.")?
                 changed = true
             }
             if now >= state.settle {

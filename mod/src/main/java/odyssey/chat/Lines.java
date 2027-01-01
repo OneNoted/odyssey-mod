@@ -109,13 +109,13 @@ public final class Lines {
         if (request == null || request instanceof Wire.Observed || request instanceof Wire.Action action && action.report()) return null;
         return switch (reason) {
             case "too_long" -> "That message is too long.";
-            case "unavailable", "unknown_message" -> "That’s no longer available.";
-            case "not_owned" -> "You don’t own that look.";
+            case "unavailable", "unknown_message" -> "That isn't available anymore.";
+            case "not_owned" -> "You don't own that look.";
             case "already_owned" -> "You already own that look.";
-            case "no_access" -> "No access right now.";
-            case "slow_down" -> "Wait a moment.";
+            case "no_access" -> "You don't have access to this chat.";
+            case "slow_down" -> "You're sending too fast. Wait a few seconds.";
             case "too_expensive" -> "Too expensive.";
-            case null, default -> request instanceof Wire.Say ? "Couldn’t send your message." : "Couldn’t do that.";
+            case null, default -> request instanceof Wire.Say ? "Your message wasn't sent." : "That didn't work. Try again.";
         };
     }
 

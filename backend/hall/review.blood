@@ -82,7 +82,7 @@ priv fn review_control(mut db: pg.Conn, job: ApplicationJob, roles: Vec<str>, tr
     if op == "override" && i.kind == 3 { return manager_dialog(mut db,a,actor,cycle,op,options)? }
     let choice = if op == "override" { input.choice.clone() ?? "" } else { op.clone() }
     if !options.contains(choice) { return retry_review(i,REVIEW_CHANGED) }
-    let rule = decision_rule(settings,a,choice) ?? return retry_review(i,"Check this rule in /settings.")
+    let rule = decision_rule(settings,a,choice) ?? return retry_review(i,"This rule isn't set up right. Check it in /settings.")
     let gate = review_gate(a,choice,rule)
     let need = gate_text(gate)
     if op != "override" && !need.is_empty() { return retry_review(i,"${decision_name(choice)} needs $need.") }

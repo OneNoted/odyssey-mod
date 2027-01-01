@@ -340,7 +340,7 @@ public final class SidebarView implements Ui.View {
     private void answer(Node root, Box field, int room) {
         List<String> lines = new ArrayList<>(sum.lines());
         int many = lines.size();
-        if (ui.typing()) lines.add(copied ? "Copied" : "Enter copies it");
+        if (ui.typing()) lines.add(copied ? "Copied" : "Press Enter to copy");
         int w = Math.max(field.w(), Math.min(room, lines.stream().mapToInt(line -> ui.type().width(line, false)).max().orElse(0) + 16)), pad = w < 80 ? 4 : 8;
         List<List<String>> parts = lines.stream().map(line -> wrap(line, w - 2 * pad)).toList();
         int h = parts.stream().mapToInt(List::size).sum() * 11 + 11;

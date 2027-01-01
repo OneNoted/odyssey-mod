@@ -107,7 +107,7 @@ test "rank checks use the author, recheck role changes at delivery and never tre
         amend(mut h.directory,svc.config.room,"GUILD_ROLE_DELETE",std.json.Value.parse(r#"{"guild_id":"60","role_id":"43"}"#)?)
         let post = pending_post(mut db,h)?
         assert post.message.allowed_roles.is_empty() && post.message.text == "help @def"
-        assert validate_ping(h,h.book.doc,0).contains("role is unavailable")
+        assert validate_ping(h,h.book.doc,0).contains("role no longer exists")
     }
 }
 

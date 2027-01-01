@@ -261,7 +261,7 @@ public final class Chat {
 
     static int reply(String id, String text) {
         if (Lines.reply(id) != null && send(text, id)) return 1;
-        Note.TROUBLE.say("Couldn’t send this reply.");
+        Note.TROUBLE.say("Your reply wasn't sent.");
         return 0;
     }
 
@@ -299,7 +299,7 @@ public final class Chat {
         ChatBar.update(frame);
         if (!delivery.drafts().isEmpty()) {
             delivery.drafts().forEach(ChatBar::refused);
-            Note.TROUBLE.say("Couldn’t confirm delivery. Your text is saved.");
+            Note.TROUBLE.say("Your message may not have arrived. Your text is saved.");
         }
         if (frame instanceof Model.Access) Reports.offer();
         if (frame instanceof Model.Access access && Lines.discord(access) != null) Note.LINK.say("Run /link in Discord.", "Open Discord", LINK);

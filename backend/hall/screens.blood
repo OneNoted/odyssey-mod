@@ -122,7 +122,7 @@ priv fn ping_list(mut rows: Vec<discord.Component>, h: Hall, p: Panel) {
         rows.push(discord.Component.row([discord.Component.select(panel_id(p,"choose"),.Strings(options),"Edit a ping")]))
     }
     if list.len() < s.max {
-        rows.push(discord.Component.text("-# ${s.help} New pings start off."))
+        rows.push(discord.Component.text("-# ${s.help} New pings start turned off."))
         rows.push(discord.Component.row([discord.Component.select(panel_id(p,"add"),.Roles,"Add a ping for a role")]))
     }
 }
@@ -175,8 +175,8 @@ priv fn screen(svc: Service, p: Panel, topic: str, notice: str = "", undo: bool 
     }
     let rows: Vec<discord.Component> = [discord.Component.text(heading)]
     if p.manager && (topic == "home" || topic == "channels") {
-        if svc.live.bridge.delay > 0 { rows.push(discord.Component.text("⚠ Bridge webhook unavailable. Posts to Discord are queued.")) }
-        if svc.live.economy.delay > 0 { rows.push(discord.Component.text("⚠ Guild event webhook unavailable. Events are queued.")) }
+        if svc.live.bridge.delay > 0 { rows.push(discord.Component.text("⚠ Discord isn't taking chat messages right now. They are kept and sent later.")) }
+        if svc.live.economy.delay > 0 { rows.push(discord.Component.text("⚠ Discord isn't taking guild events right now. They are kept and sent later.")) }
     }
     if topic == "audit" { rows.push(discord.Component.text(audit_access(svc))) }
     if !notice.is_empty() {
@@ -201,7 +201,7 @@ priv fn screen(svc: Service, p: Panel, topic: str, notice: str = "", undo: bool 
         let ping = doc.pings[p.index]
         let line = "**${one(ping,"name")}**  ·  `@${std.text.join(values(ping,"aliases")," @")}`\n-# Pause  ·  ${one(ping,"person")}s per person  ·  ${one(ping,"pause")}s per role"
         if player_shortcut(h.roster,ping) is .Some(alias) {
-            line.push("\n⚠ @$alias also matches a home guild player. The shortcut takes priority.")
+            line.push("\n⚠ @$alias is also a home guild player's name. Typing it pings the role.")
         }
         let issue = validate_ping(h,doc,p.index)
         if !issue.is_empty() { line.push("\n⚠ $issue") }

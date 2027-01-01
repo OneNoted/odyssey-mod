@@ -151,7 +151,7 @@ priv fn preview_prune(mut db: pg.Conn, cfg: Config, scope: Moderator, plan: Prun
         ON CONFLICT(guild,actor) DO UPDATE SET channel=excluded.channel,confirm=excluded.confirm,cancel=excluded.cancel,
         expires=excluded.expires,plan=excluded.plan RETURNING actor
         """,[guild.clone(),scope.user.clone(),scope.channel.clone(),hash(yes),hash(no),std.json.encode(plan)])?
-    if saved.is_empty() { return content("Too many pending previews. Try again shortly.") }
+    if saved.is_empty() { return content("Too many people are using /prune. Try again in a minute.") }
     let f = plan.filters
     let text = "**$count messages** in <#${scope.channel}>\n${if f.oldest { "Oldest" } else { "Newest" }} first · Pins ${if f.pins { "included" } else { "excluded" }}"
     if f.start != 0 { text.push("\nFrom <t:${f.start/1000000000}:f>") }

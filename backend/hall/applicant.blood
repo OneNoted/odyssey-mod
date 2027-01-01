@@ -19,7 +19,7 @@ priv fn save_pick(mut db: pg.Conn, a: GuildApplication, i: discord.Interaction, 
                 if !accepts(q,answer) { return applicant_note("Choose an option from the list.") }
                 answers.insert(q.key.clone(),answer.clone())
             } else if !q.required { let _ = answers.remove(q.key) }
-            else { return applicant_note("Please choose an option.") }
+            else { return applicant_note("Choose an option.") }
             picks.insert(q.key.clone(),i.id.text())
             let _ = check_answers(a.form,mut answers)
             save_choices(mut db,a,answers,picks)?
@@ -70,7 +70,7 @@ priv fn save_popup(mut db: pg.Conn, a: GuildApplication, i: discord.Interaction,
                 if stale || !visible(q,answers) { continue }
                 return applicant_note(FORM_CHANGED)
             }
-            let answer = read_field(q,input) ?? return applicant_note("Please check “${q.label}”.")
+            let answer = read_field(q,input) ?? return applicant_note("Check your answer to \"${q.label}\".")
             if answer is .Some(v) {
                 answers.insert(q.key.clone(),v.clone())
             } else { let _ = answers.remove(q.key) }

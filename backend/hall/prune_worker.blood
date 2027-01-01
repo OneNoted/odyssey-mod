@@ -13,10 +13,10 @@ priv fn prune_command(mut db: pg.Conn, rest: discord.Rest, config: Config, i: di
     cfg.room.channel = one(book.doc.root,"bridge")
     cfg.eco = one(book.doc.root,"eco")
     if i.kind == 3 { return prune_result(finish_prune(mut db,rest,cfg,scope,i.custom_id)?) }
-    let options = command_options(i) ?? return prune_result("Check the command options.")
+    let options = command_options(i) ?? return prune_result("One of the options isn't valid.")
     if i.name == "prune-access" { return prune_result(prune_access(mut db,rest,cfg,scope,options)?) }
-    let filters = prune_filters(options) ?? return prune_result("Choose a count or date range. Oldest first needs a start date. Use either a Discord user or a bridge player.")
-    if !can_prune(mut db,rest,cfg,scope)? { return prune_result("Check your prune access and the bot’s channel permissions.") }
+    let filters = prune_filters(options) ?? return prune_result("Give a count or a date range. Oldest first needs a start time. Pick a Discord user or a Minecraft player, not both.")
+    if !can_prune(mut db,rest,cfg,scope)? { return prune_result("You can't prune here, or the bot lacks permissions in this channel.") }
     let plan = scan_prune(mut db,rest,cfg,scope,filters)?
     preview_prune(mut db,cfg,scope,plan)?
 }

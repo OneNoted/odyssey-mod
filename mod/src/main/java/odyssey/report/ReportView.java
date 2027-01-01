@@ -65,7 +65,7 @@ public final class ReportView implements Ui.View {
             Node.row(parts.thing(Thing.BUG, 2, 1), Node.text(title(), Theme.TEXT).scale(2)).gap(8).center(),
             parts.area("words", "What went wrong?", wide, ROWS, words),
             files.isEmpty() ? null : Kit.pane(card),
-            Node.row(trouble.isEmpty() ? Node.text(files.isEmpty() ? "" : "Chat is left out.", t.quiet) : Node.text(trouble, Theme.DANGER), Node.space(), send).center().gap(6).fill()).gap(9).width(wide);
+            Node.row(trouble.isEmpty() ? Node.text(files.isEmpty() ? "" : "Chat is removed from the log.", t.quiet) : Node.text(trouble, Theme.DANGER), Node.space(), send).center().gap(6).fill()).gap(9).width(wide);
         return parts.page(null, Node.row(Node.space(), body, Node.space()).fill().scroll().rail(-9).grow(1), null);
     }
 

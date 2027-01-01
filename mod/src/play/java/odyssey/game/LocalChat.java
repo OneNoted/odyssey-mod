@@ -145,7 +145,7 @@ public final class LocalChat {
         Note.EVENT.say("Boat race is cancelled: The server is down, so we try again tomorrow at the same time with everybody who signed up.");
         Note.GUEST.say("Your visit ends tomorrow.");
         Note.LINK.say("Run /link in Discord.", "Open Discord", Chat.LINK);
-        Note.TROUBLE.say("Couldn’t confirm delivery. Your text is saved.");
+        Note.TROUBLE.say("Your message may not have arrived. Your text is saved.");
     }
 
     public static void system(String text) { Minecraft.getInstance().getConnection().handleSystemChat(new ClientboundSystemChatPacket(Component.literal(text), false)); }

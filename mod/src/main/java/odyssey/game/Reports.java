@@ -99,9 +99,9 @@ final class Reports implements ReportView.Desk {
             return files;
         }, code -> answer.accept(switch (code) {
             case "" -> null;
-            case "rate_limited" -> "You’ve sent a few already. Try again in an hour.";
-            case "reports_off" -> "Nobody has set up bug reports yet.";
-            default -> "Couldn’t send it. Try again.";
+            case "rate_limited" -> "You can send 5 reports an hour. Try again later.";
+            case "reports_off" -> "Bug reports aren't set up yet.";
+            default -> "The report wasn't sent. Try again.";
         }));
     }
 

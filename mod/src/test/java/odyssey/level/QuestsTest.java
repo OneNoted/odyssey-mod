@@ -2,6 +2,7 @@ package odyssey.level;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.time.ZonedDateTime;
@@ -100,9 +101,9 @@ final class QuestsTest {
         stage.press("Boat race").press("Join");
         assertEquals(List.of("join e9"), all.asked);
         all.answer.accept("unavailable");
-        assertTrue(texts(2).contains("Not available now"), texts(2).toString());
+        assertTrue(texts(2).contains("Not available anymore"), texts(2).toString());
         all.answer.accept(null);
-        assertFalse(texts(3).contains("Not available now"));
+        assertFalse(texts(3).contains("Not available anymore"));
         all.events = new Lists.Events(List.of(Errands.race(true)));
         assertTrue(texts(4).contains("You're in"), texts(4).toString());
     }
@@ -116,9 +117,16 @@ final class QuestsTest {
         stage.press("Finish 3 world events").press("Swap");
         assertEquals(List.of("swap d4"), all.asked);
         all.answer.accept("swap_already_used");
-        assertTrue(texts(2).contains("Swap already used"), texts(2).toString());
+        assertTrue(texts(2).contains("One swap a day"), texts(2).toString());
         all.standing(odyssey.net.Standing.UNREACHABLE, "As of 14:05");
         assertFalse(texts(3).contains("Swap"), "nothing to ask without a connection");
+    }
+
+    @Test
+    void everyRefusalSaysWhy() {
+        for (String code : List.of("unavailable", "slow_down", "not_owned", "already_owned", "offer_changed", "too_expensive", "no_access", "swap_already_used", "already_started", "quest_ended", "quest_unavailable", "no_other_activity"))
+            assertNotEquals("That didn't work", odyssey.net.Asks.reason(code), code);
+        assertEquals("That didn't work", odyssey.net.Asks.reason("future_code"));
     }
 
     private float at(float now, String text) { return labels(now, false).stream().filter(label -> label.text().equals(text)).findFirst().orElseThrow(() -> new AssertionError(text)).y(); }

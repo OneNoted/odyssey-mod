@@ -45,7 +45,7 @@ public final class Channel {
         return Brand.NAME + switch (status) {
             case MEMBER -> "";
             case OFFLINE -> " · Offline";
-            case DENIED -> " · No access right now";
+            case DENIED -> " · No access";
             case ENDED -> " · Guest pass ended";
             case GUEST -> {
                 if (until == null) yield " · Guest";

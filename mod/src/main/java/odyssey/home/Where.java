@@ -19,8 +19,8 @@ public record Where(String title, String more) {
             case OUTDATED -> new Where("Update needed", "");
             case NOT_LINKED -> new Where("Link your account", "Run /link in Discord");
             case NOT_INVITED -> now.ended() != null ? new Where("", now.ended())
-                : now.data().access() != null && now.data().access().person() == null ? new Where("No access right now", "")
-                : new Where("You need an invitation", "Ask a member");
+                : now.data().access() != null && now.data().access().person() == null ? new Where("You don't have access", "")
+                : new Where("You need an invitation", "Ask a member for one");
             case CONNECTED -> new Where("Connected", "");
         };
     }

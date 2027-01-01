@@ -81,7 +81,7 @@ priv fn staff_reminders(mut db: pg.Conn, rest: discord.Rest, world: ApplicationW
         } else { .None }
         let covered = (handoff is .Some(n) && n.wait<=a.now.saturating_sub(a.decided)) || row[3]=="t"
         notices.push(handoff)
-        notices.push(reminder(a,settings,"accepted_not_joined",row[0],"`$name` hasn’t joined **${a.route.name}** yet."))
+        notices.push(reminder(a,settings,"accepted_not_joined",row[0],"`$name` hasn't joined **${a.route.name}** yet."))
         notices.push(reminder(a,settings,"accepted_online",row[1],"$invite$online",covered))
     }
     for n in notices {

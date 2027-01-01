@@ -25,14 +25,14 @@ public final class ChatBar {
     static int toggle() {
         if (!CHANNEL.selected()) {
             if (Chat.reading()) {
-                Note.SYSTEM.say("Just use /g here.");
+                Note.SYSTEM.say("Use /g to write here.");
                 return 0;
             }
             probing = true;
             try { new ChatScreen("", false).handleChatInput("", false); }
             finally { probing = false; }
             if (!wrapped || Chat.connection() == null) {
-                Note.TROUBLE.say(Brand.NAME + " chat is unavailable here.");
+                Note.TROUBLE.say(Brand.NAME + " chat doesn't work here.");
                 return 0;
             }
         }

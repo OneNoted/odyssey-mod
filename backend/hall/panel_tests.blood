@@ -75,7 +75,7 @@ test "role panel posts once and accepts only buttons from the verified message" 
         let job = interaction(mut db,mut svc,i,std.json.Value.parse(raw)?)? ?? fail NotFound {}
         assert job.reply is .Some(.Defer { ephemeral: true })
         job.source = "102"
-        assert panel_click(mut db,rest,svc.config,job)?.contains("published")
+        assert panel_click(mut db,rest,svc.config,job)?.contains("panel is old")
         assert discord.Fake.requests().len() == 9
         job.source = "101"
         panel_live()
@@ -134,7 +134,7 @@ test "foreign panel authors receive no role job and a disabled panel leaves the 
         let i = discord.parse_interaction(raw,std.sys.Clock.now())?
         let value = std.json.Value.parse(raw)?
         let refused = interaction(mut db,mut svc,i,value)? ?? fail NotFound {}
-        assert refused.feature.is_none() && refused.body.contains("published")
+        assert refused.feature.is_none() && refused.body.contains("panel is old")
         svc.config.features.clear()
         assert interaction(mut db,mut svc,i,value)?.is_none()
     }

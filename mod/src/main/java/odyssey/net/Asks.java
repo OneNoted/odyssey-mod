@@ -19,9 +19,17 @@ public interface Asks {
         return switch (refusal) {
             case OFFLINE -> "Not connected";
             case "too_expensive" -> "Too expensive";
-            case "unavailable" -> "Not available now";
-            case "" -> "That was refused";
-            default -> Character.toUpperCase(refusal.charAt(0)) + refusal.substring(1).replace('_', ' ');
+            case "unavailable" -> "Not available anymore";
+            case "not_owned" -> "You don't own it";
+            case "already_owned" -> "You already own it";
+            case "offer_changed" -> "The price changed";
+            case "no_access" -> "You don't have access";
+            case "swap_already_used" -> "One swap a day";
+            case "already_started" -> "You already started it";
+            case "quest_ended", "quest_unavailable" -> "This quest is over";
+            case "no_other_activity" -> "Nothing to swap it for";
+            case "slow_down" -> "Wait a few seconds";
+            default -> "That didn't work";
         };
     }
 

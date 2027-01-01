@@ -32,11 +32,11 @@ public final class Settings {
 
     public static final Setting<Boolean> BRIDGE = toggle("chat.bridge", "Chat", "Guild chat", true);
     public static final Setting<Boolean> VISIBLE = toggle("chat.visible", "Chat", "Show messages", true);
-    public static final Setting<Boolean> EVENTS = toggle("chat.events", "Chat", "Guild events", true).help("Pass guild notices to the bridge");
+    public static final Setting<Boolean> EVENTS = toggle("chat.events", "Chat", "Guild events", true).help("Your game posts joins, ranks and bank use to Discord");
     public static final Setting<Boolean> COMPLETE = toggle("chat.complete", "Chat", "Suggestions", true);
     public static final Setting<Boolean> PICTURES = toggle("chat.pictures", "Chat", "Pictures", true);
     public static final Setting<Boolean> EMOJI = toggle("chat.emoji", "Chat", "Emoji", true);
-    public static final Setting<Boolean> ITEMS = toggle("chat.items", "Chat", "Item pictures", true).help("Share item details when the guild asks");
+    public static final Setting<Boolean> ITEMS = toggle("chat.items", "Chat", "Item pictures", true).help("Your game draws shared items for Discord");
     public static final Setting<Boolean> CHANNEL_SOUND = toggle("chat.sound", "Chat", "Channel sound", true);
     public static final Setting<Boolean> NAME_PING = toggle("ping.name", "Pings", "My name", true)
         .lock(() -> installed.test("wynntils") ? "Wynntils already plays a sound" : null, false);
@@ -56,7 +56,7 @@ public final class Settings {
     public static final Setting<String> SIDE = choice("items.side", "Items", "Side", "Right", "Left");
     public static final Setting<Integer> COLUMNS = range("items.columns", "Items", "Most columns", 12, 3, 12, 1, "");
     public static final Setting<Integer> ROWS = range("items.rows", "Items", "Most rows", 100, 5, 100, 5, "");
-    public static final Setting<Boolean> LIGHT = toggle("items.light", "Items", "Light up matches", true);
+    public static final Setting<Boolean> LIGHT = toggle("items.light", "Items", "Highlight matches", true);
     public static final Setting<Boolean> SHOP = toggle("shop.on", "Looks", "Shop", true);
     public static final Setting<Boolean> HEADS = toggle("look.heads", "Looks", "Player heads", true);
     public static final Setting<Boolean> MAP = toggle("map.on", "World", "World map", true);
