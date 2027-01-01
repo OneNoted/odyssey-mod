@@ -96,7 +96,8 @@ public final class Preview {
             stage.hud(true);
             stage.point(60, 40);
         }, 1)),
-        Map.entry("hud-quest", new Scene(stage -> stage.pinned(Errands.raids(1, "open")), 1)),
+        Map.entry("hud-quest", new Scene(stage -> stage.pinned(new Errands().quests(Errands.raids(1, "open"))), 1)),
+        Map.entry("hud-quests", new Scene(stage -> stage.pinned(new Errands().quests(Errands.cave(0, "open")), Errands.day()), 1)),
         Map.entry("things", new Scene(stage -> stage.ui.open(new ThingsView(), 0), 1)),
         Map.entry("marks", new Scene(stage -> stage.ui.open(new MarksView(), 0), 1)),
         Map.entry("map", new Scene(stage -> stage.map(0, 0, -99), 1)),
@@ -200,14 +201,16 @@ public final class Preview {
             frame(0);
         }
 
-        void pinned(Model.Quest quest) {
+        void pinned(Errands... updates) {
             Model.Me was = Model.current().me();
             Hud hud = hud(false);
-            Model.accept(new Model.Me(null, null, null, null, null, null, null, null, List.of(quest), null));
-            Tracked.keep(quest.id());
-            hud.tick(new Around());
+            Tracked.all(true);
+            for (Errands update : updates) {
+                Model.accept(update.now().data().me());
+                hud.tick(new Around());
+            }
             new Hud(null);
-            Tracked.keep(null);
+            Tracked.all(false);
             Model.accept(was == null ? new Model.Me(null, null, null, null, null, null, null, null, null, null) : was);
         }
 

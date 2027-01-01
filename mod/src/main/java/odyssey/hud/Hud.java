@@ -17,6 +17,7 @@ public final class Hud {
     private List<Box> covered = List.of(), dark = List.of();
     private Over over = Over.WORLD;
     private boolean changed, touched, read, unsaved, chose;
+    private Boolean pendingPin;
     private final History.State start;
     private String back = Settings.HUD_BACK.get();
 
@@ -27,6 +28,7 @@ public final class Hud {
         if (keeper != null) keeper.read(start, loaded::set);
         Goals.listen(this::save);
         Tracked.listen(this::pin);
+        Tracked.shown(false);
     }
 
     private static Layout first(boolean war) {
@@ -52,10 +54,10 @@ public final class Hud {
         List<Goals.Goal> mine = Goals.all();
         Goals.load(saved.goals());
         for (Goals.Goal goal : mine) if (!Goals.has(goal.name())) Goals.toggle(goal);
-        boolean pinned = !Tracked.kept().isEmpty();
-        if (!pinned) Tracked.load(saved.quest());
-        changed = read = true;
-        if (pinned) pin(true);
+        read = true;
+        if (pendingPin == null) Tracked.load(saved.quests());
+        else pin(pendingPin);
+        layoutChanged();
         if (unsaved) save();
     }
 
@@ -66,7 +68,6 @@ public final class Hud {
 
     public void tick(Around now) {
         load();
-        Tracked.shown(layout().get(Pinned.CODE).shown());
         changed |= !back.equals(back = Settings.HUD_BACK.get());
         for (Element element : elements) if (layout().get(element.code).shown() || editing()) changed |= element.look(now);
     }
@@ -108,25 +109,33 @@ public final class Hud {
     public Layout layout() { return history.now().layout(); }
     boolean can(int way) { return history.can(way); }
 
-    void set(Layout next) {
-        history.add(history.now().with(next));
+    private void layoutChanged() {
+        Tracked.shown(layout().get(Pinned.CODE).shown());
         changed = true;
     }
 
+    void set(Layout next) {
+        history.add(history.now().with(next));
+        layoutChanged();
+    }
+
     private void pin(boolean on) {
-        if (keeper != null && !read) return;
+        if (keeper != null && !read) {
+            pendingPin = on;
+            return;
+        }
+        pendingPin = null;
         Place place = layout().get(Pinned.CODE);
         if (place.shown() != on) set(layout().with(Pinned.CODE, place.shown(on)));
-        Tracked.shown(on);
         save();
     }
 
-    void step(int way) { changed |= history.step(way); }
+    void step(int way) { if (history.step(way)) layoutChanged(); }
 
     public void slot(int slot) {
         chose = true;
         history.slot(Math.clamp(slot, 0, SLOTS - 1));
-        changed = true;
+        layoutChanged();
         save();
     }
 

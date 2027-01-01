@@ -111,8 +111,10 @@ public final class QuestsView implements Ui.View {
             .with(facts(null, Node.text(Quests.count(quest.days(), quest.all()), t.soft), Kit.thin(ui.wide() >= 560 ? 80 : 44, quest.days() / (double) quest.all(), false), null, null)).gap(GAP).pad(EDGE, 0).center().fill());
         Node keys = Node.row(Node.stack().width(ICON)).gap(GAP).center().pad(EDGE, 0).height(19).fill();
         if (quest.state() == Quest.State.OPEN) {
-            boolean kept = Tracked.id().equals(quest.id());
-            keys.with(parts.button(kept ? "Hide from HUD" : "Show on HUD", null, Parts.Kind.PLAIN, () -> Tracked.keep(kept ? null : quest.id())), quest.swaps() && now.live() ? parts.button("Swap", null, Parts.Kind.PLAIN, () -> source.swap(quest.id(), this::told)) : null);
+            if (Tracked.all()) keys.with(parts.button("Hide all from HUD", null, Parts.Kind.PLAIN, () -> Tracked.all(false)));
+            else keys.with(parts.button(Tracked.has(quest.id()) ? "Hide from HUD" : "Show on HUD", null, Parts.Kind.PLAIN, () -> Tracked.toggle(quest.id())),
+                parts.button("Show all", null, Parts.Kind.PLAIN, () -> Tracked.all(true)));
+            if (quest.swaps() && now.live()) keys.with(parts.button("Swap", null, Parts.Kind.PLAIN, () -> source.swap(quest.id(), this::told)));
         }
         if (quest.goal() > 0 && !quest.note().isEmpty()) keys.with(Node.text(quest.note(), t.quiet));
         if (!trouble.isEmpty() && quest.id().equals(pick)) keys.with(Node.text(trouble, Theme.BAD));

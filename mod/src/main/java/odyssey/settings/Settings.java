@@ -47,6 +47,7 @@ public final class Settings {
     public static final Setting<Boolean> HUD = toggle("hud.on", "HUD", "HUD", true);
     public static final Setting<String> HUD_REACH = choice("hud.reach", "HUD", "Compass reach", "Any", "5 km", "1 km");
     public static final Setting<Boolean> HUD_DONE = toggle("hud.done", "HUD", "Finished materials", true);
+    public static final Setting<Boolean> HUD_QUESTS = toggle("hud.quests", "HUD", "All quests", false);
     public static final Setting<Boolean> HUD_COORDINATES = toggle("hud.coordinates", "HUD", "Coordinates", true);
     public static final Setting<String> HUD_BACK = choice("hud.back", "HUD", "Background", "None", "Light", "Dark");
     public static final Setting<String> HUD_NOTICES = choice("hud.notices", "HUD", "Notices stay", "5 seconds", "3 seconds", "10 seconds");

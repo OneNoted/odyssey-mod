@@ -36,6 +36,7 @@ final class GoldenTest {
         "hud,2,true",
         "hud-arrange,2,false",
         "hud-quest,2,true",
+        "hud-quests,2,true",
         "home,2,false",
         "home-big,1,true",
         "home-person,2,true",

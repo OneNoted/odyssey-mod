@@ -1,93 +1,94 @@
 package odyssey.hud;
 
+import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.List;
 import odyssey.level.Quests;
 import odyssey.net.Model;
+import odyssey.settings.Settings;
 import odyssey.ui.Icon;
+import odyssey.ui.Kit;
 import odyssey.ui.Motion;
 import odyssey.ui.Paint;
-import odyssey.ui.Kit;
 import odyssey.ui.Theme;
 import odyssey.ui.Thing;
 import odyssey.ui.Type;
 
 final class Pinned extends Element {
-    private record Row(Thing thing, String text, long done, long goal, boolean over) {
+    private record Row(String id, Thing thing, String text, long done, long goal, double until) {
         double share() { return Math.min(1, done / (double) goal); }
+        boolean over() { return until > 0; }
+        String count() { return Quests.count(done, goal); }
     }
 
     static final int CODE = 6;
     static final double STAY = 10, BREATH = .1;
-    private static final int LEFT = PAD + 16, LOW = PAD + 12, LEAST = 60;
+    private static final int LEFT = PAD + 16, LOW = PAD + 12, LEAST = 60, ROW = 14;
     private static final List<String> KINDS = List.of("daily", "weekly", "guild");
-    private static final Row EXAMPLE = new Row(Thing.RAID, "Complete 4 guild raids", 3, 4, false);
+    private static final List<Row> EXAMPLE = List.of(new Row("", Thing.RAID, "Complete 4 guild raids", 3, 4, 0));
     private Model.Me seen;
-    private String wanted = "", on = "", shown = "";
-    private double until, breath;
-    private Row row, next;
+    private List<String> wanted = List.of();
+    private List<Row> rows = List.of();
+    private boolean all;
+    private double breath, expiry = Double.POSITIVE_INFINITY;
 
-    Pinned() { super(CODE, "Quest", Thing.QUEST.mark); }
+    Pinned() { super(CODE, "Quests", Thing.QUEST.mark, Settings.HUD_QUESTS); }
 
     @Override
     protected boolean look(Around now) {
         Model.Me me = Model.current().me();
-        String kept = Tracked.kept();
-        if (me == seen && kept.equals(wanted) && breath == 0 && (until == 0 || now.seconds < until)) return false;
+        if (now.seconds < breath) return false;
+        if (breath == 0 && me == seen && wanted == Tracked.kept() && all == Settings.HUD_QUESTS.get() && now.seconds < expiry) return false;
         seen = me;
-        Model.Quest quest = me == null || me.quests() == null && me.cards() == null ? null : choose(Quests.all(me), kept, now.seconds);
+        all = Settings.HUD_QUESTS.get();
+        expiry = Double.POSITIVE_INFINITY;
+        List<Row> next = me == null || me.quests() == null && me.cards() == null ? List.of() : choose(Quests.all(me), now.seconds);
         wanted = Tracked.kept();
-        Row wants = quest == null ? null : row(quest);
-        if (breath > 0) {
-            next = wants;
-            if (now.seconds < breath) return false;
-            breath = 0;
-        } else if (row != null && wants != null && !on.equals(shown)) {
-            next = wants;
-            row = null;
-            breath = now.seconds + BREATH;
-            return true;
-        }
-        next = null;
-        shown = on;
-        if (wants == null ? row == null : wants.equals(row)) return false;
-        row = wants;
-        return true;
+        boolean changed = breath > 0 || !rows.equals(next);
+        if (breath == 0 && rows.size() == 1 && next.size() == 1 && !rows.getFirst().id.equals(next.getFirst().id)) breath = now.seconds + BREATH;
+        else breath = 0;
+        rows = next;
+        return changed;
     }
 
-    private Model.Quest choose(List<Model.Quest> all, String kept, double time) {
-        if (!kept.isEmpty() && !kept.equals(on)) {
-            on = kept;
-            until = 0;
-        }
-        for (Model.Quest quest : all) if (on.equals(quest.id()) && usable(quest)) {
-            if (!quest.complete()) {
-                until = 0;
-                if (kept.equals(on)) return quest;
-            } else {
-                if (until == 0) until = time + STAY;
-                if (time < until) return quest;
+    private List<Row> choose(List<Model.Quest> quests, double time) {
+        List<String> kept = Tracked.kept();
+        List<Row> next = new ArrayList<>();
+        Model.Quest first = null;
+        boolean automatic = kept.isEmpty() && rows.size() == 1;
+        for (Model.Quest quest : quests.stream().sorted(Comparator.comparingInt(q -> KINDS.indexOf(q.kind()) & 3)).toList()) {
+            if (quest.id() == null || quest.text() == null || quest.goal() <= 0) continue;
+            boolean chosen = all || kept.contains(quest.id());
+            if (quest.open()) {
+                if (first == null) first = quest;
+                if (chosen) next.add(row(quest, 0));
+            } else if (quest.complete() && (chosen || automatic)) {
+                double until = until(quest.id(), time);
+                if (time >= until) continue;
+                next.add(row(quest, until));
+                expiry = Math.min(expiry, until);
             }
         }
-        until = 0;
-        if (!kept.isEmpty()) Tracked.forget();
-        Model.Quest first = all.stream().filter(quest -> quest.open() && usable(quest)).min(Comparator.comparingInt(quest -> KINDS.indexOf(quest.kind()) & 3)).orElse(null);
-        on = first == null || first.id() == null ? "" : first.id();
-        return first;
+        if (!kept.isEmpty()) Tracked.retain(next.stream().map(Row::id).toList());
+        if (next.isEmpty() && first != null) next.add(row(first, 0));
+        return next;
     }
 
-    private static boolean usable(Model.Quest quest) { return quest.text() != null && quest.goal() > 0; }
+    private double until(String id, double time) {
+        for (Row row : rows) if (row.id.equals(id)) return row.over() ? row.until : time + STAY;
+        return 0;
+    }
 
-    private static Row row(Model.Quest quest) {
+    private static Row row(Model.Quest quest, double until) {
         Model.Way other = quest.other();
-        Row own = new Row(Quests.thing(quest.icon()), quest.text(), quest.done(), quest.goal(), quest.complete());
+        Row own = new Row(quest.id(), Quests.thing(quest.icon()), quest.text(), quest.done(), quest.goal(), until);
         if (other == null || other.text() == null || other.goal() <= 0) return own;
-        Row second = new Row(own.thing, other.text(), other.done(), other.goal(), own.over);
+        Row second = new Row(own.id, own.thing, other.text(), other.done(), other.goal(), until);
         return second.share() > own.share() ? second : own;
     }
 
     @Override
-    protected boolean empty() { return row == null; }
+    protected boolean empty() { return rows.isEmpty() || breath > 0; }
 
     @Override
     protected boolean waits() { return true; }
@@ -95,31 +96,44 @@ final class Pinned extends Element {
     @Override
     protected int pace() { return Motion.GLIDE; }
 
-    private Row told() { return row != null ? row : next != null ? next : EXAMPLE; }
-    private static String count(Row now) { return Quests.count(now.done, now.goal); }
+    private List<Row> told() { return rows.isEmpty() ? EXAMPLE : rows; }
 
     @Override
     protected void measure(Type type) {
-        Row now = told();
-        wide = Math.clamp(LEFT + Math.max(type.width(now.text, false) - 1, LEAST + 5 + type.width(count(now), false)) + PAD, 100, 220);
-        tall = 2 * PAD + 18;
+        boolean compact = rows.size() > 1;
+        wide = 0;
+        for (Row row : told()) {
+            int text = type.width(row.text, false) - 1, count = type.width(row.count(), false);
+            wide = Math.max(wide, compact ? text + 6 + count : Math.max(text, LEAST + 5 + count));
+        }
+        wide = Math.clamp(LEFT + wide + PAD, 100, 220);
+        tall = 2 * PAD + (compact ? ROW * rows.size() - 2 : 18);
     }
 
     @Override
     protected void paint(Paint p) {
         Theme t = p.theme;
-        Row now = told();
-        int green = t.icon(Icon.TICK.hue), count = now.over ? Icon.TICK.wide + 1 : p.width(count(now)), bar = wide - PAD - count - 5 - LEFT;
-        p.part(now.text);
+        int green = t.icon(Icon.TICK.hue);
+        boolean compact = rows.size() > 1;
         back(p);
-        p.outlined(() -> p.thing(now.thing, PAD + (12 - now.thing.wide) / 2, (tall - now.thing.tall) / 2));
-        text(p, now.text, LEFT, PAD, wide - LEFT - PAD + 1, now.over ? green : Theme.WHITE);
-        p.part("bar " + now.text);
-        p.box(LEFT - 1, LOW - 1, bar + 2, Quests.BAR + 2).fill(t.night);
-        Kit.meter(p, LEFT, LOW, bar, Quests.BAR, now.over ? 1 : now.share(), now.over);
-        if (!now.over && now.done <= 0) p.box(LEFT, LOW, 0, Quests.BAR).fill(t.a);
-        p.part("count " + now.text);
-        if (now.over) mark(p, Icon.TICK, wide - PAD - Icon.TICK.wide, LOW + (Quests.BAR - Icon.TICK.tall) / 2, green);
-        else text(p, count(now), wide - PAD - count + 1, LOW - 1, count, t.soft);
+        int y = PAD;
+        for (Row row : told()) {
+            int count = row.over() ? Icon.TICK.wide + 1 : p.width(row.count()), bar = wide - PAD - count - 5 - LEFT;
+            int icon = y + ((compact ? 12 : 18) - row.thing.tall) / 2, line = compact ? y + 2 : PAD;
+            p.part(row.id);
+            p.outlined(() -> p.thing(row.thing, PAD + (12 - row.thing.wide) / 2, icon));
+            text(p, row.text, LEFT, line, compact ? bar : wide - LEFT - PAD + 1, row.over() ? green : Theme.WHITE);
+            if (!compact) {
+                p.part("bar " + row.id);
+                p.box(LEFT - 1, LOW - 1, bar + 2, Quests.BAR + 2).fill(t.night);
+                Kit.meter(p, LEFT, LOW, bar, Quests.BAR, row.over() ? 1 : row.share(), row.over());
+                if (!row.over() && row.done <= 0) p.box(LEFT, LOW, 0, Quests.BAR).fill(t.a);
+            }
+            p.part("count " + row.id);
+            int top = compact ? line : LOW - 1;
+            if (row.over()) mark(p, Icon.TICK, wide - PAD - Icon.TICK.wide, top + (7 - Icon.TICK.tall) / 2, green);
+            else text(p, row.count(), wide - PAD - count + 1, top, count, t.soft);
+            y += ROW;
+        }
     }
 }
