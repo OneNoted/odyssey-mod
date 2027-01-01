@@ -21,6 +21,8 @@ Build with `blood build hall.main` from `backend`. Run the binary from the repos
 | `DISCORD_PRUNE_ROLE_IDS` | Optional comma-separated role IDs for the first run with `prune`. Use `/prune-access` with Manage Server to change the saved list. |
 | `DISCORD_TERRITORY_ALERT_ROLE_ID` | Optional role for recent losses outside FFA. The bot needs a mentionable role or Mention Everyone. |
 | `DISCORD_AUDIT_LOG_CHANNEL_ID`, `DISCORD_TERRITORY_CHANNEL_ID` | Channels for the audit log and for territory changes. Each must be separate from the other and from both chat channels. |
+| `HALL_AUDIT_COPY`, `HALL_TERRITORY_COPY` | Optional channels that get a copy of every audit card and territory change, for example on a server for your staff. Invite the bot there with View Channel, Send Messages, Embed Links, Attach Files and Read Message History. Copies bring their files, never ping and write the names of roles. They start with the first post after this is set. |
+| `HALL_REPORT_CHANNEL` | Optional channel for bug reports, also on another server. Used while none is picked in `/settings`. |
 | `HALL_BIND` | IPv4 or IPv6 listen address, default `127.0.0.1:8080` |
 | `HALL_ORIGIN` | Public HTTPS origin for session proof, defaults to `server` in the branding file. HTTP is for loopback development only |
 | `HALL_CHECK_CHANNEL` | Optional private Discord channel for the leader chat check. Reserve a distinct channel with Manage Webhooks. Each new leader posts once. |

@@ -47,7 +47,7 @@ priv fn territory_access(rest: discord.Rest, cfg: Config) -> bool
     mask & 32768 != 0
 }
 
-priv fn territory_pass(mut db: pg.Conn, rest: discord.Rest, cfg: Config, alarm: AuditAlarm)
+priv fn territory_pass(mut db: pg.Conn, rest: discord.Rest, cfg: Config, alarm: AuditAlarm, copies: AuditAlarm)
     needs { std.sys.Net, std.sys.Poll, discord.Transport, std.sys.Clock, std.sys.Random, std.sys.Fs, tls.Tls } fails { pg.Error } {
     let sent = false
     loop {
@@ -55,15 +55,15 @@ priv fn territory_pass(mut db: pg.Conn, rest: discord.Rest, cfg: Config, alarm: 
             SELECT greatest(0,ceil(extract(epoch FROM greatest(lease_until,next_attempt_at)-now())*1000))::bigint
             FROM territory_transitions WHERE delivery_state='pending' ORDER BY transition_id LIMIT 1
             """)?
-        if delay.is_empty() { return }
+        if delay.is_empty() { break }
         let wait = std.num.parse_u64(delay) ?? 5000
         if sent || wait > 0 {
             arm_audit(alarm,tick()+std.num.max(wait,1000u64))
-            return
+            break
         }
         let maps = territory_access(rest,cfg) ?? fail .Io("territory permissions")
         provide { TerritoryQueue(cfg.territory_channel,cfg.alert_role,maps,cfg.terrain) } {
-            let _ = deliver_bot(mut db,rest,cfg.application)?
+            if deliver_bot(mut db,rest,cfg.application)? { arm_audit(copies,0) }
         }
         sent = true
     }

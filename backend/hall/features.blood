@@ -31,6 +31,9 @@ priv fn channel_issues(cfg: Config, mut issues: Vec<str>) {
         ("HALL_CHANNEL",cfg.room.channel.clone(),false),
         ("HALL_ECO_CHANNEL",cfg.eco.clone(),false),
         ("HALL_CHECK_CHANNEL",cfg.check_channel.clone(),false),
+        ("HALL_AUDIT_COPY",cfg.audit_copy.clone(),false),
+        ("HALL_TERRITORY_COPY",cfg.territory_copy.clone(),false),
+        ("HALL_REPORT_CHANNEL",cfg.report_channel.clone(),false),
         ("DISCORD_AUDIT_LOG_CHANNEL_ID",cfg.audit_channel.clone(),owns(cfg,.Audit)),
         ("DISCORD_TERRITORY_CHANNEL_ID",cfg.territory_channel.clone(),owns(cfg,.Territory))] {
         if id.is_empty() && !required { continue }

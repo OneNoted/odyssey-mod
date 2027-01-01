@@ -58,6 +58,7 @@ priv struct Bus {
     identity: AuditAlarm = AuditAlarm {},
     event_send: AuditAlarm = AuditAlarm { at: std.sync.Atomic.new(std.u64.MAX) },
     land_send: AuditAlarm = AuditAlarm {},
+    copies: AuditAlarm = AuditAlarm {},
     land_scan: std.sync.Channel<Vec<str>> = std.sync.Channel.new(1),
     ffa: std.sync.Channel<ResponseJob> = std.sync.Channel.new(16),
     guests: std.sync.Channel<ResponseJob> = std.sync.Channel.new(8),
@@ -91,6 +92,7 @@ priv fn release_bus(move bus: Bus) {
     bus.panel.release()
     release_alarm(move bus.event_send)
     release_alarm(move bus.land_send)
+    release_alarm(move bus.copies)
     bus.land_scan.release()
     bus.ffa.release()
     bus.guests.release()
@@ -128,7 +130,7 @@ priv fn announcement_worker(bus: Bus, rest: discord.Rest, cfg: Config, connectio
                 continue
             }
             defer db.close()
-            let result = if feature == .Territory { try territory_pass(mut db,rest,cfg,alarm) }
+            let result = if feature == .Territory { try territory_pass(mut db,rest,cfg,alarm,bus.copies) }
                 else { try event_pass(mut db,rest,cfg,alarm) }
             if result.is_err() {
                 log("${source}_delivery_failed",0)
@@ -328,7 +330,7 @@ priv fn supervise(mut db: pg.Conn, mut svc: Service, listener: std.os.Fd, stop: 
     let wake = poll.waker(std.sys.Token { raw: 0 })?
     let bus = Bus { lab: svc.config.lab, audit: audit_alarms(wake), identity: AuditAlarm { poll: .Some(wake.share()) },
         event_send: AuditAlarm { at: std.sync.Atomic.new(std.u64.MAX), poll: .Some(wake.share()) },
-        land_send: AuditAlarm { poll: .Some(wake.share()) }, wake: move wake }
+        land_send: AuditAlarm { poll: .Some(wake.share()) }, copies: AuditAlarm { poll: .Some(wake.share()) }, wake: move wake }
     defer release_bus(move bus)
     let cfg = svc.config.clone()
     scope {
@@ -346,6 +348,7 @@ priv fn supervise(mut db: pg.Conn, mut svc: Service, listener: std.os.Fd, stop: 
         workers.push_linear(fork { audit_worker(bus,rest,cfg,connection,.Files,bus.audit.files) })
         workers.push_linear(fork { audit_worker(bus,rest,cfg,connection,.Posts,bus.audit.posts) })
         workers.push_linear(fork { audit_worker(bus,rest,cfg,connection,.Recovery,bus.audit.recovery) })
+        workers.push_linear(fork { copy_worker(bus,rest,cfg,connection) })
         workers.push_linear(fork { metrics_worker(bus,cfg.metric_prefix,connection) })
         workers.push_linear(fork { automation_worker(bus,rest,cfg,connection) })
         workers.push_linear(fork { roster_worker(bus,cfg.homes) })
