@@ -122,13 +122,21 @@ val testBrand = tasks.register<BrandTask>("testBrand") {
 }
 
 val preview = sourceSets.create("preview") { java.srcDir("src/look/java") }
-val natives = configurations.create("natives")
+val natives = configurations.create("natives") { isTransitive = false }
+val arm = if (System.getProperty("os.arch") == "aarch64") "-arm64" else ""
+val graphics = tasks.register<Sync>("graphics") {
+    description = "Unpacks the graphics libraries once. Test processes that find them on the class path do it at the same time and crash each other."
+    from({ natives.map(::zipTree) }) { include("**/*.so") }
+    eachFile { path = name }
+    includeEmptyDirs = false
+    into(layout.buildDirectory.dir("graphics"))
+}
 
 dependencies {
     implementation("com.google.code.gson:gson:2.13.2")
     for (part in listOf("lwjgl", "lwjgl-opengl")) {
         "previewImplementation"("org.lwjgl:$part:3.3.3")
-        natives("org.lwjgl:$part:3.3.3:natives-linux")
+        natives("org.lwjgl:$part:3.3.3:natives-linux$arm")
     }
     "previewImplementation"("org.lwjgl:lwjgl-egl:3.3.3")
     testImplementation("org.junit.jupiter:junit-jupiter:6.0.2")
@@ -148,6 +156,8 @@ val software = mapOf("LIBGL_ALWAYS_SOFTWARE" to "1", "EGL_PLATFORM" to "surfacel
 
 tasks.withType<Test>().configureEach {
     useJUnitPlatform()
+    dependsOn(graphics)
+    systemProperty("org.lwjgl.librarypath", layout.buildDirectory.dir("graphics").get().asFile.path)
     environment(software)
     inputs.file(branding)
     inputs.file("../protocol/v3/frames.json")
@@ -160,14 +170,18 @@ tasks.withType<Test>().configureEach {
     testLogging { exceptionFormat = org.gradle.api.tasks.testing.logging.TestExceptionFormat.FULL }
 }
 
+val withoutGraphics = sourceSets.test.get().runtimeClasspath - natives
 val heavy = listOf("**/*ScreensTest*", "**/*WideFontTest*", "**/GoldenTest*", "**/InstallTest*")
 val heavyTest = tasks.register<Test>("heavyTest") {
     description = "Runs the slowest tests beside the others"
     testClassesDirs = sourceSets.test.get().output.classesDirs
-    classpath = sourceSets.test.get().runtimeClasspath
+    classpath = withoutGraphics
     include(heavy)
 }
-tasks.test { exclude(heavy + "**/JarTest*") }
+tasks.test {
+    classpath = withoutGraphics
+    exclude(heavy + "**/JarTest*")
+}
 for (task in listOf(tasks.test, heavyTest)) task {
     maxParallelForks = Runtime.getRuntime().availableProcessors().coerceIn(1, 4)
     val passed = layout.buildDirectory.dir("unchanged/$name").get().asFile
@@ -180,7 +194,7 @@ val jarTest = tasks.register<Test>("jarTest") {
     description = "Checks the built jars"
     val jars = files(targets.map { (name, target) -> project(":$name").tasks.named<AbstractArchiveTask>(if (target.remap) "remapJar" else "jar") })
     testClassesDirs = sourceSets.test.get().output.classesDirs
-    classpath = sourceSets.test.get().runtimeClasspath
+    classpath = withoutGraphics
     include("**/JarTest*")
     inputs.files(jars)
     jvmArgumentProviders.add(CommandLineArgumentProvider { listOf("-Djars=" + jars.files.joinToString(File.pathSeparator)) })
