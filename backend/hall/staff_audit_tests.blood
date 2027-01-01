@@ -50,7 +50,8 @@ test "the staff server's log stays in its own tables and its own channel" {
         assert logged.len() == 2 && logged[0][0].contains("only for staff") && logged[0][0].contains("<#71>")
         let job: Option<BotJob> = .None
         provide { AuditQueue(staff.channel,staff.ns) } { job = BotQueue.claim(mut db,60)? }
-        assert (job ?? fail NotFound {}).channel == "77"
+        let post = job ?? fail NotFound {}
+        assert post.channel == "77" && post.nonce == "staff-${post.key}"
         let _ = db.simple_query("RESET search_path")?
         for table in ["audit_log_events","audit_message_cache","audit_pending","audit_context"] {
             assert scalar(mut db,"SELECT count(*) FROM pg_temp.$table")? == "0"

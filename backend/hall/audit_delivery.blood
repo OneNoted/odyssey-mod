@@ -77,7 +77,7 @@ priv layer AuditQueue(channel: str, ns: str): BotQueue needs { std.sys.Net, std.
         let data = if digest.is_empty() { row[1].clone() } else { digest }
         let payload = std.json.Value.parse(data) ?? fail .Codec("audit payload")
         let since_ms = if attempt == 1 { 0i64 } else { std.num.parse_i64(row[3]) ?? fail .Codec("time") }
-        .Some(BotJob { key: row[0].clone(), channel: channel.clone(), nonce: "audit-${row[0]}", attempt, since_ms,
+        .Some(BotJob { key: row[0].clone(), channel: channel.clone(), nonce: "${if ns == STAFF { "staff" } else { "audit" }}-${row[0]}", attempt, since_ms,
             data, receipt_only: row[4]=="t", footer: audit_footer(audit_part(payload,"card","embed"),row[0]) })
     }
 
