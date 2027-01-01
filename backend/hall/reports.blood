@@ -28,6 +28,7 @@ priv fn file_report(mut db: pg.Conn, mut svc: Service, req: http.WireRequest, ra
     if !bearer.starts_with("Bearer ") || bearer.len() <= 7 || bearer.len() > 135 { return denied() }
     let .Some(account) = v3_session(mut db,hash(bearer[7..]))? else { return denied() }
     let channel = one(svc.hall.book.doc.root,"reports")
+    if channel.is_empty() { channel = svc.config.report_channel.clone() }
     if !snowflake(channel) { return problem(503,"reports_off","No channel for bug reports") }
     let input = upload(http.request_header(req,raw,"content-type") ?? "",raw[req.body.off.to_u64()..req.wire_len()]) ?? return invalid()
     let name = if svc.hall.roster.players.get_view(account.uuid) is .Some(player) { player.username.clone() } else { string(input.payload,"name") }

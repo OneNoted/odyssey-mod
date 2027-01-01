@@ -203,6 +203,9 @@ priv fn audit_pass(mut db: pg.Conn, mut state: AuditState, mut journal: AuditLog
             provide { AuditQueue(journal.channel,journal.ns) } {
                 if deliver_bot(mut db,rest,journal.bot)? { state.send = tick()+1000 }
             }
+            if copy_next(mut db,rest,journal.ns,journal.guild,"audit",journal.channel,journal.copy)? is .Some(wait) {
+                arm_audit(q.posts,tick()+std.num.max(wait,1000u64))
+            }
             let delay = scalar(mut db,"""
                 SELECT greatest(0,extract(epoch FROM greatest(lease_until,next_attempt_at)-now())*1000)::bigint
                 FROM audit_log_events WHERE delivery_state='pending' ORDER BY event_id LIMIT 1
@@ -231,7 +234,7 @@ priv fn audit_due(mut db: pg.Conn, ns: str, now: u64) -> u64 needs { std.sys.Net
 priv fn audit_worker(bus: Bus, rest: discord.Rest, cfg: Config, connection: pg.Config, task: AuditTask, alarm: AuditAlarm)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Stdio, tls.Tls, crypto.Crypto } {
     if !owns(cfg,.Audit) { return }
-    let journal = AuditLog { guild: cfg.room.guild.clone(), channel: cfg.audit_channel.clone(), bot: cfg.application.clone(), brand: cfg.brand.clone() }
+    let journal = AuditLog { guild: cfg.room.guild.clone(), channel: cfg.audit_channel.clone(), bot: cfg.application.clone(), brand: cfg.brand.clone(), copy: cfg.audit_copy.clone() }
     let state = AuditState {}
     provide { http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: cfg.lab.is_some(), allow_private_ips: cfg.lab.is_some() }), discord.Online } {
         while !bus.stop.load(.Acquire) {

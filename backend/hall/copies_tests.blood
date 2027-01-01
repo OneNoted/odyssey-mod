@@ -1,0 +1,59 @@
+namespace hall
+
+@tag("postgres")
+test "a finished card is copied once to the other server with its files, names for roles and no ping" {
+    provide { crypto.Unaudited, std.sys.Host, tls.Disabled, discord.Offline, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let (db, _) = test_database(audit_fixture)?
+        defer { db.close() }
+        install_copies(mut db,"pg_temp")?
+        let rest = test_bot()?
+        defer rest.close()
+        let add = """
+            INSERT INTO audit_log_events(category,event_type,summary,payload,delivery_state,discord_message_id,terminal_at)
+              VALUES('roles','role_update','x','{}','delivered','501',now()+interval '1 second'),
+                ('roles','role_update','y','{}','delivered','501',now()+interval '1 second'),
+                ('roles','role_update','old','{}','delivered','400',now()-interval '1 hour')
+            """
+        let _ = db.simple_query(add)?
+        assert copy_next(mut db,rest,"pg_temp","60","audit","81","")?.is_none() && discord.Fake.requests().is_empty()
+        http.ClientStubCtrl.on_get("/attachments/81/501/territory.png",200,"picture")
+        http.ClientStubCtrl.on_get("/attachments/81/501/log.txt",200,"text")
+        discord.Fake.reply(200,r#"{"id":"501","content":"<@&42>","embeds":[{"type":"rich","title":"Roles changed","description":"<@&42> for <@11>","color":5,"fields":[{"name":"Was","value":"<@&43>","inline":true}],
+            "image":{"url":"https://cdn.discordapp.com/attachments/81/501/territory.png?ex=1","proxy_url":"x","width":3},"footer":{"text":"Event #5"}}],
+            "attachments":[{"id":"1","filename":"log.txt","url":"https://cdn.discordapp.com/attachments/81/501/log.txt?ex=1"}]}"#)
+        discord.Fake.reply(200,r#"[{"id":"42","name":"The \"Warden\""},{"id":"43","name":"Scout"}]"#)
+        discord.Fake.reply(200,r#"{"id":"900"}"#)
+        assert copy_next(mut db,rest,"pg_temp","60","audit","81","77")? == .Some(1000)
+        let sent = discord.Fake.requests()[2]
+        let .Bytes { data: raw } = sent.body else { fail NotFound {} }
+        let data = std.text.from_utf8_slice(raw)?
+        assert sent.url.ends_with("/channels/77/messages") && data.contains("picture") && data.contains("log.txt")
+        assert data.contains("@The \\\"Warden\\\" for <@11>") && data.contains("@Scout") && !data.contains("<@&") && !data.contains("proxy_url")
+        assert data.contains("attachment://territory.png") && data.contains("Event #5") && data.contains(NO_PINGS[1..NO_PINGS.len()-1])
+        assert copy_next(mut db,rest,"pg_temp","60","audit","81","77")?.is_none() && discord.Fake.requests().len() == 3
+        assert rows(mut db,"SELECT message,sent FROM copies WHERE source='audit' AND message<>'start'")? == [["501","900"]]
+    }
+}
+
+@tag("postgres")
+test "a copy waits out a problem and a deleted card doesn't hold up the next one" {
+    provide { crypto.Unaudited, std.sys.Host, tls.Disabled, discord.Offline, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let (db, _) = test_database(audit_fixture)?
+        defer { db.close() }
+        install_copies(mut db,"pg_temp")?
+        let rest = test_bot()?
+        defer rest.close()
+        let _ = db.simple_query("""
+            INSERT INTO audit_log_events(category,event_type,summary,payload,delivery_state,discord_message_id,terminal_at)
+              VALUES('roles','role_update','x','{}','delivered','501',now()+interval '1 second'),('roles','role_update','y','{}','delivered','502',now()+interval '1 second')
+            """)?
+        discord.Fake.reply(404,r#"{"code":10008}"#)
+        assert copy_next(mut db,rest,"pg_temp","60","audit","81","77")?.is_some()
+        discord.Fake.reply(200,r#"{"id":"502","embeds":[{"title":"Next"}],"attachments":[]}"#)
+        discord.Fake.push(.LostResponse)
+        assert copy_next(mut db,rest,"pg_temp","60","audit","81","77")?.is_some()
+        let wait = copy_next(mut db,rest,"pg_temp","60","audit","81","77")? ?? 0
+        assert wait > 1000 && wait <= 5000
+        assert rows(mut db,"SELECT message,sent FROM copies WHERE source='audit' AND message<>'start' ORDER BY message")? == [["501","refused"],["502",""]]
+    }
+}

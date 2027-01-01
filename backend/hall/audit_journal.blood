@@ -1,7 +1,7 @@
 namespace hall
 
 priv struct AuditLog {
-    guild: str, channel: str, bot: str, brand: str = "", ns: str = "hall",
+    guild: str, channel: str, bot: str, brand: str = "", ns: str = "hall", copy: str = "",
     disabled: Vec<str> = [], ignored: Vec<str> = [], parents: Map<str,str> = Map.new(),
 }
 

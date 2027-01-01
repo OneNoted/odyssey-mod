@@ -1,0 +1,128 @@
+namespace hall
+
+priv const COPY_MAX: u64 = 8388608
+
+priv fn install_copies(mut db: pg.Conn, ns: str) needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+    let _ = db.simple_query("""
+        CREATE TABLE IF NOT EXISTS $ns.copies(
+          source text NOT NULL, message text NOT NULL, queued timestamptz NOT NULL DEFAULT now(), due timestamptz NOT NULL DEFAULT now(),
+          tries integer NOT NULL DEFAULT 0, sent text, PRIMARY KEY(source,message));
+        INSERT INTO $ns.copies(source,message,sent) VALUES('audit','start',''),('territory','start','') ON CONFLICT DO NOTHING
+        """)?
+}
+
+priv fn stored_file(url: str) -> Option<str> {
+    if !url.starts_with("https://cdn.discordapp.com/attachments/") && !url.starts_with("https://media.discordapp.net/attachments/") { return .None }
+    let path = url.split("?")[0]
+    let parts = path.split("/")
+    let name = parts[parts.len()-1].clone()
+    if automation_name(name) { .Some(name) } else { .None }
+}
+
+priv fn copied_part(part: std.json.Value, keys: Vec<str>, mut files: Map<str,str>) -> str {
+    let out: Vec<str> = []
+    for key in keys {
+        let value = field(part,key)
+        if value.is_null() { continue }
+        if (key == "url" || key == "icon_url") && stored_file(string(part,key)) is .Some(name) {
+            files.insert(name.clone(),string(part,key))
+            out.push("\"$key\":\"attachment://$name\"")
+        } else { out.push("\"$key\":${value.encode()}") }
+    }
+    "{${std.text.join(out,",")}}"
+}
+
+priv fn copied_card(message: std.json.Value, mut files: Map<str,str>) -> str {
+    let embeds: Vec<str> = []
+    for embed in array(field(message,"embeds")) {
+        let card = copied_part(embed,["title","description","url","color","timestamp"],mut files)
+        let more: Vec<str> = []
+        for key in ["footer","author","image","thumbnail"] {
+            if !field(embed,key).is_null() { more.push("\"$key\":${copied_part(field(embed,key),["text","name","url","icon_url"],mut files)}") }
+        }
+        let fields: Vec<str> = []
+        for item in array(field(embed,"fields")) { fields.push(copied_part(item,["name","value","inline"],mut files)) }
+        if !fields.is_empty() { more.push("\"fields\":[${std.text.join(fields,",")}]") }
+        let inner = card[1..card.len()-1].clone()
+        if !inner.is_empty() { more.push(inner) }
+        embeds.push("{${std.text.join(more,",")}}")
+    }
+    for file in array(field(message,"attachments")) {
+        if stored_file(string(file,"url")) is .Some(name) { files.insert(name,string(file,"url")) }
+    }
+    "{\"embeds\":[${std.text.join(embeds,",")}],\"allowed_mentions\":$NO_PINGS}"
+}
+
+priv fn role_names(rest: discord.Rest, guild: str, body: str) -> str needs { discord.Transport, std.sys.Clock, std.sys.Random } {
+    let text = body.clone()
+    if !text.contains("<@&") { return text }
+    for role in get(rest,"/guilds/$guild/roles") ?? [] {
+        let name = std.json.encode(string(role,"name"))
+        text = text.replace("<@&${string(role,"id")}>","@${name[1..name.len()-1]}")
+    }
+    text
+}
+
+priv fn copied_files(links: Map<str,str>) -> Vec<discord.File> needs { http.Client } {
+    let files: Vec<discord.File> = []
+    let left = COPY_MAX
+    for name in links.keys() {
+        if files.len() == 10 { break }
+        let req = http.ClientRequest.get(links.get(name) ?? continue).with_max_response_bytes(left)
+        req.timeout = http.ClientTimeout { total_ms: 30000 }
+        let res = http.Client.execute(req) ?? continue
+        if res.status != 200 || res.body.is_empty() { continue }
+        left -= res.body.len()
+        files.push(discord.File { name: name.clone(), mime: "application/octet-stream", bytes: std.slice.to_vec(res.body) })
+    }
+    files
+}
+
+priv fn copy_next(mut db: pg.Conn, rest: discord.Rest, ns: str, guild: str, source: str, from: str, to: str) -> Option<u64>
+    needs { std.sys.Net, std.sys.Poll, discord.Transport, http.Client, std.sys.Clock, std.sys.Random, tls.Tls } fails { pg.Error } {
+    if to.is_empty() { return .None }
+    let table = if source == "audit" { "audit_log_events" } else { "territory_transitions" }
+    let _ = rows(mut db,"""
+        INSERT INTO $ns.copies(source,message)
+        SELECT DISTINCT $1,discord_message_id FROM $table WHERE discord_message_id IS NOT NULL AND terminal_at>now()-interval '1 day'
+          AND terminal_at>(SELECT queued FROM $ns.copies WHERE source=$1 AND message='start') ON CONFLICT DO NOTHING
+        """,[source.clone()])?
+    let _ = rows(mut db,"DELETE FROM $ns.copies WHERE message<>'start' AND queued<now()-interval '2 days'")?
+    let found = rows(mut db,"""
+        SELECT message,tries,greatest(0,ceil(extract(epoch FROM due-now())*1000))::bigint FROM $ns.copies
+        WHERE source=$1 AND sent IS NULL ORDER BY message::numeric LIMIT 1
+        """,[source.clone()])?
+    if found.is_empty() { return .None }
+    let id = found[0][0].clone()
+    let wait = std.num.parse_u64(found[0][2]) ?? 1000
+    if wait > 0 { return .Some(wait) }
+    let tries = std.num.parse_u64(found[0][1]) ?? 0
+    let pause = 5u64 << std.num.min(tries,8)
+    let outcome = match try discord_object(rest,"/channels/$from/messages/$id") {
+        .Ok(message) => {
+            let links: Map<str,str> = Map.new()
+            let body = role_names(rest,guild,copied_card(message,mut links))
+            let files = copied_files(links)
+            for name in links.keys() {
+                if files.find_index({ f => f.name == name }).is_none() { body = body.replace("attachment://$name",links.get(name) ?? "") }
+            }
+            let job = BotJob { key: id.clone(), channel: to.clone(), nonce: "c$id", attempt: tries+1, since_ms: 0, once: true }
+            let result = bot_write(rest,job,body,files,pause)
+            if result is .Rejected && !files.is_empty() {
+                for name in links.keys() { body = body.replace("attachment://$name",links.get(name) ?? "") }
+                result = bot_write(rest,job,body,[],pause)
+            }
+            result
+        },
+        .Err(.Api { status: 404, .. }) => BotResult.Rejected,
+        _ => BotResult.Retry(pause),
+    }
+    let (sent,delay) = match outcome {
+        .Delivered(copy) => (copy.clone(),0u64),
+        .Rejected => ("refused",0u64),
+        .Retry(seconds) | .Unknown(seconds) => (if tries >= 10 { "refused" } else { "" },seconds),
+    }
+    let _ = rows(mut db,"UPDATE $ns.copies SET sent=nullif($3,''),tries=tries+1,due=now()+make_interval(secs=>$4::int) WHERE source=$1 AND message=$2",
+        [source.clone(),id,sent,"$delay"])?
+    .Some(1000)
+}
