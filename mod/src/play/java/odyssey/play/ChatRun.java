@@ -86,7 +86,7 @@ final class ChatRun extends Script {
         game.runOnClient(mc -> LocalChat.notes());
         game.waitTicks(20);
         still("notes");
-        check("our own messages wear our badge and go on beside their bar", () -> LocalChat.contains("Updated to") && LocalChat.barred("signed up"));
+        check("our own messages go on beside their bar", () -> LocalChat.contains("updated to") && LocalChat.barred("everybody"));
         fault("alone");
         game.waitFor(mc -> !Chat.reading(), 60);
         press(AT, 24);

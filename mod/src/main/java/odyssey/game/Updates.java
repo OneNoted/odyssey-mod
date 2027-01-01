@@ -85,11 +85,11 @@ final class Updates {
         if ("Ask first".equals(mode) && pending != null && !pending.version().equals(prompted) && !updates.allowed(mode, pending.version())) {
             prompted = pending.version();
             button = new ClickEvent.Custom(Identifier.fromNamespaceAndPath(Brand.ID, "update"), java.util.Optional.empty());
-            Note.UPDATE.say(prompted + " is available.", "Install on quit", button);
+            Note.UPDATE.say(Brand.NAME + " " + prompted + " is available.", "Install on quit", button);
         }
         if ("Ask first".equals(mode) && install != null && pending != null && updates.allowed(mode, pending.version()) && !pending.version().equals(promised)) {
             promised = pending.version();
-            Note.UPDATE.say(promised + " installs when you quit.");
+            Note.UPDATE.say(Brand.NAME + " " + promised + " installs when you quit.");
         }
     }
 

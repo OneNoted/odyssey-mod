@@ -1,4 +1,4 @@
-**The mod's own messages look like chat again.** An icon, a badge and a colour show what each one is about.
+**The mod's own messages look like chat again.** An icon and a colour show what each one is about.
 
 **"Some messages were missed" is gone.** It was a false alarm.
 

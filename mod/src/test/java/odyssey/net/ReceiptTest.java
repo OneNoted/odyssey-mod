@@ -54,7 +54,7 @@ class ReceiptTest {
         String reminder = "You can delete the old " + Brand.NAME + " file in your mods folder.";
         assertEquals(reminder, update.notice(Brand.VERSION));
         Files.writeString(version, Brand.VERSION);
-        assertEquals("Updated to " + Brand.VERSION + ".\n" + reminder, update.notice(Brand.VERSION));
+        assertEquals(Brand.NAME + " updated to " + Brand.VERSION + ".\n" + reminder, update.notice(Brand.VERSION));
         assertEquals(before, Install.hash(old));
         rollbackIntact();
     }
@@ -109,7 +109,7 @@ class ReceiptTest {
         var update = new Update(jar, "game", "", "", (id, value) -> false);
         assertNull(update.notice("old"));
         assertTrue(Files.exists(receipt));
-        assertEquals("Updated to " + Brand.VERSION + ".", update.notice(Brand.VERSION));
+        assertEquals(Brand.NAME + " updated to " + Brand.VERSION + ".", update.notice(Brand.VERSION));
         assertFalse(launch());
     }
 

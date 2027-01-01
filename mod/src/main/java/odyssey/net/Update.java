@@ -208,7 +208,7 @@ public final class Update {
     }
 
     public String notice(String running) {
-        String notice = installed(running) ? "Updated to " + running + "." : null;
+        String notice = installed(running) ? Brand.NAME + " updated to " + running + "." : null;
         if (!duplicate()) return notice;
         return (notice == null ? "" : notice + "\n") + "You can delete the old " + Brand.NAME + " file in your mods folder.";
     }

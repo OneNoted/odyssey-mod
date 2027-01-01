@@ -32,7 +32,7 @@ public final class ChatBar {
             try { new ChatScreen("", false).handleChatInput("", false); }
             finally { probing = false; }
             if (!wrapped || Chat.connection() == null) {
-                Note.TROUBLE.say("Chat is unavailable here.");
+                Note.TROUBLE.say(Brand.NAME + " chat is unavailable here.");
                 return 0;
             }
         }
