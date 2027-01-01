@@ -51,6 +51,7 @@ public final class Ui {
     private final Patience patience = new Patience();
     private long hover, focus, press, refused;
     private String refusal = "";
+    private int nudges;
     private String[] wanted = {};
     private double grabX, grabY;
     private boolean living, dirty, fresh, keyboard, still, plain, closing, turning, calm, shift, cramped, turned, covered;
@@ -274,7 +275,7 @@ public final class Ui {
         quads.begin();
         root.id = 1;
         draw(root, 0, 0, width / dot + 1, height / dot + 1, false, true);
-        if (held == null) for (Spot spot : spots) if (spot.node.id == (keyboard ? focus : hover) && (spot.node.tip != null || spot.node.id == refused && spot.node.lock != null)) tip(spot.node, spot.scrolls);
+        if (held == null) for (Spot spot : spots) if (spot.node.id == (keyboard ? focus : hover) && spot.node.tip != null) tip(spot.node, spot.scrolls);
         reach = scroller == null ? 0 : Math.max(0, scroller.lines - scroller.size[1]);
         if (scroll > reach) glide(reach);
         if (old != null && scroller == null) jump(0);
@@ -308,6 +309,7 @@ public final class Ui {
         if (shown) {
             paint.enter(node.id, node.at[0], node.at[1], node.size[0], node.size[1]);
             if (node.unit > 0) paint.pixels(node.left, node.top, node.unit);
+            if (node.id == refused) paint.nudge(nudges);
             if (node.pace >= 0) paint.pace(node.pace, node.known, node.pushX, node.pushY);
             if (node.text() != null) words(node);
             if (node.paint != null) node.paint.accept(paint);
@@ -447,7 +449,10 @@ public final class Ui {
     private void refuse(Node node) {
         if (node.busy) return;
         refused = node.id;
-        refusal = patience.button(node.lock, node.key);
+        nudges++;
+        String line = patience.button(node.lock, node.key);
+        refusal = line == null ? node.lock : line;
+        if (node.told != null) node.told.accept(line);
         dirty = true;
     }
 

@@ -17,6 +17,7 @@ public final class Paint {
     public final List<Body> bodies = new ArrayList<>();
     final Quads quads;
     final Type type;
+    private static final int NUDGE = 3;
     private final Tray tray;
     boolean sprites;
     final int dot;
@@ -27,7 +28,7 @@ public final class Paint {
     boolean clouded;
     private long id;
     private long order;
-    private int x, y, w, h, left, top, unit, pace, pushX, pushY;
+    private int x, y, w, h, left, top, unit, pace, pushX, pushY, nudge;
     private boolean plain, same, known, marked, outline;
 
     Paint(Quads quads, Type type, Tray tray, Theme theme, int dot, boolean plain) {
@@ -49,6 +50,7 @@ public final class Paint {
         top = y * dot;
         unit = dot;
         pace = -1;
+        nudge = 0;
         order = 0;
         marked = false;
     }
@@ -57,6 +59,11 @@ public final class Paint {
         this.left = left;
         this.top = top;
         this.unit = unit;
+    }
+
+    void nudge(int times) {
+        id = id * 31 + times;
+        nudge = times % 2 == 0 ? -NUDGE : NUDGE;
     }
 
     void pace(int curve, boolean known, int pushX, int pushY) {
@@ -238,6 +245,7 @@ public final class Paint {
     }
 
     private Quads own(Quads quad) {
+        if (nudge != 0) return quad.nudge(nudge * dot);
         if (pace >= 0) return quad.gait(pace, known, pushX, pushY);
         return same ? quad.same() : quad;
     }

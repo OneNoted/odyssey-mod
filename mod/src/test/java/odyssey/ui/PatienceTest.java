@@ -1,9 +1,13 @@
 package odyssey.ui;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.io.IOException;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.List;
 import odyssey.Screen;
 import odyssey.preview.Preview;
 import org.junit.jupiter.api.Test;
@@ -14,14 +18,14 @@ final class PatienceTest {
 
     @Test
     void itStaysPoliteTwiceAndCalmsDownLater() {
-        assertEquals("Too expensive", patience.button("Too expensive", "buy"));
-        assertEquals("Too expensive", patience.button("Too expensive", "buy"));
+        assertNull(patience.button("Too expensive", "buy"));
+        assertNull(patience.button("Too expensive", "buy"));
         assertEquals("still too expensive", patience.button("Too expensive", "buy"));
-        assertEquals("Too expensive", patience.button("Too expensive", "another"));
+        assertNull(patience.button("Too expensive", "another"));
         for (int i = 0; i < 40; i++) patience.button("Too expensive", "buy");
-        assertEquals("GO DO A RAID", patience.button("Too expensive", "buy"));
+        assertEquals("legal says do a raid", patience.button("Too expensive", "buy"));
         now += 600_001;
-        assertEquals("Too expensive", patience.button("Too expensive", "buy"));
+        assertNull(patience.button("Too expensive", "buy"));
     }
 
     @Test
@@ -33,21 +37,31 @@ final class PatienceTest {
     }
 
     @Test
-    void aLockedButtonSaysWhyAndEveryLineFits() throws IOException {
-        Preview.Stage stage = Screen.stage(2, true);
+    void aLockedButtonNudgesAndTellsItsPage() throws IOException {
+        Preview.Stage stage = Screen.stage(2, false);
+        List<String> said = new ArrayList<>();
         int[] pressed = {0};
-        stage.ui.open(Screen.view(ui -> Node.stack(new Parts(ui).button("Buy", null, Parts.Kind.MAIN, () -> pressed[0]++).lock("Too expensive").at(20, 40)).size(200, 90)), 0);
-        stage.press("Buy");
-        assertTrue(shown(stage, "Too expensive"));
-        stage.press("Buy").press("Buy");
-        assertTrue(shown(stage, "still too expensive"));
+        stage.ui.open(Screen.view(ui -> Node.stack(new Parts(ui).button("Buy", null, Parts.Kind.MAIN, () -> pressed[0]++).lock("Too expensive", said::add).at(20, 40)).size(200, 90)), 0);
+        for (int i = 0; i < 3; i++) stage.press("Buy");
+        assertEquals(Arrays.asList(null, null, "still too expensive"), said);
         assertEquals(0, pressed[0]);
-        for (String lock : new String[] {"Too expensive", "Not connected", "Nothing to undo"})
-            for (int i = 0; i < 14; i++) {
-                String line = patience.button(lock, "fits");
-                assertTrue(stage.ui.type().width(line, false) < 300, line);
-            }
+        assertEquals(1, Integer.signum(nudge(stage)));
+        stage.press("Buy");
+        assertEquals(-1, Integer.signum(nudge(stage)));
     }
 
-    private static boolean shown(Preview.Stage stage, String text) { return Screen.labels(stage, .5f).stream().anyMatch(label -> label.text().equals(text)); }
+    private static int nudge(Preview.Stage stage) {
+        Quads q = stage.ui.quads;
+        for (int i = 0; i < q.count(); i++) {
+            int moved = (short) q.data().getInt(i * Quads.BYTES + Quads.MOVE);
+            if (moved != 0) return moved;
+        }
+        return 0;
+    }
+
+    @Test
+    void theShopsLinesFitBesideTheShelf() throws IOException {
+        Preview.Stage stage = Screen.stage(2, true);
+        for (String line : Patience.LINES.get("Too expensive")) assertTrue(stage.ui.type().width(line, false) <= 132, line);
+    }
 }
