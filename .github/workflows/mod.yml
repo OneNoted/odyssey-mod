@@ -40,8 +40,7 @@ jobs:
     outputs: {artifact: "${{ steps.archive.outputs.artifact-id }}"}
     steps:
       - *checkout
-      - &source
-        id: source
+      - id: source
         run: |
           if [[ $GITHUB_EVENT_NAME == push ]] || ! git diff --quiet HEAD^1 HEAD -- mod protocol branding.toml LICENSE .github/workflows/mod.yml ci/*release.py; then
             echo "tree=$(git rev-parse 'HEAD^{tree}')" >> "$GITHUB_OUTPUT"
