@@ -202,9 +202,9 @@ public final class Screens {
         }
     }
 
-    public static Map<String, TreeSet<String>> look(Type type, String font) {
+    public static Map<String, TreeSet<String>> look(Type type, String font, List<Size> sizes) {
         Map<String, TreeSet<String>> seen = new LinkedHashMap<>();
-        for (boolean contrast : new boolean[] {false, true}) for (Size size : SIZES) for (Map.Entry<String, Consumer<Stage>> page : PAGES.entrySet()) {
+        for (boolean contrast : new boolean[] {false, true}) for (Size size : sizes) for (Map.Entry<String, Consumer<Stage>> page : PAGES.entrySet()) {
             if (contrast && size.scale != 4) continue;
             String where = size + font + (contrast ? ", contrast" : "");
             Consumer<String> report = problem -> seen.computeIfAbsent(page.getKey() + ": " + problem, key -> new TreeSet<>()).add(where);
@@ -264,7 +264,7 @@ public final class Screens {
             return;
         }
         boolean wide = args.length > 0 && args[0].equals("wide");
-        Map<String, TreeSet<String>> seen = look(wide ? new Wider(Letters.own()) : Letters.own(), wide ? ", wide font" : "");
+        Map<String, TreeSet<String>> seen = look(wide ? new Wider(Letters.own()) : Letters.own(), wide ? ", wide font" : "", SIZES);
         seen.forEach((what, where) -> System.out.println(what + "\n    " + where.size() + ": " + String.join(" | ", where.stream().limit(4).toList())));
         System.out.println(seen.size() + " problems");
     }

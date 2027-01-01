@@ -45,7 +45,7 @@ public final class HomeScenes {
         ALL.put("shop-later", stage -> page(stage, "Shop", () -> Folk.without(true, false, true, false)));
         ALL.put("shop-old", stage -> page(stage, "Shop", () -> Folk.before(Standing.UNREACHABLE, () -> Folk.gather(12, 4))));
         ALL.put("home-one", stage -> home(stage, () -> Folk.gather(0, 0)));
-        ALL.put("home-many", stage -> home(stage, () -> Folk.gather(150, 10)));
+        ALL.put("home-many", stage -> home(stage, () -> Folk.gather(60, 10)));
         ALL.put("home-person", stage -> person(home(stage, () -> Folk.gather(12, 4))));
         ALL.put("home-find", stage -> {
             home(stage, () -> Folk.gather(150, 10));

@@ -160,9 +160,20 @@ tasks.withType<Test>().configureEach {
     testLogging { exceptionFormat = org.gradle.api.tasks.testing.logging.TestExceptionFormat.FULL }
 }
 
-tasks.test {
-    exclude("**/JarTest*")
+val heavy = listOf("**/*ScreensTest*", "**/*WideFontTest*", "**/GoldenTest*", "**/InstallTest*")
+val heavyTest = tasks.register<Test>("heavyTest") {
+    description = "Runs the slowest tests beside the others"
+    testClassesDirs = sourceSets.test.get().output.classesDirs
+    classpath = sourceSets.test.get().runtimeClasspath
+    include(heavy)
+}
+tasks.test { exclude(heavy + "**/JarTest*") }
+for (task in listOf(tasks.test, heavyTest)) task {
     maxParallelForks = Runtime.getRuntime().availableProcessors().coerceIn(1, 4)
+    val passed = layout.buildDirectory.dir("unchanged/$name").get().asFile
+    systemProperty("unchanged", passed.path)
+    doFirst { passed.listFiles { file -> file.extension == "new" }?.forEach { it.delete() } }
+    doLast { passed.listFiles { file -> file.extension == "new" }?.forEach { it.renameTo(passed.resolve(it.nameWithoutExtension)) } }
 }
 
 val jarTest = tasks.register<Test>("jarTest") {
@@ -174,7 +185,7 @@ val jarTest = tasks.register<Test>("jarTest") {
     inputs.files(jars)
     jvmArgumentProviders.add(CommandLineArgumentProvider { listOf("-Djars=" + jars.files.joinToString(File.pathSeparator)) })
 }
-tasks.check { dependsOn(jarTest) }
+tasks.check { dependsOn(heavyTest, jarTest) }
 
 val console = configurations.create("console")
 dependencies { "console"("org.junit.platform:junit-platform-console-standalone:6.0.2") }
