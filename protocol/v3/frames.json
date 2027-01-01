@@ -61,7 +61,6 @@
     {"type": "moment", "kind": "coins", "coins": 40, "text": "Raid night"},
     {"type": "moment", "kind": "event", "event": "e9", "text": "Raid night", "starts_at": "2026-12-28T20:00:00Z"},
     {"type": "moment", "kind": "gift", "from": "900000000000000102", "item": "frame-ring"},
-    {"type": "notice", "code": "gap", "text": "Some messages were missed."},
     {"type": "notice", "code": "event_cancelled", "text": "Raid night is cancelled: The server is down."},
     {"type": "notice", "code": "guest_ending", "text": "Your visit ends tomorrow."},
     {"type": "notice", "code": "guest_ended", "text": "Your guest pass ended. Ask for a new one in Discord."}

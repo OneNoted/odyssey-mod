@@ -84,28 +84,19 @@ priv fn resume_room(mut db: pg.Conn, mut p: Peer, ns: str, d: Directory, after: 
     let since = std.num.max(p.floor,after)
     if since >= 9223372036854775807 { return }
     let history = rows(mut db,"""
-        WITH visible AS NOT MATERIALIZED (
-          SELECT seq,id,data,sent FROM $ns.room_messages WHERE seq>$1::bigint AND NOT gone
-            AND (data->'chat'->>'guild' IS NULL OR ($2::boolean AND seq>$5::bigint AND data->'chat'->>'guild'<>$3))
-            AND (nullif($4,'')::timestamptz IS NULL OR sent>=nullif($4,'')::timestamptz)
-        )
-        (SELECT seq,id,data FROM visible WHERE sent>now()-interval '10 minutes' ORDER BY seq DESC LIMIT 201)
-        UNION ALL (SELECT 0,NULL,NULL FROM visible WHERE sent<=now()-interval '10 minutes' LIMIT 1)
-        ORDER BY seq DESC
+        SELECT seq,id,data FROM $ns.room_messages WHERE seq>$1::bigint AND NOT gone AND sent>now()-interval '10 minutes'
+          AND (data->'chat'->>'guild' IS NULL OR ($2::boolean AND seq>$5::bigint AND data->'chat'->>'guild'<>$3))
+          AND (nullif($4,'')::timestamptz IS NULL OR sent>=nullif($4,'')::timestamptz)
+        ORDER BY seq DESC LIMIT 200
         """,["$since","${p.access.guild_chat}",p.guild.clone(),p.entered.clone(),"${p.guild_floor}"])?
-    let gap = !history.is_empty() && history[history.len()-1][0]=="0"
-    if gap { let _ = history.try_pop() }
-    let notice = r#"{"type":"notice","code":"gap","text":"Some messages were missed."}"#
-    let used = p.tx.len()+frame_size(notice)
+    let used = p.tx.len()
     let frames: Vec<str> = []
     for row in history {
-        if frames.len()==200 { gap = true; break }
         let .Some(text) = room_payload(p,read_message(row)?,d) else { continue }
         used += frame_size(text)
-        if used>TX_LIMIT || text.len()>65536 { gap = true; break }
+        if used>TX_LIMIT || text.len()>65536 { break }
         frames.push(text)
     }
-    if gap && p.tx.len()+frame_size(notice)<=TX_LIMIT { send(mut p,notice) }
     while frames.try_pop() is .Some(text) { send(mut p,text) }
 }
 

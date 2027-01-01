@@ -66,7 +66,7 @@ On `none` with the same or missing `person`, return unconfirmed `say` messages t
 | `moment` | A private update for `level`, `coins`, `progress`, `card`, `event`, `gift` or `cheer`. `cheer` names someone else who reached a tenth level in `from`. Ignore unknown kinds. |
 | `notice` | A code, a short text and maybe a link |
 
-After `hello`, Hall sends `access`. If admitted, the player receives `people` with `full`, `me`, then up to 200 messages after `after` from the last ten minutes. If more were missed, a `notice` with code `gap` comes first. New guests get no old messages. For role guests each connection starts a fresh visit, since a role may have changed while offline.
+After `hello`, Hall sends `access`. If admitted, the player receives `people` with `full`, `me`, then up to 200 messages after `after` from the last ten minutes. Older ones are left out without a word. New guests get no old messages. For role guests each connection starts a fresh visit, since a role may have changed while offline.
 
 `me.quests` holds daily, weekly and guild quests. Each has an `id`, `kind`, instruction in `text`, `icon`, exact 64-bit `done` and `goal`, UTC `ends_at` and `state`. Cap the drawn bar at the goal. The count can go higher. Each quest has its own `coins` reward when Wallet is on. A weekly quest can have `other` with its own `text`, `done` and `goal`. Either route earns the same single reward. Guild quests include a contributor count in `people`.
 
