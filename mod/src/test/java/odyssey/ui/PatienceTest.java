@@ -29,6 +29,7 @@ final class PatienceTest {
         for (int i = 0; i < 2; i++) assertEquals("It's either on or off", patience.remind("value", "It's either on or off"));
         assertEquals("still not it. It's either on or off", patience.remind("value", "It's either on or off"));
         for (int i = 0; i < 9; i++) assertEquals("That didn't send", patience.answer("future_code", "That didn't send"));
+        assertEquals("That didn't send", patience.answer(null, "That didn't send"));
     }
 
     @Test

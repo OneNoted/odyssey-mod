@@ -67,10 +67,6 @@ public final class HomeScenes {
         });
         ALL.put("shop-refused", stage -> refused(stage));
         ALL.put("shop-dear", stage -> shop(stage, new Folk.Desk()).click(370, 130));
-        ALL.put("shop-stubborn", stage -> {
-            shop(stage, new Folk.Desk()).click(370, 130);
-            for (int i = 0; i < 6; i++) stage.press("Buy");
-        });
         ALL.put("shop-more", stage -> {
             shop(stage, new Folk.Desk()).point(300, 100);
             stage.ui.wheel(-1);

@@ -36,7 +36,7 @@ public final class Patience {
     }
 
     public String answer(String kind, String plain) {
-        String line = LINES.containsKey(kind) ? next(kind, LINES.get(kind)) : null;
+        String line = kind != null && LINES.containsKey(kind) ? next(kind, LINES.get(kind)) : null;
         return line == null ? plain : line;
     }
 
