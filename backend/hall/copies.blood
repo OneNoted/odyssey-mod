@@ -101,16 +101,17 @@ priv fn copy_next(mut db: pg.Conn, rest: discord.Rest, ns: str, guild: str, sour
     let outcome = match try discord_object(rest,"/channels/$from/messages/$id") {
         .Ok(message) => {
             let links: Map<str,str> = Map.new()
-            let body = role_names(rest,guild,copied_card(message,mut links))
+            let plain = copied_card(message,mut links)
+            let body = role_names(rest,guild,plain)
             let files = copied_files(links)
             for name in links.keys() {
                 if files.find_index({ f => f.name == name }).is_none() { body = body.replace("attachment://$name",links.get(name) ?? "") }
             }
             let job = BotJob { key: id.clone(), channel: to.clone(), nonce: "c$id", attempt: tries+1, since_ms: 0, once: true }
             let result = bot_write(rest,job,body,files,pause)
-            if result is .Rejected && !files.is_empty() {
-                for name in links.keys() { body = body.replace("attachment://$name",links.get(name) ?? "") }
-                result = bot_write(rest,job,body,[],pause)
+            if result is .Rejected && (!files.is_empty() || body != plain) {
+                for name in links.keys() { plain = plain.replace("attachment://$name",links.get(name) ?? "") }
+                result = bot_write(rest,job,plain,[],pause)
             }
             result
         },

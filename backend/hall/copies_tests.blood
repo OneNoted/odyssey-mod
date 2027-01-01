@@ -36,6 +36,30 @@ test "a finished card is copied once to the other server with its files, names f
 }
 
 @tag("postgres")
+test "a card that names make too long is copied as it was" {
+    provide { crypto.Unaudited, std.sys.Host, tls.Disabled, discord.Offline, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let (db, _) = test_database(audit_fixture)?
+        defer { db.close() }
+        install_copies(mut db,"pg_temp")?
+        let rest = test_bot()?
+        defer rest.close()
+        let _ = db.simple_query("""
+            INSERT INTO audit_log_events(category,event_type,summary,payload,delivery_state,discord_message_id,terminal_at)
+              VALUES('roles','role_update','x','{}','delivered','501',now()+interval '1 second')
+            """)?
+        discord.Fake.reply(200,r#"{"id":"501","embeds":[{"title":"<@&42>"}],"attachments":[]}"#)
+        discord.Fake.reply(200,r#"[{"id":"42","name":"Long"}]"#)
+        discord.Fake.reply(400,r#"{"code":50035}"#)
+        discord.Fake.reply(200,r#"{"id":"900"}"#)
+        let _ = copy_next(mut db,rest,"pg_temp","60","audit","81","77")?
+        let sent = discord.Fake.requests()
+        assert sent[2].body is .Json { data } && data.contains("@Long")
+        assert sent[3].body is .Json { data } && data.contains("<@&42>")
+        assert scalar(mut db,"SELECT sent FROM copies WHERE message='501'")? == "900"
+    }
+}
+
+@tag("postgres")
 test "a copy waits out a problem and a deleted card doesn't hold up the next one" {
     provide { crypto.Unaudited, std.sys.Host, tls.Disabled, discord.Offline, http.Client.Stub(http.ClientStubConfig.empty()) } {
         let (db, _) = test_database(audit_fixture)?
