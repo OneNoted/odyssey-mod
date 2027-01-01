@@ -34,7 +34,7 @@ final class EvidenceTest {
     @Test
     void namesOfFoldersTokensAndAddressesAreRemoved() {
         assertEquals("at ~\\game and ~/game", clean("at C:\\Users\\Wren Smith\\game and C:/Users/Wren Smith/game"));
-        assertEquals("~/mods, ~\\mods", clean("/home/wren/mods, D:\\Users\\other\\mods"));
+        assertEquals("~/mods, ~\\mods", clean("/HOME/wren/mods, D:\\Users\\other\\mods"));
         assertEquals("Authorization: Bearer [removed]", clean("Authorization: Bearer abc.def"));
         assertEquals("--accessToken=[removed] token: \"[removed]\"", clean("--accessToken=abc token: \"xyz\""));
         assertEquals("(Session ID is [removed]", clean("(Session ID is token:1:2)"));
