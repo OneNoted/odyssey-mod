@@ -106,7 +106,7 @@ public final class Lines {
     }
 
     public static String refusal(Wire.Request request, String reason) {
-        if (request == null || request instanceof Wire.Observed) return null;
+        if (request == null || request instanceof Wire.Observed || request instanceof Wire.Action action && "finish".equals(action.action())) return null;
         return switch (reason) {
             case "too_long" -> "That message is too long.";
             case "unavailable", "unknown_message" -> "That’s no longer available.";

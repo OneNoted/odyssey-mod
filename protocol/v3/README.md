@@ -47,7 +47,7 @@ Admitted players can see their own progress and history, shop, wear looks and sw
 | `say` | A message in our own channel, or a reply |
 | `line` | A line of guild chat this account saw |
 | `event` | A guild event this account saw. The `event` object is exactly v2's, for all of its kinds (`../v2/client_guild_event_*.json`), and `actor` is v2's `actor_username` |
-| `do` | One action: `wear`, `buy`, `gift`, `swap`, `join`, `leave` |
+| `do` | One action: `wear`, `buy`, `gift`, `swap`, `join`, `leave`, `finish` |
 
 Keep text the player is still typing in the input box through disconnects and all access changes. Never send it to another channel.
 
@@ -71,6 +71,8 @@ After `hello`, Hall sends `access`. If admitted, the player receives `people` wi
 `me.quests` holds daily, weekly and guild quests. Each has an `id`, `kind`, instruction in `text`, `icon`, exact 64-bit `done` and `goal`, UTC `ends_at` and `state`. Cap the drawn bar at the goal. The count can go higher. Each quest has its own `coins` reward when Wallet is on. A weekly quest can have `other` with its own `text`, `done` and `goal`. Either route earns the same single reward. Guild quests include a contributor count in `people`.
 
 A quest starts `open`. A daily quest with `can_swap: true` can be replaced once per UTC day. Send its ID as `card` in a `do` frame with `action: "swap"`. The replacement gets a new ID in the same slot. A quest can be `settling` while Hall waits for a late reading. A `paid` quest earned its reward. A `finished` quest completed without payment. Quests need no claim.
+
+Wynncraft publishes personal counts only after a player leaves the world. To be paid at once, the mod sends `action: "finish"` with the `kind` the player just finished: `raid`, `war`, `world` or `lootrun`. Hall raises its own count by one and settles quests, XP and events. Wynncraft's later number only pays what goes beyond that count, so nothing is paid twice and a false report uses up a later real one. Each account can be 50 per kind ahead of Wynncraft. Without a report, play counts when Wynncraft publishes it.
 
 A `progress` moment names a quest or event by `id`, `text` and `icon`. The player added `by` towards `goal`. The bar now shows `done`, capped at the goal. These are 64-bit counts in the same units as the bar. A shared event has `guild: true` and shows the guild total. Only contributors receive their own progress. An event with `individual: true` shows only your progress against your own goal. Other events without a shared goal show participation out of one. When `must_join` is true, members must join first too.
 

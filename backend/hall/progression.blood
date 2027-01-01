@@ -120,12 +120,55 @@ priv fn progress_roster(mut db: pg.Conn, mut h: Hall, fresh: Roster)
         pg.Error.Server(e) if request_error(e.code) => { h.retry_quests = true; log("card_deal_failed",h.peers.len()); [] },
         _ => ?,
     }
-    if gains && !before.is_empty() && one(h.book.doc.root,"events") == "on" {
-        event_steps(mut db,mut h,fresh.refreshed_at)?
-    }
-    push_progress(mut db,mut h,before,if gains { fresh.refreshed_at.clone() } else { "" })?
+    announce_gains(mut db,mut h,before,if gains { fresh.refreshed_at.clone() } else { "" },awards)?
+}
+
+priv fn announce_gains(mut db: pg.Conn, mut h: Hall, before: Map<str,str>, seen: str, awards: Vec<Vec<str>>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { pg.Error } {
+    if !seen.is_empty() && !before.is_empty() && one(h.book.doc.root,"events") == "on" { event_steps(mut db,mut h,seen)? }
+    push_progress(mut db,mut h,before,seen)?
     cheer(mut db,mut h)?
     queue_awards(mut h,awards)
+}
+
+priv const UNCONFIRMED: u64 = 50
+
+priv fn finish_play(mut db: pg.Conn, mut h: Hall, i: u64, key: str, id: str, kind: str)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { pg.Error } {
+    let p = h.peers[i]
+    let uuid = p.account.uuid.clone()
+    let person = p.access.person.clone()
+    let admitted = p.admitted
+    let invited = event_access(p.access)
+    let ns = h.book.space
+    let played: Vec<str> = ["raid","war","world","lootrun"]
+    if !h.book.progression || !played.contains(kind) { return reject_request(mut db,mut h,i,key,id,"unavailable")? }
+    if limited(mut h.limits,"finish/$uuid",tick(),5,60000) { return reject_request(mut db,mut h,i,key,id,"slow_down")? }
+    let counters = rows(mut db,"""
+        SELECT home,joined,high+1 FROM $ns.counter JOIN linked_accounts ON minecraft_uuid=account
+        WHERE guild=$1 AND account=$2::uuid AND discord_user_id=$3 AND kind=$4 AND linked_at<=seen
+          AND (home!='$OUTSIDE' OR seen>=to_timestamp($5::bigint/1e9)) AND high-coalesce(told,high)<$UNCONFIRMED
+        ORDER BY seen DESC LIMIT 1
+        """,[h.book.guild.clone(),uuid.clone(),person.clone(),kind.clone(),"$admitted"])?
+    let changed: Set<str> = Set.new()
+    let _ = changed.insert(person.clone())
+    let before = private_progress(mut db,h,changed)?
+    changed.clear()
+    let at = std.time.format_rfc3339(std.sys.Clock.wall())
+    for row in counters {
+        let outside = row[0]==OUTSIDE
+        let r = Reading { account: uuid.clone(), home: row[0].clone(), joined: std.num.parse_i64(row[1]) ?? continue,
+            hidden: false, admitted: if outside { admitted } else { 0 }, invited: outside && invited }
+        r.stats.insert(kind.clone(),std.num.parse_i64(row[2]) ?? continue)
+        changed = record_roster(mut db,h.book,Roster { refreshed_at: at.clone(), readings: [r], players: h.roster.players.clone() },false)?
+    }
+    if changed.is_empty() { return reject_request(mut db,mut h,i,key,id,"unavailable")? }
+    send(mut h.peers[i],remember_ack(mut db,ns,key,Ack { id: id.clone(), ok: true },person)?)
+    h.retry_quests = true
+    let _ = settle_levels(mut db,h.book)?
+    let awards = cards_on_roster(mut db,h.book,at,[],[],false)?
+    h.retry_quests = false
+    announce_gains(mut db,mut h,before,at,awards)?
 }
 
 priv fn chat_credit(h: Hall, person: str, day: i64) -> bool {

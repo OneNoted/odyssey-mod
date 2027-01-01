@@ -180,12 +180,12 @@ priv fn finish_quests(mut db: pg.Conn,b: Book,at: str,speaker: str = "",member: 
     awards
 }
 
-priv fn cards_on_roster(mut db: pg.Conn, b: Book, at: str, accounts: Vec<str> = [], homes: Vec<str> = []) -> Vec<Vec<str>> needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+priv fn cards_on_roster(mut db: pg.Conn, b: Book, at: str, accounts: Vec<str> = [], homes: Vec<str> = [], deal: bool = true) -> Vec<Vec<str>> needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
     if !quests_on(b) || one(b.doc.root,"record") != "on" { return [] }
     let ns = b.space
     db.tx<Vec<Vec<str>>>({ mut tx: pg.Conn =>
         let _ = scalar(mut tx,"SELECT guild FROM $ns.settings WHERE guild=$1 FOR UPDATE",[b.guild.clone()])?
-        if personal_quests(b) { deal_cards(mut tx,b,at,accounts,homes)? }
+        if deal && personal_quests(b) { deal_cards(mut tx,b,at,accounts,homes)? }
         finish_quests(mut tx,b,at)?
     })?
 }

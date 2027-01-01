@@ -8,11 +8,12 @@ public interface Asks {
 
     void ask(Wire.Action action, Consumer<String> answer);
 
-    static Wire.Action buy(String item, long revision, int price) { return new Wire.Action(id(), "buy", null, item, null, null, null, revision, price); }
-    static Wire.Action wear(String slot, String item) { return new Wire.Action(id(), "wear", slot, item, null, null, null, null, null); }
+    static Wire.Action buy(String item, long revision, int price) { return new Wire.Action(id(), "buy", null, item, null, null, null, revision, price, null); }
+    static Wire.Action wear(String slot, String item) { return new Wire.Action(id(), "wear", slot, item, null, null, null, null, null, null); }
 
-    static Wire.Action swap(String quest) { return new Wire.Action(id(), "swap", null, null, null, quest, null, null, null); }
-    static Wire.Action join(String event) { return new Wire.Action(id(), "join", null, null, null, null, event, null, null); }
+    static Wire.Action swap(String quest) { return new Wire.Action(id(), "swap", null, null, null, quest, null, null, null, null); }
+    static Wire.Action join(String event) { return new Wire.Action(id(), "join", null, null, null, null, event, null, null, null); }
+    static Wire.Action finish(String kind) { return new Wire.Action(id(), "finish", null, null, null, null, null, null, null, kind); }
 
     static String reason(String refusal) {
         return switch (refusal) {
