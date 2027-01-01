@@ -160,13 +160,13 @@ test "wrong grants, clients, scopes and malformed profiles fail closed" {
     }
 }
 
-priv fn selection(mut db: pg.Conn, person: str, uuid: str) -> Selection
+priv fn selection(mut db: pg.Conn, person: str, uuid: str, login: str = "") -> Selection
     needs { std.sys.Random, std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
     let cookie = random_token()?
     let token = issue_link(mut db,person)?
     assert open_link(mut db,token,cookie,"state-$token")?
     let id = consume_code(mut db,cookie,"state-$token","code-$token")?
-    assert save_profiles(mut db,id,[Owned { uuid: uuid.clone(), username: "Quartz" }])?
+    assert save_profiles(mut db,id,[Owned { uuid: if login.is_empty() { uuid.clone() } else { login.clone() }, username: "Quartz" }])?
     let _ = choices(mut db,cookie,"csrf")?
     claim_profile(mut db,cookie,"csrf",uuid)? ?? fail .Codec("selection")
 }

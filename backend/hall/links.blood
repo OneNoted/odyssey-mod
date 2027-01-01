@@ -48,7 +48,12 @@ priv fn save_profiles(mut db: pg.Conn, attempt: str, profiles: Vec<Owned>) -> bo
         """,[attempt.clone(),std.json.encode(profiles)])? != ""
 }
 
-priv struct Options { person: str, profiles: Vec<Owned>, csrf: std.Redacted<str> }
+priv struct Options { person: str, profiles: Vec<Owned>, csrf: std.Redacted<str>, linked: Vec<Owned> = [] }
+
+priv fn linked_to(mut db: pg.Conn, person: str) -> Vec<Owned> needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+    rows(mut db,"SELECT minecraft_uuid,minecraft_username FROM linked_accounts WHERE discord_user_id=$1 ORDER BY is_main DESC,linked_at,minecraft_uuid",[person.clone()])?
+        .map { row => Owned { uuid: row[0].clone(), username: row[1].clone() } }
+}
 
 priv fn choices(mut db: pg.Conn, cookie: str, csrf: str) -> Option<Options>
     needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
@@ -60,7 +65,8 @@ priv fn choices(mut db: pg.Conn, cookie: str, csrf: str) -> Option<Options>
     if data.is_empty() { return .None }
     let profiles = std.json.decode<Vec<Owned>>(data[0][1]) ?? return .None
     if profiles.is_empty() { return .None }
-    .Some(Options { person: data[0][0].clone(), profiles, csrf: std.Redacted.new(csrf.clone()) })
+    let linked = linked_to(mut db,data[0][0])?
+    .Some(Options { person: data[0][0].clone(), profiles, csrf: std.Redacted.new(csrf.clone()), linked })
 }
 
 priv fn claim_profile(mut db: pg.Conn, cookie: str, csrf: str, uuid: str) -> Option<Selection>
@@ -72,6 +78,7 @@ priv fn claim_profile(mut db: pg.Conn, cookie: str, csrf: str, uuid: str) -> Opt
         """,[hash(cookie)])?
     if result.is_empty() || !std.crypto.ct_eq(result[0][3],hash(csrf)) { return .None }
     let profiles = std.json.decode<Vec<Owned>>(result[0][2]) ?? return .None
+    profiles.append_cloned(linked_to(mut db,result[0][1])?)
     let .Some(i) = profiles.find_index({ p => p.uuid == uuid }) else { return .None }
     let claim = hash(random_token()?)
     let id = scalar(mut db, """
