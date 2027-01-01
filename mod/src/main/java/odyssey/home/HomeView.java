@@ -27,6 +27,7 @@ import odyssey.ui.Theme;
 import odyssey.ui.Ui;
 
 public final class HomeView implements Ui.View {
+    static int timing() { return 1; }
     private final Faces faces;
     private final Clock clock;
     private final Door door;
