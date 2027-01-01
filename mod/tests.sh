@@ -20,7 +20,7 @@ mapfile -t classes < <(cd src/test/java && find . -name '*Test.java' ! -name Jar
     exit 1
 }
 one() {
-    LIBGL_ALWAYS_SOFTWARE=1 EGL_PLATFORM=surfaceless __EGL_VENDOR_LIBRARY_FILENAMES=/usr/share/glvnd/egl_vendor.d/50_mesa.json timeout 120 "$java/java" -Xmx400m -Djava.awt.headless=true -Djdk.net.hosts.file=src/test/hosts -Dgoldens=src/test/goldens \
+    LIBGL_ALWAYS_SOFTWARE=1 EGL_PLATFORM=surfaceless __EGL_VENDOR_LIBRARY_FILENAMES=/usr/share/glvnd/egl_vendor.d/50_mesa.json timeout 120 "$java/java" -Xmx400m -Djava.awt.headless=true -Dorg.lwjgl.system.SharedLibraryExtractPath="$out/lwjgl-$1" -Djdk.net.hosts.file=src/test/hosts -Dgoldens=src/test/goldens \
         -Dframes=../protocol/v3/frames.json -Dbranding=../branding.toml --enable-native-access=ALL-UNNAMED \
         -cp "$out:src/main/resources:src/test/resources:src/preview/resources:$jars" org.junit.platform.console.ConsoleLauncher execute \
         --select-class "$1" --disable-banner --details=tree --disable-ansi-colors >"$out/$1.log" 2>&1

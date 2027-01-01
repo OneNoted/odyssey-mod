@@ -34,7 +34,7 @@ jobs:
     if: >-
       !cancelled() && (github.event_name == 'pull_request' ||
       (needs.select.result == 'success' && needs.select.outputs.tree))
-    runs-on: *runner
+    runs-on: &fast ubuntu-24.04-arm
     timeout-minutes: 20
     permissions: {contents: read}
     outputs: {artifact: "${{ steps.archive.outputs.artifact-id }}"}
@@ -79,7 +79,7 @@ jobs:
         env: {GRADLE_KEY: "${{ secrets.GRADLE_KEY }}"}
         run: |
           [[ -z $GRADLE_KEY ]] || export GRADLE_ENCRYPTION_KEY=$GRADLE_KEY
-          egl=.build/egl/$ImageOS-$ImageVersion
+          egl=.build/egl/$ImageOS-$ImageVersion-$(uname -m)
           if [[ ! -d $egl ]]; then
             rm -rf .build/egl && mkdir -p "$egl"
             sudo apt-get update -qq && (cd "$egl" && apt-get download -qq libegl1 libegl-mesa0)
@@ -108,7 +108,7 @@ jobs:
   warm:
     needs: select
     if: needs.select.result == 'success' && !needs.select.outputs.tree
-    runs-on: *runner
+    runs-on: *fast
     timeout-minutes: 20
     permissions: {contents: read}
     steps:
