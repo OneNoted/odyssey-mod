@@ -131,6 +131,20 @@ test "replay starts at the slower consumer and never repeats a link or overwrite
         let _ = rows(mut db,"UPDATE pg_temp.audit_cursor SET seq=11")?
         let current = restore_gateway(mut db,mut svc,bus)? ?? fail NotFound {}
         assert current.seq==12
+        let lock = staff_schema()?
+        defer drop_staff(move lock)
+        svc.config.audit_copy = "77"
+        svc.config.staff_guild = "70"
+        install_staff(mut db,staff_journal(svc.config) ?? fail NotFound {})?
+        assert restore_gateway(mut db,mut svc,bus)?.is_none()
+        assert audit_ingest(mut db,staff_journal(svc.config) ?? fail NotFound {},AuditFrame { session: "$session", seq: 7, at: 1,
+            kind: "GUILD_CREATE", data: r#"{"id":"70","members":[],"threads":[]}"# })?
+        bus.staff.saved.store(7,.Release)
+        svc.live.gateway.online = true
+        checkpoint_gateway(mut db,mut svc,bus,100000)?
+        assert (restore_gateway(mut db,mut svc,bus)? ?? fail NotFound {}).seq == 12
+        let _ = db.simple_query("UPDATE pg_temp.gateway_session SET staff_needed=9")?
+        assert (restore_gateway(mut db,mut svc,bus)? ?? fail NotFound {}).seq == 7 && bus.staff.saved.load(.Acquire) == 7
         let _ = svc.config.features.pop()?
         assert restore_gateway(mut db,mut svc,bus)?.is_none()
         svc.config.features.push(.Audit)

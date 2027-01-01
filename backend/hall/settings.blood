@@ -147,7 +147,8 @@ priv fn install_book(mut db: pg.Conn, cfg: Config) -> Book needs { std.sys.Net, 
             CREATE TABLE IF NOT EXISTS $space.gateway_session(
                 application text PRIMARY KEY, guild text NOT NULL, intents bigint NOT NULL, session_id text NOT NULL,
                 resume_url text NOT NULL, seq bigint NOT NULL, commands bigint NOT NULL,
-                audit_needed bigint NOT NULL, seen timestamptz NOT NULL DEFAULT now())
+                audit_needed bigint NOT NULL, seen timestamptz NOT NULL DEFAULT now());
+            ALTER TABLE $space.gateway_session ADD COLUMN IF NOT EXISTS staff_needed bigint NOT NULL DEFAULT 0
             """)?
         install_room(mut tx,space)?
         if owns(cfg,.Progression) { install_progression(mut tx,space)? }
@@ -162,6 +163,7 @@ priv fn install_book(mut db: pg.Conn, cfg: Config) -> Book needs { std.sys.Net, 
         if owns(cfg,.Audit) {
             install_audit(mut tx,AuditLog { guild: b.guild.clone(), channel: cfg.audit_channel.clone(), bot: cfg.application.clone(), ns: space.clone() })?
             import_audit(mut tx,mut b)?
+            if staff_journal(cfg) is .Some(log) { install_staff(mut tx,log)? }
         }
         b
     })?

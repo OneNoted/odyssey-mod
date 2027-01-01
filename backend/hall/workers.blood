@@ -38,6 +38,7 @@ priv struct Bus {
     received: std.sync.Atomic<u64> = std.sync.Atomic.new(0),
     last_event: std.sync.Atomic<i64> = std.sync.Atomic.new(0),
     audit: AuditBus = AuditBus {},
+    staff: AuditBus = AuditBus {},
     stop: std.sync.Atomic<bool> = std.sync.Atomic.new(false),
     disconnected: std.sync.Channel<bool> = std.sync.Channel.new(1),
     start: std.sync.Channel<GatewayStart> = std.sync.Channel.new(1),
@@ -74,6 +75,7 @@ priv fn release_bus(move bus: Bus) {
     let _ = bus.last_event.into_inner()
     let _ = bus.received.into_inner()
     release_audit(move bus.audit)
+    release_audit(move bus.staff)
     release_alarm(move bus.identity)
     bus.disconnected.release()
     bus.start.release()
@@ -185,7 +187,7 @@ priv fn wait_for_lock(connection: pg.Config)
     let _ = waiter.simple_query("SET client_connection_check_interval=1000; SELECT pg_advisory_xact_lock(7633174703761304684)")?
 }
 
-priv fn gateway_worker(bus: Bus, rest: discord.Rest, connection: pg.Config, audit: bool, events: bool, check: str)
+priv fn gateway_worker(bus: Bus, rest: discord.Rest, connection: pg.Config, audit: bool, events: bool, check: str, staff: str)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, tls.Tls, crypto.Crypto } {
     defer { let _ = bus.disconnected.try_send(true) }
     let start = bus.start.recv() ?? return
@@ -205,6 +207,7 @@ priv fn gateway_worker(bus: Bus, rest: discord.Rest, connection: pg.Config, audi
             if event is .Dispatch { data, .. } && !json_input(data) { return }
             if event is .Ready { seq, .. } { bus.received.store(seq,.Release) }
             let forward = !audit || audit_capture(bus.audit,event,now/1000000,check,bus.updates.len()>=128)
+            if !staff.is_empty() { let _ = audit_capture(bus.staff,event,now/1000000,"",false,staff) }
             if forward && !(event is .Dispatch { kind: "READY", .. }) {
                 if bus.updates.try_send(.Gateway(event.clone())).is_err() { bus.stop.store(true,.Release); bus.wake.wake(); return }
                 bus.wake.wake()
@@ -217,6 +220,10 @@ priv fn gateway_worker(bus: Bus, rest: discord.Rest, connection: pg.Config, audi
         if !extra || !(reason is .InvalidIntents || reason is .DisallowedIntents) { break }
         bus.audit.reduced.store(true,.Release)
         arm_audit(bus.audit.store,0)
+        if !staff.is_empty() {
+            bus.staff.reduced.store(true,.Release)
+            arm_audit(bus.staff.store,0)
+        }
     }
     report_back(bus,.Offline)
 }
@@ -328,7 +335,7 @@ priv fn supervise(mut db: pg.Conn, mut svc: Service, listener: std.os.Fd, stop: 
     let poll = std.sys.Poll.open()?
     defer std.sys.Poll.close(mut poll)?
     let wake = poll.waker(std.sys.Token { raw: 0 })?
-    let bus = Bus { lab: svc.config.lab, audit: audit_alarms(wake), identity: AuditAlarm { poll: .Some(wake.share()) },
+    let bus = Bus { lab: svc.config.lab, audit: audit_alarms(wake), staff: audit_alarms(wake), identity: AuditAlarm { poll: .Some(wake.share()) },
         event_send: AuditAlarm { at: std.sync.Atomic.new(std.u64.MAX), poll: .Some(wake.share()) },
         land_send: AuditAlarm { poll: .Some(wake.share()) }, copies: AuditAlarm { poll: .Some(wake.share()) }, wake: move wake }
     defer release_bus(move bus)
@@ -348,6 +355,10 @@ priv fn supervise(mut db: pg.Conn, mut svc: Service, listener: std.os.Fd, stop: 
         workers.push_linear(fork { audit_worker(bus,rest,cfg,connection,.Files,bus.audit.files) })
         workers.push_linear(fork { audit_worker(bus,rest,cfg,connection,.Posts,bus.audit.posts) })
         workers.push_linear(fork { audit_worker(bus,rest,cfg,connection,.Recovery,bus.audit.recovery) })
+        workers.push_linear(fork { audit_worker(bus,rest,cfg,connection,.Store,bus.staff.store,true) })
+        workers.push_linear(fork { audit_worker(bus,rest,cfg,connection,.Files,bus.staff.files,true) })
+        workers.push_linear(fork { audit_worker(bus,rest,cfg,connection,.Posts,bus.staff.posts,true) })
+        workers.push_linear(fork { audit_worker(bus,rest,cfg,connection,.Recovery,bus.staff.recovery,true) })
         workers.push_linear(fork { copy_worker(bus,rest,cfg,connection) })
         workers.push_linear(fork { metrics_worker(bus,cfg.metric_prefix,connection) })
         workers.push_linear(fork { automation_worker(bus,rest,cfg,connection) })
@@ -355,7 +366,7 @@ priv fn supervise(mut db: pg.Conn, mut svc: Service, listener: std.os.Fd, stop: 
         workers.push_linear(fork { login_worker(bus,rest,cfg,bus.proofs) })
         workers.push_linear(fork { login_worker(bus,rest,cfg,bus.proofs) })
         workers.push_linear(fork {
-            gateway_worker(bus,rest,connection,owns(cfg,.Audit),owns(cfg,.Progression),cfg.check_channel)
+            gateway_worker(bus,rest,connection,owns(cfg,.Audit),owns(cfg,.Progression),cfg.check_channel,if staff_journal(cfg).is_some() { cfg.staff_guild.clone() } else { "" })
         })
         workers.push_linear(fork { sync_worker(bus,rest,cfg) })
         workers.push_linear(fork { webhook_worker(bus,rest,bus.bridge,cfg.wire.item_prefix) })

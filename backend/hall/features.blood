@@ -39,6 +39,9 @@ priv fn channel_issues(cfg: Config, mut issues: Vec<str>) {
         if id.is_empty() && !required { continue }
         if !snowflake(id) || !channels.insert(id.clone()) { issues.push("$key needs a separate Discord channel ID") }
     }
+    if !cfg.staff_guild.is_empty() && (!snowflake(cfg.staff_guild) || cfg.staff_guild == cfg.room.guild || cfg.audit_copy.is_empty()) {
+        issues.push("HALL_STAFF_GUILD needs the ID of another server and HALL_AUDIT_COPY")
+    }
 }
 
 priv const FFA_CODE: str = "odyssey_ffa"

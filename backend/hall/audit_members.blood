@@ -93,7 +93,7 @@ priv fn audit_member(mut db: pg.Conn, log: AuditLog, kind: str, data: std.json.V
     let roles: Vec<str> = []
     for role in audit_roles(member) { roles.push("<@&$role>") }
     fact_field(mut base,if departure || ban { "Former roles" } else { "Roles" },std.text.join(roles," "))
-    let name = scalar(mut db,"SELECT minecraft_username FROM identity_links WHERE discord_user_id=$1",[id.clone()])?
+    let name = if log.ns == STAFF { "" } else { scalar(mut db,"SELECT minecraft_username FROM identity_links WHERE discord_user_id=$1",[id.clone()])? }
     if !name.is_empty() { fact_field(mut base,"Wynncraft",audit_quote(name),true) }
     audit_queue(mut db,log,base)?
 }

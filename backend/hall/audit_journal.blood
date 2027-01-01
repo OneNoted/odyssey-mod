@@ -8,7 +8,7 @@ priv struct AuditLog {
 priv fn install_audit(mut db: pg.Conn, log: AuditLog) needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
     let ns = log.ns
     if ns == "hall" { let _ = db.simple_query("CREATE SCHEMA IF NOT EXISTS hall")? }
-    else if ns != "pg_temp" { fail .Config("audit schema") }
+    else if ns != "pg_temp" && ns != STAFF { fail .Config("audit schema") }
     let _ = db.simple_query("""
         CREATE TABLE IF NOT EXISTS $ns.audit_scan(guild text PRIMARY KEY,started bigint NOT NULL,checked bigint NOT NULL);
         CREATE TABLE IF NOT EXISTS $ns.audit_groups(head bigint PRIMARY KEY, members bigint[] NOT NULL);

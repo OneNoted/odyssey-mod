@@ -14,6 +14,14 @@ priv fn gateway_intents(audit: bool, events: bool) -> discord.Intents {
     discord.Intents { bits: discord.Intents.for_bot(audit).bits | (if events { 65536u64 } else { 0u64 }) }
 }
 
+priv fn audit_recorded(mut db: pg.Conn, ns: str, guild: str, session: u64) -> Option<u64> needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+    (try std.num.parse_u64(scalar(mut db,"""
+        SELECT seq FROM $ns.audit_cursor c JOIN $ns.audit_context s ON s.kind='seed' AND s.id=c.guild
+        WHERE c.guild=$1 AND c.session=$2 AND s.body=to_jsonb(c.session)
+          AND s.seen+interval '30 days'>now()+interval '90 seconds'
+        """,[guild.clone(),"$session"])?)).ok()
+}
+
 priv fn restore_gateway(mut db: pg.Conn, mut svc: Service, bus: Bus) -> Option<discord.Resume>
     needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
     let ns = svc.hall.book.space
@@ -21,7 +29,7 @@ priv fn restore_gateway(mut db: pg.Conn, mut svc: Service, bus: Bus) -> Option<d
     let audit = owns(cfg,.Audit)
     let intents = gateway_intents(audit,owns(cfg,.Progression))
     let state = rows(mut db,"""
-        SELECT session_id,resume_url,seq,commands,audit_needed FROM $ns.gateway_session
+        SELECT session_id,resume_url,seq,commands,audit_needed,staff_needed FROM $ns.gateway_session
         WHERE application=$1 AND guild=$2 AND intents=$3 AND seen>now()-interval '90 seconds'
         """,[cfg.application.clone(),cfg.room.guild.clone(),"${intents.bits}"])?
     if state.is_empty() { return .None }
@@ -32,13 +40,15 @@ priv fn restore_gateway(mut db: pg.Conn, mut svc: Service, bus: Bus) -> Option<d
     if audit {
         let session = audit_session(row[0])
         let needed = std.num.parse_u64(row[4]) ?? fail .Codec("audit sequence")
-        let recorded = scalar(mut db,"""
-            SELECT seq FROM $ns.audit_cursor c JOIN $ns.audit_context s ON s.kind='seed' AND s.id=c.guild
-            WHERE c.guild=$1 AND c.session=$2 AND s.body=to_jsonb(c.session)
-              AND s.seen+interval '30 days'>now()+interval '90 seconds'
-            """,[cfg.room.guild.clone(),"$session"])?
-        let saved = std.num.parse_u64(recorded) ?? return .None
+        let saved = audit_recorded(mut db,ns,cfg.room.guild,session)? ?? return .None
         if saved < needed { resume = std.num.min(seq,saved) }
+        if staff_journal(cfg).is_some() {
+            let kept = staff_recorded(mut db,cfg.staff_guild,session)? ?? return .None
+            if kept < (std.num.parse_u64(row[5]) ?? fail .Codec("audit sequence")) { resume = std.num.min(resume,kept) }
+            bus.staff.session.store(session,.Release)
+            bus.staff.seen.store(resume,.Release)
+            bus.staff.saved.store(std.num.min(resume,kept),.Release)
+        }
         bus.audit.session.store(session,.Release)
         bus.audit.seen.store(resume,.Release)
         bus.audit.saved.store(std.num.min(resume,saved),.Release)
@@ -53,10 +63,10 @@ priv fn begin_gateway(mut db: pg.Conn, mut svc: Service, event: discord.Event)
     let .Ready { session, url, seq, intents, .. } = event else { return }
     let ns = svc.hall.book.space
     let _ = rows(mut db,"""
-        INSERT INTO $ns.gateway_session(application,guild,intents,session_id,resume_url,seq,commands,audit_needed)
-        VALUES ($1,$2,$3,$4,$5,$6,$6,$6)
+        INSERT INTO $ns.gateway_session(application,guild,intents,session_id,resume_url,seq,commands,audit_needed,staff_needed)
+        VALUES ($1,$2,$3,$4,$5,$6,$6,$6,$6)
         ON CONFLICT(application) DO UPDATE SET guild=excluded.guild,intents=excluded.intents,session_id=excluded.session_id,
-          resume_url=excluded.resume_url,seq=$6,commands=$6,audit_needed=$6,seen=now()
+          resume_url=excluded.resume_url,seq=$6,commands=$6,audit_needed=$6,staff_needed=$6,seen=now()
         """,[svc.config.application.clone(),svc.config.room.guild.clone(),"$intents",session.clone(),url.clone(),"$seq"])?
     svc.live.gateway = GatewayProgress { seq, commands: seq, saved: seq }
 }
@@ -71,9 +81,10 @@ priv fn checkpoint_gateway(mut db: pg.Conn, mut svc: Service, bus: Bus, now: u64
     if !progress.online || (progress.saved==progress.seq && now<progress.renew) { return }
     let ns = svc.hall.book.space
     let needed = std.num.min(progress.seq,bus.audit.saved.load(.Acquire))
+    let staff = std.num.min(progress.seq,bus.staff.saved.load(.Acquire))
     let _ = rows(mut db,"""
-        UPDATE $ns.gateway_session SET seq=$2,commands=$3,audit_needed=$4,seen=now() WHERE application=$1
-        """,[svc.config.application.clone(),"${progress.seq}","${progress.commands}","$needed"])?
+        UPDATE $ns.gateway_session SET seq=$2,commands=$3,audit_needed=$4,staff_needed=$5,seen=now() WHERE application=$1
+        """,[svc.config.application.clone(),"${progress.seq}","${progress.commands}","$needed","$staff"])?
     svc.live.gateway.saved = progress.seq
     svc.live.gateway.renew = now+15000
 }
