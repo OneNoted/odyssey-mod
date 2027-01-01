@@ -26,6 +26,8 @@ import java.util.Map;
 import java.util.Random;
 import java.util.stream.Stream;
 import javax.imageio.ImageIO;
+import odyssey.Screen;
+import odyssey.preview.Preview.Stage;
 import odyssey.preview.Scratch;
 import odyssey.settings.Settings;
 import org.junit.jupiter.api.Test;
@@ -135,6 +137,21 @@ final class TerrainTest {
             assertFalse(WorldMap.wantsLand(false));
             Settings.MAP_LAND.set(false);
             assertFalse(WorldMap.wantsLand(true));
+        } finally {
+            Settings.MAP_LAND.set(true);
+        }
+    }
+
+    @Test
+    void theMapSaysWhenItsLandIsOffAndTurnsItOn() {
+        try {
+            Stage stage = Screen.stage(2, true);
+            stage.map(0, 0, -99);
+            assertThrows(IllegalArgumentException.class, () -> stage.hover("Turn on"));
+            Settings.MAP_LAND.set(false);
+            stage.press("Turn on");
+            assertTrue(Settings.MAP_LAND.get());
+            assertThrows(IllegalArgumentException.class, () -> stage.hover("Turn on"));
         } finally {
             Settings.MAP_LAND.set(true);
         }
