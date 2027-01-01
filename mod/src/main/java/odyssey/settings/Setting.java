@@ -17,7 +17,7 @@ public final class Setting<T> {
             return switch (raw.toLowerCase(Locale.ROOT)) {
                 case "on", "true" -> true;
                 case "off", "false" -> false;
-                default -> throw new IllegalArgumentException("Use on or off.");
+                default -> throw new IllegalArgumentException("It's either on or off");
             };
         }
 
@@ -32,9 +32,9 @@ public final class Setting<T> {
                 int value = Integer.parseInt(raw.endsWith(unit) ? raw.substring(0, raw.length() - unit.length()) : raw);
                 if (value >= min && value <= max) return value;
             } catch (NumberFormatException wrong) {
-                throw new IllegalArgumentException("Use a whole number from %d to %d.".formatted(min, max), wrong);
+                throw new IllegalArgumentException("That has to be a whole number from %d to %d".formatted(min, max), wrong);
             }
-            throw new IllegalArgumentException("Use a whole number from %d to %d.".formatted(min, max));
+            throw new IllegalArgumentException("That has to be a whole number from %d to %d".formatted(min, max));
         }
 
         @Override
@@ -45,7 +45,7 @@ public final class Setting<T> {
         @Override
         public String read(String raw) {
             for (String option : options) if (option.equalsIgnoreCase(raw)) return option;
-            throw new IllegalArgumentException("Use one of: " + String.join(", ", options) + ".");
+            throw new IllegalArgumentException("Pick one of these: " + String.join(", ", options));
         }
     }
 
@@ -53,7 +53,7 @@ public final class Setting<T> {
         @Override
         public String read(String raw) {
             if (raw.matches(shape)) return raw;
-            throw new IllegalArgumentException("That value doesn't work here.");
+            throw new IllegalArgumentException("That doesn't work here");
         }
 
         @Override

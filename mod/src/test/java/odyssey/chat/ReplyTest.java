@@ -55,15 +55,15 @@ class ReplyTest {
         assertNull(Lines.refusal(odyssey.net.Asks.finish("war"), "unavailable"));
         var say = new Wire.Say("a", "private", null);
         assertEquals("private", Lines.draft(say));
-        assertEquals("That message is too long.", Lines.refusal(say, "too_long"));
+        assertEquals("That's too long", Lines.refusal(say, "too_long"));
         for (String code : ("no_access invalid invalid_id too_long slow_down unknown_message no_relay unknown_author unknown_actor "
             + "observer_inactive capability_missing membership_changed not_corroborated event_rate_limited internal_error unavailable "
             + "not_owned already_owned too_expensive").split(" ")) {
             String wording = Lines.refusal(say, code);
             assertFalse(wording.isBlank() || wording.contains(code));
         }
-        assertEquals("Your message wasn't sent.", Lines.refusal(say, "future_code"));
-        assertEquals("You're sending too fast. Wait a few seconds.", Lines.refusal(say, "slow_down"));
+        assertEquals("That didn't send", Lines.refusal(say, "future_code"));
+        assertEquals("Slow down, give it a few seconds", Lines.refusal(say, "slow_down"));
         assertEquals(Lines.reply("m") + "private", Lines.draft(new Wire.Say("b", "private", "m")));
     }
 

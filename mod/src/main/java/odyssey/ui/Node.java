@@ -19,6 +19,7 @@ public final class Node {
     private List<String> words = List.of();
     int scale = 1, color, lines, align;
     Consumer<Paint> paint, under;
+    Consumer<String> told;
     Node parent, twin, from;
     boolean scrolls, yields, modal, busy, ringed, bare, beside;
     String key, label, role = "", value = "", help = "", lock, tip;
@@ -127,6 +128,7 @@ public final class Node {
     public Node tip(String name) { tip = name; return this; }
     public Node beside() { beside = true; return this; }
     public Node lock(String reason) { lock = reason; return this; }
+    public Node lock(String reason, Consumer<String> told) { this.told = told; return lock(reason); }
     public Node busy() { busy = true; lock = "Working"; return this; }
 
     public Node twin(Node control) { twin = control; return this; }

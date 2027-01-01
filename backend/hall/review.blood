@@ -4,7 +4,7 @@ priv struct ApplicationJob {
     interaction: discord.Interaction, message: str, permissions: u64 = 0, space: str = "pg_temp", roster: Roster = Roster {},
 }
 
-priv const REVIEW_CHANGED: str = "The review changed. Open the latest card before trying again."
+priv const REVIEW_CHANGED: str = "Someone got to this first, open the latest card"
 
 priv fn review_uuid(raw: str) -> Option<str> {
     if raw.len() != 32 { return .None }
@@ -22,13 +22,13 @@ priv fn review_control(mut db: pg.Conn, job: ApplicationJob, roles: Vec<str>, tr
     if !outcome && (parts.len() != 6 || parts[0] != "odyssey_review") { return applicant_note(REVIEW_CHANGED) }
     let id = if outcome { parts[1].clone() } else { review_uuid(parts[2]) ?? return applicant_note(REVIEW_CHANGED) }
     let settings = std.json.Value.parse(scalar(mut db,"SELECT document FROM application_settings FOR SHARE")?) ?? return applicant_note(REVIEW_CHANGED)
-    let staff = std.json.decode<ReviewRoles>(field(settings,"staff_roles").encode()) ?? return applicant_note("Set staff roles in /settings first.")
+    let staff = std.json.decode<ReviewRoles>(field(settings,"staff_roles").encode()) ?? return applicant_note("Nobody's set the staff roles in /settings yet")
     let manager = has_any(roles,staff.managers)
     let voter = has_any(roles,staff.voters)
     let inviter = manager || has_any(roles,staff.inviters)
-    if !voter && !inviter { return applicant_note("You need a voter, manager or inviter role for that.") }
+    if !voter && !inviter { return applicant_note("You need a voter, manager or inviter role for that") }
     let a = application(mut db,id,tracks)? ?? return applicant_note(REVIEW_CHANGED)
-    if a.discord_user_id == actor { return applicant_note("Someone else needs to review your application.") }
+    if a.discord_user_id == actor { return applicant_note("Nice try, someone else has to review yours") }
     let op = if outcome { "sent" } else { parts[1].clone() }
     let cycle = if outcome { "${a.review_cycle}" } else { parts[4].clone() }
     let retry = op.starts_with("retry-") && i.kind == 3
@@ -46,21 +46,21 @@ priv fn review_control(mut db: pg.Conn, job: ApplicationJob, roles: Vec<str>, tr
         [a.id.clone(),i.id.text()])?.is_empty() { return applicant_note("Already recorded.") }
     let current = outcome || (cycle == "${a.review_cycle}" && parts[5] == review_state(a))
     if op == "up" || op == "down" {
-        if !voter { return applicant_note("You need a voter role. ${role_list(staff.voters)}") }
+        if !voter { return applicant_note("You need a voter role for that: ${role_list(staff.voters)}") }
         if !current || i.kind != 3 || (a.state != "submitted" && a.state != "queued") { return applicant_note(REVIEW_CHANGED) }
         review_vote(mut db,a,op,i)?
         return applicant_note("Vote recorded.")
     }
     if op == "sent" {
-        if !inviter { return applicant_note("You need an inviter role. ${role_list(staff.inviters)}") }
-        if a.state == "invited" { return applicant_note("The invite was already marked as sent.") }
-        if current && i.kind == 3 && change_review(mut db,a,i,op,ReviewInput {})? { return applicant_note("Invite marked as sent.") }
+        if !inviter { return applicant_note("You need an inviter role for that: ${role_list(staff.inviters)}") }
+        if a.state == "invited" { return applicant_note("Already marked as sent") }
+        if current && i.kind == 3 && change_review(mut db,a,i,op,ReviewInput {})? { return applicant_note("Invite marked as sent") }
         return applicant_note(REVIEW_CHANGED)
     }
     let options = review_options(a,queue_open(mut db,settings,a.track,a.route.prefix,job.roster)?)
     if op == "help" { return review_help(a,settings,staff,options) }
     if current && i.kind == 3 && (op == "thread" || op == "bell") { return request_access(mut db,job,a,staff,roles,op)? }
-    if !manager { return applicant_note("You need a manager role. ${role_list(staff.managers)}") }
+    if !manager { return applicant_note("You need a manager role for that: ${role_list(staff.managers)}") }
     if op == "voters" { return voters(mut db,a,settings)? }
     if retry { op = op[6..].clone() }
     let lifecycle = op == "reopen" || op == "close" || op == "joined"
@@ -68,27 +68,27 @@ priv fn review_control(mut db: pg.Conn, job: ApplicationJob, roles: Vec<str>, tr
     let input = ReviewInput {}
     if i.kind == 5 {
         if !dialog { return applicant_note(REVIEW_CHANGED) }
-        input = save_review_input(mut db,a,i,cycle,op)? ?? return applicant_note("Check the fields and try again.")
-        if op != "reject" && op != "joined" && input.note.trim().is_empty() { return retry_review(i,"Enter a reason.") }
+        input = save_review_input(mut db,a,i,cycle,op)? ?? return applicant_note("Something in there's off, try again")
+        if op != "reject" && op != "joined" && input.note.trim().is_empty() { return retry_review(i,"I need a reason") }
     }
     if (!current && !retry) || (!outcome && !retry && parts[3] != "${a.revision}") { return retry_review(i,REVIEW_CHANGED) }
     if lifecycle {
         if !allowed_change(a,op) { return retry_review(i,REVIEW_CHANGED) }
         if i.kind == 3 { return manager_dialog(mut db,a,actor,cycle,op,options)? }
         if change_review(mut db,a,i,op,input)? { return applicant_note("Application updated.") }
-        return retry_review(i,"A newer application is already open.")
+        return retry_review(i,"They already have a newer application open")
     }
     if options.is_empty() { return retry_review(i,REVIEW_CHANGED) }
     if op == "override" && i.kind == 3 { return manager_dialog(mut db,a,actor,cycle,op,options)? }
     let choice = if op == "override" { input.choice.clone() ?? "" } else { op.clone() }
     if !options.contains(choice) { return retry_review(i,REVIEW_CHANGED) }
-    let rule = decision_rule(settings,a,choice) ?? return retry_review(i,"This rule isn't set up right. Check it in /settings.")
+    let rule = decision_rule(settings,a,choice) ?? return retry_review(i,"This rule's not set up right, check /settings")
     let gate = review_gate(a,choice,rule)
     let need = gate_text(gate)
-    if op != "override" && !need.is_empty() { return retry_review(i,"${decision_name(choice)} needs $need.") }
+    if op != "override" && !need.is_empty() { return retry_review(i,"${decision_name(choice)} needs $need") }
     if op == "reject" && i.kind == 3 { return manager_dialog(mut db,a,actor,cycle,op,options)? }
     record_decision(mut db,a,i,choice,gate,input,op == "override")?
-    applicant_note("**${decision_name(choice)}** recorded for <@${a.discord_user_id}>.")
+    applicant_note("**${decision_name(choice)}** recorded for <@${a.discord_user_id}>")
 }
 
 priv fn review_reply(mut db: pg.Conn, job: ApplicationJob, roles: Vec<str>, tracks: Map<str,Track>) -> discord.Reply

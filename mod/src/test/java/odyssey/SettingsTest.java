@@ -225,7 +225,7 @@ final class SettingsTest {
         assertEquals(60, Settings.PING_VOLUME.get());
         assertEquals("Chime", Settings.PING_SOUND.get());
         assertEquals(1, problems.size());
-        assertTrue(problems.getFirst().contains("Use a whole number from 0 to 100."), problems.getFirst());
+        assertTrue(problems.getFirst().contains("That has to be a whole number from 0 to 100"), problems.getFirst());
     }
 
     @Test

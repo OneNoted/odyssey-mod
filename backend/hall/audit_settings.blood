@@ -48,8 +48,8 @@ priv fn audit_access(svc: Service) -> str {
     }
     let text = "**Destination**  ·  <#$channel>\n-# Message history 30 days  ·  Files 14 days  ·  Search 90 days"
     if !missing.is_empty() { text.push("\n⚠ Missing in the log channel  ·  ${std.text.join(missing,", ")}") }
-    if mask & 128 == 0 { text.push("\n⚠ Without View Audit Log the bot can't see which moderator did something.") }
-    if mask & 32 == 0 { text.push("\n⚠ Without Manage Server the bot can't see which invite someone used.") }
+    if mask & 128 == 0 { text.push("\n⚠ Can't tell which mod did what without View Audit Log") }
+    if mask & 32 == 0 { text.push("\n⚠ Can't tell which invite people used without Manage Server") }
     text
 }
 

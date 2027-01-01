@@ -31,7 +31,7 @@ public final class ShopView implements Ui.View {
     private Model.Snapshot data;
     private Looks looks;
     private int version = -1, page;
-    private String pick, trouble = "", slot, item;
+    private String pick, trouble = "", said = "", slot, item;
     private Look offer;
     private boolean busy, arrows;
     private Model.Me worn;
@@ -68,7 +68,7 @@ public final class ShopView implements Ui.View {
     private void choose(int at) {
         pick = shelf().get(at).id();
         page = at / PAGE;
-        trouble = "";
+        trouble = said = "";
         offer = null;
     }
 
@@ -189,7 +189,7 @@ public final class ShopView implements Ui.View {
             if (tried.title() != null) middle(p, SIDE, tried.title().words(), 96, t.soft);
             middle(p, SIDE, look.text(), 114, Theme.TEXT);
             middle(p, SIDE, state, 126, t.bare);
-            middle(p, SIDE, trouble, 162, Theme.DANGER);
+            middle(p, SIDE, trouble.isEmpty() ? said : trouble, 162, trouble.isEmpty() ? t.soft : Theme.DANGER);
         });
         pager(side, parts);
         if (state.isEmpty() && look.price() != null && pays()) side.with(price(Kit.edels(ui, look.price(), "", Theme.TEXT, 1), SIDE, 125));
@@ -201,14 +201,14 @@ public final class ShopView implements Ui.View {
         long missing = has ? 0 : missing(look);
         if (busy) (offer != null && !has ? act.kids().getFirst() : act).busy();
         else if (missing > 0) {
-            act.lock("Too expensive");
-            if (trouble.isEmpty()) {
+            act.lock("Too expensive", line -> said = line == null ? "" : line);
+            if (trouble.isEmpty() && said.isEmpty()) {
                 Node amount = Kit.edels(ui, missing, "", Theme.TEXT, 1);
                 int words = ui.type().width("to go", false);
                 side.with(price(Node.row(amount, Node.text("to go", t.bare).at(amount.wide() + 4, 1)).size(amount.wide() + 3 + words, 10), SIDE, 161));
             }
         }
-        side.with(centred(act).at(0, 138));
+        side.with(centred(act).key("act").at(0, 138));
         return side;
     }
 

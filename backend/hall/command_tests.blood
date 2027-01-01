@@ -76,7 +76,7 @@ test "Discord sends a private link to ranked members only and limits them to fiv
         assert nonce(token)?.len() == 32
         assert open_link(mut db,token,"cookie","state")?
         for _ in 0..4 { assert !issue_link(mut db,"1")?.is_empty() }
-        assert (command(mut db,mut svc,"link")? ?? fail NotFound {}).body.contains("Too many")
+        assert (command(mut db,mut svc,"link")? ?? fail NotFound {}).body.contains("a lot of links")
         assert !issue_link(mut db,"2")?.is_empty()
         let _ = rows(mut db,"UPDATE link_attempts SET created_at=now()-interval '11 minutes'")?
         assert !issue_link(mut db,"1")?.is_empty()
@@ -107,7 +107,7 @@ test "unlink confirms one sealed button for its actor and revokes live sessions"
         let again = command(mut db,mut svc,"unlink")? ?? fail NotFound {}
         let fresh = between(again.body,marker,"\"")
         assert fresh != id
-        assert (command(mut db,mut svc,"","1","odyssey_unlink:prior")? ?? fail NotFound {}).body.contains("Run /unlink again.")
+        assert (command(mut db,mut svc,"","1","odyssey_unlink:prior")? ?? fail NotFound {}).body.contains("run /unlink again")
         assert session(mut db,hash("1"))?.is_some()
         assert (command(mut db,mut svc,"","1",id)? ?? fail NotFound {}).body.contains("expired")
         assert (command(mut db,mut svc,"","1",fresh)? ?? fail NotFound {}).body.contains("unlinked")

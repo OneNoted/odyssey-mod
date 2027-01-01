@@ -46,7 +46,7 @@ priv fn event_when(mut db: pg.Conn, text: str, zone: str) -> str needs { std.sys
 
 priv fn event_draft(mut db: pg.Conn, svc: Service, i: discord.Interaction, cid: discord.Cid, key: str) -> discord.Reply
     needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
-    let bad = applicant_note("Check the name, times and reward, then open /event again.")
+    let bad = applicant_note("Something in there was off, open /event and try again")
     let b = svc.hall.book
     let ns = b.space
     if !svc.config.progression.events.contains(key) { return bad }
@@ -55,10 +55,10 @@ priv fn event_draft(mut db: pg.Conn, svc: Service, i: discord.Interaction, cid: 
     let when = string(fields.get_view("when") ?? return bad,"value")
     let minutes = if key=="custom" { 1u64 } else { std.num.parse_u64(quest_value(fields,"minutes")) ?? return bad }
     let ends = if key=="custom" { event_when(mut db,quest_value(fields,"ends"),svc.config.progression.zone)? } else { "" }
-    if key=="custom" && ends.is_empty() { return applicant_note("Pick an end within the next year, like Tomorrow 20:00.") }
+    if key=="custom" && ends.is_empty() { return applicant_note("The end has to be something like Tomorrow 20:00, within a year") }
     if !safe_text(label,80) || label.char_count()<2 || minutes<1 || minutes>10080 { return bad }
     let starts = event_when(mut db,when,svc.config.progression.zone)?
-    if starts.is_empty() { return applicant_note("Pick a time within the next year, like Tomorrow 20:00.") }
+    if starts.is_empty() { return applicant_note("Try something like Tomorrow 20:00, within a year") }
     let size = string(fields.get_view("reward") ?? return bad,"value")
     let role = ""
     if fields.get_view("ping") is .Some(input) {
@@ -66,7 +66,7 @@ priv fn event_draft(mut db: pg.Conn, svc: Service, i: discord.Interaction, cid: 
         if !list.is_empty() {
             role = list[0].as_str() ?? return bad
             if !snowflake(role) || role==b.guild || b.doc.pings.find_index({ p => one(p,"role")==role && one(p,"on")=="on" }).is_none() {
-                return applicant_note("Pick an enabled role from Role pings.")
+                return applicant_note("Pick one of the Role pings that's turned on")
             }
         }
     }
@@ -96,20 +96,20 @@ priv fn event_interaction(mut db: pg.Conn, mut svc: Service, i: discord.Interact
     let b = svc.hall.book
     let ns = b.space
     let expired = applicant_note("Open /event again.")
-    if one(b.doc.root,"events")!="on" { return applicant_note("Events are off.") }
+    if one(b.doc.root,"events")!="on" { return applicant_note("Events are off") }
     let person = i.user.text()
     if i.kind==3 && i.custom_id.starts_with("hall-event/") {
         let path = i.custom_id.split("/")
         if path.len()!=3 || !(path[1]=="join" || path[1]=="leave") { return expired }
         let uuid = scalar(mut db,"SELECT minecraft_uuid FROM linked_accounts WHERE discord_user_id=$1 LIMIT 1",[person.clone()])?
         let access = room_access(mut db,svc,uuid)?
-        if !event_access(access) { return applicant_note("Link a guild account first.") }
+        if !event_access(access) { return applicant_note("You need to link a guild account first") }
         let join = path[1]=="join"
-        if !attend(mut db,b,person,path[2],join)?.is_empty() { return applicant_note("This event has ended.") }
-        if join && access.state=="guest" { return applicant_note("You're in and can earn the reward. Only members add to the goal.") }
-        return applicant_note(if join { "You're in." } else { "You left the event." })
+        if !attend(mut db,b,person,path[2],join)?.is_empty() { return applicant_note("This event has ended") }
+        if join && access.state=="guest" { return applicant_note("You're in and can get the reward, but only members count toward the goal") }
+        return applicant_note(if join { "You're in." } else { "You left the event" })
     }
-    if !server_manager(raw) { return applicant_note("You need the Manage Server permission.") }
+    if !server_manager(raw) { return applicant_note("You need Manage Server for that") }
     let cid = settings_cid(svc,person) ?? return expired
     if i.kind==2 {
         let key = audit_option(field(field(raw,"data"),"options"),"template").as_str() ?? return expired
@@ -138,7 +138,7 @@ priv fn event_interaction(mut db: pg.Conn, mut svc: Service, i: discord.Interact
         let key = action.after
         let reason = string(fields.get_view("reason") ?? return expired,"value").trim()
         if !snowflake(key) || !safe_text(reason,180) { return expired }
-        if !cancel_event(mut db,mut svc,key,reason,false)? { return applicant_note("That event is already over or cancelled.") }
+        if !cancel_event(mut db,mut svc,key,reason,false)? { return applicant_note("That event's already over or cancelled") }
         return applicant_note("Event cancelled.",true)
     }
     if i.kind==5 && action.before=="form" { return event_draft(mut db,svc,i,cid,action.after)? }
@@ -163,7 +163,7 @@ priv fn cancellation_menu(mut db: pg.Conn,b: Book,cid: discord.Cid,page: u64,upd
         FROM $ns.event WHERE guild=$1 AND state IN ('posted','running') AND ends>now()
         ORDER BY starts,id LIMIT 26 OFFSET $2
         """,[b.guild.clone(),"${page*25}"])?
-    if events.is_empty() { return applicant_note("No upcoming or running events.",update) }
+    if events.is_empty() { return applicant_note("Nothing planned right now",update) }
     let choices: Vec<discord.Choice> = []
     for e in events {
         if choices.len()==25 { break }

@@ -79,10 +79,10 @@ priv fn audit_advance(mut db: pg.Conn, log: AuditLog, session: str, seq: u64, at
         let last = std.num.parse_u64(previous[0][1]) ?? fail .Codec("sequence")
         if previous[0][0] == session && seq <= last { return false }
         if !overflow && (previous[0][0] != session || (if first == 0 { seq } else { first }) != last+1) {
-            audit_gap(mut db,log,at,"Last recorded activity <t:${previous[0][2]}:F>. Discord may have missed messages or voice changes.")?
+            audit_gap(mut db,log,at,"Last recorded activity <t:${previous[0][2]}:F>, might've missed some messages or voice stuff")?
         }
     }
-    if overflow { audit_gap(mut db,log,at,"Too much happened at once, so some events are missing here. The bot will check Discord's own audit log for them.")? }
+    if overflow { audit_gap(mut db,log,at,"Way too much happened at once and I missed some of it, checking Discord's own log now")? }
     let _ = rows(mut db,"""
         INSERT INTO $ns.audit_cursor(guild,session,seq) VALUES ($1,$2,$3)
         ON CONFLICT(guild) DO UPDATE SET session=excluded.session,seq=excluded.seq,seen=now()

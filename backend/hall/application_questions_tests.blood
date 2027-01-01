@@ -30,7 +30,7 @@ test "publish preserves running applications, undo restores a floating version a
         assert !id.is_empty() && modal.contains("Multiple choice")
         let draft = press(mut db,mut svc,id,[],question_input())?
         assert draft.contains("Unpublished draft") && draft.contains("Daytime")
-        assert press(mut db,mut svc,id,[],question_input())?.contains("settings changed since")
+        assert press(mut db,mut svc,id,[],question_input())?.contains("while you had them open")
         assert scalar(mut db,"SELECT base_version FROM application_form_drafts")?=="2"
         assert question_click(mut db,mut svc,"up:northbound:14")?.contains("Evenings")
         let edited = app_submit(mut db,mut svc,"edit:northbound:13",question_input().replace("Daytime","Mornings"))?

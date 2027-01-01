@@ -5,7 +5,7 @@ priv fn panel_button_job(cfg: Config, i: discord.Interaction, raw: std.json.Valu
     let id = string(msg,"id")
     if !snowflake(id) || number(field(raw,"data"),"component_type") != 2 || string(field(msg,"author"),"id") != cfg.application
         || !field(msg,"webhook_id").is_null() {
-        return ResponseJob { interaction: i.clone(), body: content("This role panel is old. Use the current one.") }
+        return ResponseJob { interaction: i.clone(), body: content("This panel's old, use the newer one") }
     }
     ResponseJob { interaction: i.clone(), feature: .Some(.Panel), source: id, reply: .Some(.Defer { ephemeral: true }) }
 }
@@ -16,22 +16,22 @@ priv fn toggle_role(rest: discord.Rest, cfg: Config, p: PanelSpec, role: PanelRo
     let path = "/guilds/${p.guild}/members/$user"
     let before = discord_object(rest,path)?
     let actor = field(before,"user")
-    if string(actor,"id") != user || (field(actor,"bot").as_bool() ?? false) { return "You can't get this role." }
+    if string(actor,"id") != user || (field(actor,"bot").as_bool() ?? false) { return "You can't get this role" }
     put_member(mut d,before)
     d.bot = user.clone()
-    if d.ignored != 0 || channel_permissions(d,p.guild,p.channel) & 1024 == 0 { return "You need access to the panel channel." }
+    if d.ignored != 0 || channel_permissions(d,p.guild,p.channel) & 1024 == 0 { return "You need to be able to see the panel's channel" }
     let .Some(member) = d.members.get_view(user) else { fail discord.Error.Malformed }
     let had = member.roles.contains(role.role)
-    if had && role.action == "AddOnly" { return "You already have <@&${role.role}>." }
+    if had && role.action == "AddOnly" { return "You already have <@&${role.role}>" }
     let req = discord.Request { method: if had { .Delete } else { .Put }, path: "$path/roles/${role.role}",
         reason: "Role panel ${p.key} / ${role.key}", repeat: .Once }
     let result = try rest.call(req)
-    let uncertain = "Discord didn't confirm the change. Check your roles before you try again."
+    let uncertain = "Not sure that worked, check your roles"
     let after = discord_object(rest,path) ?? return uncertain
     let roles = std.json.decode<Vec<str>>(field(after,"roles").encode()) ?? return uncertain
     if string(field(after,"user"),"id") != user { return uncertain }
     if roles.contains(role.role) != had { return "${if had { "Removed" } else { "Added" }} <@&${role.role}>." }
-    if result is .Err(.Api { status, .. }) && status >= 400 && status < 500 { return "Discord didn't allow the role change. Ask a server manager." }
+    if result is .Err(.Api { status, .. }) && status >= 400 && status < 500 { return "Discord said no to that one, ask a manager" }
     uncertain
 }
 
@@ -46,10 +46,10 @@ priv fn published_panel(mut db: pg.Conn, panel: RolePanel, lock: bool) -> str ne
 
 priv fn panel_click(mut db: pg.Conn, rest: discord.Rest, cfg: Config, job: ResponseJob) -> str
     needs { std.sys.Net, std.sys.Poll, std.sys.Stdio, discord.Transport, std.sys.Clock, std.sys.Random, tls.Tls } fails { pg.Error } {
-    let .Some(panel) = cfg.panel else { return "The role panel is turned off." }
+    let .Some(panel) = cfg.panel else { return "The role panel's off right now" }
     let p = panel.spec
     let i = job.interaction
-    let stale = "This role panel is old. Use the current one."
+    let stale = "This panel's old, use the newer one"
     let .Some(channel) = i.channel else { return stale }
     if channel.text() != p.channel || !snowflake(job.source) { return stale }
     let key = i.custom_id.strip_prefix("$PANEL_CODE:") ?? return stale
@@ -62,7 +62,7 @@ priv fn panel_click(mut db: pg.Conn, rest: discord.Rest, cfg: Config, job: Respo
         else {
             toggle_role(rest,cfg,p,p.choices[index],user) ?? {
                 log("role_panel_refused",0,.Some(key.clone()))
-                "The role couldn't be checked. Ask a server manager."
+                "Something's up with that role, ask a manager"
             }
         }
     })?

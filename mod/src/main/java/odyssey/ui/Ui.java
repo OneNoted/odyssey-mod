@@ -48,7 +48,10 @@ public final class Ui {
     private int width, height, dot;
     private double pointerX = -1, pointerY = -1, pulled;
     private boolean parked;
-    private long hover, focus, press;
+    private final Patience patience = new Patience();
+    private long hover, focus, press, refused;
+    private String refusal = "";
+    private int nudges;
     private String[] wanted = {};
     private double grabX, grabY;
     private boolean living, dirty, fresh, keyboard, still, plain, closing, turning, calm, shift, cramped, turned, covered;
@@ -306,6 +309,7 @@ public final class Ui {
         if (shown) {
             paint.enter(node.id, node.at[0], node.at[1], node.size[0], node.size[1]);
             if (node.unit > 0) paint.pixels(node.left, node.top, node.unit);
+            if (node.id == refused) paint.nudge(nudges);
             if (node.pace >= 0) paint.pace(node.pace, node.known, node.pushX, node.pushY);
             if (node.text() != null) words(node);
             if (node.paint != null) node.paint.accept(paint);
@@ -352,7 +356,7 @@ public final class Ui {
     }
 
     private void tip(Node node, boolean scrolls) {
-        String name = node.lock != null ? node.lock : node.tip;
+        String name = node.lock == null ? node.tip : node.id == refused ? refusal : node.lock;
         int w = host.type().width(name, false) + 13, up = scrolls ? scroll : 0, x = node.at[0] + (node.size[0] - w) / 2, y = node.at[1] - 18;
         if (node.beside) {
             x = node.at[0] + node.size[0] + 4;
@@ -436,8 +440,19 @@ public final class Ui {
         int over = under == null || under.cell == 0 ? -1 : (int) ((y / dot + scroll - under.at[1]) / under.cell) * under.columns + (int) ((x / dot - under.at[0]) / under.across);
         if (over >= 0 && (over >= under.cells || (x / dot - under.at[0]) / under.across >= under.columns)) over = -1;
         if (id == hover && over == cell) return;
+        if (id != hover) refused = 0;
         hover = id;
         cell = over;
+        dirty = true;
+    }
+
+    private void refuse(Node node) {
+        if (node.busy) return;
+        refused = node.id;
+        nudges++;
+        String line = patience.button(node.lock, node.key);
+        refusal = line == null ? node.lock : line;
+        if (node.told != null) node.told.accept(line);
         dirty = true;
     }
 
@@ -515,7 +530,10 @@ public final class Ui {
         dirty = true;
         Runnable run = node == null ? null : second && node.second != null ? node.second : node.act;
         second = false;
-        if (act && run != null && node.lock == null) run.run();
+        if (act && run != null) {
+            if (node.lock == null) run.run();
+            else refuse(node);
+        }
         point(pointerX, pointerY);
     }
 
@@ -584,8 +602,9 @@ public final class Ui {
             case END -> focus(stops().getLast());
             case PAGE_UP, PAGE_DOWN -> glide(scroll + (key == Key.PAGE_UP ? -1 : 1) * (scroller == null ? 0 : scroller.size[1]));
             case ENTER -> {
-                if (node == null || node.act == null || node.lock != null) return node != null;
-                node.act.run();
+                if (node == null || node.act == null) return node != null;
+                if (node.lock == null) node.act.run();
+                else refuse(node);
             }
             case ESCAPE -> {
                 if (!view.escape()) host.close();

@@ -28,7 +28,8 @@ public final class ReportView implements Ui.View {
     private final List<File> files;
     private final Set<String> chosen = new HashSet<>();
     private final Edit words = new Edit(LONGEST, text -> {}).lines();
-    private String trouble = "";
+    private static final String OFFLINE = "Not connected", BLANK = "Say what went wrong first";
+    private String trouble = "", said = "";
     private boolean busy, sent, live;
 
     public ReportView(Desk desk, String text) {
@@ -58,14 +59,15 @@ public final class ReportView implements Ui.View {
         Node card = Node.column().fill();
         for (File file : files) card.with(row(ui, parts, t, file));
         Node send = parts.button("Send", null, Parts.Kind.MAIN, () -> send(ui));
-        if (!live) send.lock("Not connected");
+        if (!live) send.lock(OFFLINE, this::told);
         else if (busy) send.busy();
-        else if (words.text().isBlank()) send.lock("Say what went wrong first");
+        else if (words.text().isBlank()) send.lock(BLANK, this::told);
+        else said = "";
         Node body = Node.column(
             Node.row(parts.thing(Thing.BUG, 2, 1), Node.text(title(), Theme.TEXT).scale(2)).gap(8).center(),
             parts.area("words", "What went wrong?", wide, ROWS, words),
             files.isEmpty() ? null : Kit.pane(card),
-            Node.row(trouble.isEmpty() ? Node.text(files.isEmpty() ? "" : "Chat is removed from the log.", t.quiet) : Node.text(trouble, Theme.DANGER), Node.space(), send).center().gap(6).fill()).gap(9).width(wide);
+            Node.row(!said.isEmpty() ? Node.text(said, t.soft) : trouble.isEmpty() ? Node.text(files.isEmpty() ? "" : "Chat gets taken out of the log", t.quiet) : Node.text(trouble, Theme.DANGER), Node.space(), send).center().gap(6).fill()).gap(9).width(wide);
         return parts.page(null, Node.row(Node.space(), body, Node.space()).fill().scroll().rail(-9).grow(1), null);
     }
 
@@ -77,6 +79,8 @@ public final class ReportView implements Ui.View {
         }).key("toggle " + file.name());
         return Kit.open(ui, Node.row(parts.thing(file.thing(), 1, on ? 1 : .5), Node.text(file.label(), on ? Theme.WHITE : t.soft), Node.text(file.about(), t.quiet), Node.space(), toggle).gap(8).center().pad(7, 0).height(24).fill().key("file " + file.name()).twin(toggle), false);
     }
+
+    private void told(String line) { said = line != null ? line : live ? BLANK : OFFLINE; }
 
     private void send(Ui ui) {
         busy = true;

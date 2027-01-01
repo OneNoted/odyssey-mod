@@ -46,7 +46,7 @@ final class Reports implements ReportView.Desk {
                 Files.createDirectories(seen.getParent());
                 Files.writeString(seen, name);
             } catch (IOException unwritable) { return; }
-            Minecraft.getInstance().execute(() -> { if (Minecraft.getInstance().player != null) Note.TROUBLE.say("The game crashed last time.", "Report it", OPEN); });
+            Minecraft.getInstance().execute(() -> { if (Minecraft.getInstance().player != null) Note.TROUBLE.say("The game crashed last time", "Report it", OPEN); });
         });
     }
 
@@ -99,9 +99,9 @@ final class Reports implements ReportView.Desk {
             return files;
         }, code -> answer.accept(switch (code) {
             case "" -> null;
-            case "rate_limited" -> "You can send 5 reports an hour. Try again later.";
-            case "reports_off" -> "Bug reports aren't set up yet.";
-            default -> "The report wasn't sent. Try again.";
+            case "rate_limited" -> "That's 5 in an hour, try again later";
+            case "reports_off" -> "Bug reports aren't set up yet";
+            default -> "That didn't send, try again";
         }));
     }
 

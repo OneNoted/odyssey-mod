@@ -117,7 +117,7 @@ priv fn preview_moment(rates: Rates, actor: str, kind: str, level: u64, gift: st
 
 priv fn preview_game(mut svc: Service, actor: str, kind: str,gift: str, rates: Rates) -> str needs { std.sys.Clock } {
     if kind=="level" { svc.hall.previewed = svc.hall.previewed%50+10 }
-    let frame = preview_moment(rates,actor,kind,svc.hall.previewed,gift) ?? return "That preview isn't set up."
+    let frame = preview_moment(rates,actor,kind,svc.hall.previewed,gift) ?? return "That preview isn't set up"
     let sent = false
     if tick()<svc.hall.roster.until {
         for p in mut svc.hall.peers {
@@ -127,5 +127,5 @@ priv fn preview_game(mut svc: Service, actor: str, kind: str,gift: str, rates: R
             }
         }
     }
-    if sent { "Preview sent to your game." } else { "Join Wynncraft with the mod, then try again." }
+    if sent { "Preview sent to your game" } else { "Hop on Wynncraft with the mod first" }
 }

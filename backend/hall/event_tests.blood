@@ -237,7 +237,7 @@ test "A guest can use personal actions and history without receiving guild event
             assert string(v3_out(mut svc.hall.peers[3])?[0],"reason")=="no_access"
         }
         for action in ["join","leave"] {
-            assert press(mut db,mut svc,"hall-event/$action/e1",[],"","4","0")?.contains("Link a guild account")
+            assert press(mut db,mut svc,"hall-event/$action/e1",[],"","4","0")?.contains("link a guild account")
         }
         assert scalar(mut db,"SELECT count(*) FROM event_person")?=="0"
         assert attend(mut db,svc.hall.book,"4","e1",true)?.is_empty()
@@ -305,7 +305,7 @@ test "A guest with shared chat can join and leave until sharing or admission end
                 room_frame(mut db,mut svc,3,"{\"type\":\"do\",\"action\":\"$action\",\"id\":\"$action\",\"event\":\"e1\"}")?
                 assert field(v3_out(mut svc.hall.peers[3])?[0],"ok").as_bool()==.Some(true)
             }
-            assert press(mut db,mut svc,"hall-event/join/e1",[],"","4","0")?.contains("Only members")
+            assert press(mut db,mut svc,"hall-event/join/e1",[],"","4","0")?.contains("only members")
             let _ = event_deadline(mut db,mut svc.hall)?
             assert string(v3_out(mut svc.hall.peers[3])?[0],"kind")=="event"
             svc.hall.book.doc.root.fields.insert(key.clone(),["off"])

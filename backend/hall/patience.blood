@@ -1,0 +1,41 @@
+namespace hall
+
+priv struct Patience { tries: Map<str,(u64,u64)> = Map.new() }
+
+priv const CALM: u64 = 600000
+priv const GENTLE: u64 = 2
+
+priv fn snark(text: str) -> (str,Vec<str>) {
+    if text.starts_with("You need Manage Server") || text == "You need a guest inviter role" || text.starts_with("Either you can't prune") {
+        return ("permission",["still no, I checked again","you were not promoted in the last few seconds","I admire the consistency","I've noted your interest in the position",
+            "your application for the position was received","it was not a long meeting","we went with someone who has the permission"])
+    }
+    if text == "You need a guild role for this" {
+        return ("role",["still no guild role","it didn't arrive in the last few seconds","you get one by joining the guild, there's a whole process",
+            "this isn't the process","I told them you were very persistent","they said that's not a rank"])
+    }
+    if text.starts_with("That page doesn't exist") {
+        return ("page",["still not a page","page 1 exists, if you're open to it","I counted again, same number of pages","we don't have that many friends",
+            "I wrote you that page","it's blank"])
+    }
+    if text.starts_with("You already have <@&") {
+        return ("panel",["you still have it","it doesn't stack","I gave you a second one","it looks exactly like the first one"])
+    }
+    if text.starts_with("Never heard of it") || text.starts_with("Nothing changed, I need 1 to 25") {
+        return ("territory",["still never heard of it, pick one of the suggestions","I have the whole map and it's not on it","you may have discovered something",
+            "we're naming it after you","it's still not on the list though"])
+    }
+    ("",[])
+}
+
+priv fn annoyed(mut p: Patience, person: str, body: str, now: u64) -> str {
+    p.tries.retain { _, seen => seen.1+CALM > now }
+    let text = string(std.json.Value.parse(body) ?? return body.clone(),"content")
+    let (about,lines) = snark(text)
+    if lines.is_empty() { return body.clone() }
+    let key = "$person/$about"
+    let (count,_) = p.tries.get(key) ?? (0u64,0u64)
+    p.tries.insert(key,(count+1,now))
+    if count < GENTLE { return body.clone() }
+    body.replace(std.json.encode(text),std.json.encode(lines[std.num.min(count-GENTLE,lines.len()-1)]))
+}

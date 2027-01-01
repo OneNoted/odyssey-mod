@@ -32,11 +32,11 @@ public final class Settings {
 
     public static final Setting<Boolean> BRIDGE = toggle("chat.bridge", "Chat", "Guild chat", true);
     public static final Setting<Boolean> VISIBLE = toggle("chat.visible", "Chat", "Show messages", true);
-    public static final Setting<Boolean> EVENTS = toggle("chat.events", "Chat", "Guild events", true).help("Your game posts joins, ranks and bank use to Discord");
+    public static final Setting<Boolean> EVENTS = toggle("chat.events", "Chat", "Guild events", true).help("Sends joins, rank changes and bank stuff to Discord");
     public static final Setting<Boolean> COMPLETE = toggle("chat.complete", "Chat", "Suggestions", true);
     public static final Setting<Boolean> PICTURES = toggle("chat.pictures", "Chat", "Pictures", true);
     public static final Setting<Boolean> EMOJI = toggle("chat.emoji", "Chat", "Emoji", true);
-    public static final Setting<Boolean> ITEMS = toggle("chat.items", "Chat", "Item pictures", true).help("Your game draws shared items for Discord");
+    public static final Setting<Boolean> ITEMS = toggle("chat.items", "Chat", "Item pictures", true).help("Draws items people share so Discord can show them");
     public static final Setting<Boolean> CHANNEL_SOUND = toggle("chat.sound", "Chat", "Channel sound", true);
     public static final Setting<Boolean> NAME_PING = toggle("ping.name", "Pings", "My name", true)
         .lock(() -> installed.test("wynntils") ? "Wynntils already plays a sound" : null, false);

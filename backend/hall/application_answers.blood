@@ -82,7 +82,7 @@ priv fn answer_pages(a: GuildApplication, first: u64 = 4000) -> Vec<str> {
 priv fn read_answers(a: GuildApplication, page: u64, update: bool) -> discord.Reply {
     let pages = answer_pages(a)
     let n = std.num.min(page,pages.len()-1)
-    if pages[n].is_empty() { return applicant_note("No answers yet.") }
+    if pages[n].is_empty() { return applicant_note("No answers yet") }
     let buttons: Vec<discord.Component> = []
     if n > 0 { buttons.push(applicant_button(a,"read","Previous",2,":${n-1}")) }
     if n+1 < pages.len() { buttons.push(applicant_button(a,"read","Next",2,":${n+1}")) }

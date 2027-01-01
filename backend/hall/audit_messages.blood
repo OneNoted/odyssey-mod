@@ -105,7 +105,7 @@ priv fn audit_message(mut db: pg.Conn, log: AuditLog, data: std.json.Value, at: 
     let s = before.clone() ?? new_snapshot(data) ?? {
         if edit && !log.disabled.contains("messages") && field(data,"content").as_str() is .Some(body) {
             let e = AuditFact { source: "MESSAGE_UPDATE", at, channel, message }
-            fact_field(mut e,"Before","Original message unavailable.")
+            fact_field(mut e,"Before","Don't have the original message")
             fact_field(mut e,"After",audit_quote(body))
             audit_queue(mut db,log,e)?
         }
@@ -137,7 +137,7 @@ priv fn audit_message(mut db: pg.Conn, log: AuditLog, data: std.json.Value, at: 
             fact_field(mut e,"Stickers","${audit_quote(std.text.join(old.stickers,", "))} → ${audit_quote(std.text.join(s.stickers,", "))}")
         }
     } else {
-        fact_field(mut e,"Before","Sent before recording began.")
+        fact_field(mut e,"Before","Sent before I started logging")
         fact_field(mut e,"After",audit_quote(s.content))
     }
     if !e.changes.is_empty() { audit_queue(mut db,log,e)? }
@@ -189,7 +189,7 @@ priv fn audit_delete(mut db: pg.Conn, log: AuditLog, channel: str, ids: Vec<str>
                     fact_field(mut e,"Reply to","[Open message](https://discord.com/channels/${log.guild}/$channel/$reply)")
                 }
                 removed_files(mut e,s.attachments,[])
-            } else { fact_field(mut e,"Message","No saved copy. The original text is unavailable.") }
+            } else { fact_field(mut e,"Message","Never saved this one so the text is gone") }
         }
     }
     if e.count != 0 { audit_queue(mut db,log,e)? }

@@ -40,7 +40,7 @@ priv fn content(text: str) -> str { "{\"content\":${std.json.encode(text)}}" }
 priv fn online(h: Hall, page: u64, brand: str) -> str {
     let data = snapshot(h)
     let pages = std.num.max(1u64,(data.members.len()+9)/10)
-    if page == 0 || page > pages { return content("That page does not exist. Use /online page:1.") }
+    if page == 0 || page > pages { return content("That page doesn't exist, try /online page:1") }
     let total: u64 = 0
     let mods: u64 = 0
     let tally: Map<str,(u64,u64)> = Map.new()
@@ -76,8 +76,8 @@ priv fn online(h: Hall, page: u64, brand: str) -> str {
 }
 
 priv fn online_reply(svc: Service, eligible: bool, raw: std.json.Value) -> str needs { std.sys.Clock } {
-    if !eligible { return content("You need a guild role in Discord for this.") }
-    if tick() >= svc.hall.roster.until { return content("The guild's member list hasn't loaded. Try again in a minute.") }
+    if !eligible { return content("You need a guild role for this") }
+    if tick() >= svc.hall.roster.until { return content("Still loading the member list, try again in a minute") }
     let page: u64 = 1
     for option in array(field(field(raw,"data"),"options")) {
         if string(option,"name") == "page" { page = number(option,"value") }
@@ -88,7 +88,7 @@ priv fn online_reply(svc: Service, eligible: bool, raw: std.json.Value) -> str n
 priv fn item_reply(mut db: pg.Conn, svc: Service, i: discord.Interaction, raw: std.json.Value) -> Option<ResponseJob>
     needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
     let cfg = svc.config
-    let job = ResponseJob { interaction: i.clone(), body: content("This item code is no longer available. Ask for it to be shared again.") }
+    let job = ResponseJob { interaction: i.clone(), body: content("That item code's gone, ask them to share it again") }
     let parts = i.custom_id[cfg.wire.item_prefix.len()..].clone().split(":")
     let id = string(field(raw,"message"),"id")
     if parts.len() != 2 || !valid_id(parts[0]) || !snowflake(id) || string(raw,"channel_id") != cfg.room.channel { return .Some(job) }
@@ -101,7 +101,7 @@ priv fn item_reply(mut db: pg.Conn, svc: Service, i: discord.Interaction, raw: s
           AND item_shares->$2::int->>'kind'='wynntils'
         """,[parts[0].clone(),"$index",id])?
     if code.contains("```") {
-        job.body = content("Your original item code is attached.")
+        job.body = content("Here's the item code")
         job.attachment = code
     } else if !code.is_empty() { job.body = content("```\n$code\n```") }
     .Some(job)

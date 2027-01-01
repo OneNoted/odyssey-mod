@@ -43,15 +43,15 @@ test "inviters must hold a live role and pass controls belong to an officer and 
         officer("1","45")
         assert guest_action(mut db,rest,svc.config,invite)?.contains("inviter role")
         officer()
-        assert guest_action(mut db,rest,svc.config,guest_request(opts.replace(":7",":30"))?)?.contains("at most 7")
+        assert guest_action(mut db,rest,svc.config,guest_request(opts.replace(":7",":30"))?)?.contains("7 days is the max")
         officer()
         discord.Fake.reply(404,r#"{"code":10007}"#)
-        assert guest_action(mut db,rest,svc.config,invite)?.contains("another member")
+        assert guest_action(mut db,rest,svc.config,invite)?.contains("someone else")
         officer()
         officer("2")
         discord.Fake.reply(403,r#"{"code":50007}"#)
         let forward = guest_action(mut db,rest,svc.config,invite)?
-        assert forward.contains("Forward") && forward.contains(svc.config.download) && forward.contains("/link") && !forward.contains("Summer visit")
+        assert forward.contains("send them this") && forward.contains(svc.config.download) && forward.contains("/link") && !forward.contains("Summer visit")
         officer()
         let list = guest_action(mut db,rest,svc.config,guest_request()?)?
         assert list.contains("End now") && list.contains("Summer visit") && list.contains("Guild chat off (default)")
@@ -96,7 +96,7 @@ test "an inviter can share guild chat for one pass and withhold it on the next v
         officer()
         officer("2")
         discord.Fake.reply(403,r#"{"code":50007}"#)
-        assert guest_action(mut db,rest,svc.config,guest_request(opts)?)?.contains("Forward")
+        assert guest_action(mut db,rest,svc.config,guest_request(opts)?)?.contains("send them this")
         officer()
         let list = guest_action(mut db,rest,svc.config,guest_request()?)?
         assert list.contains("Guild chat on") && !list.contains("(default)")
@@ -123,7 +123,7 @@ test "an inviter can share guild chat for one pass and withhold it on the next v
         officer()
         officer("2")
         discord.Fake.reply(403,r#"{"code":50007}"#)
-        assert guest_action(mut db,rest,svc.config,guest_request(opts.replace("true","false"))?)?.contains("Forward")
+        assert guest_action(mut db,rest,svc.config,guest_request(opts.replace("true","false"))?)?.contains("send them this")
         let pass = room_access(mut db,svc,THIRD)?
         assert pass.state == "guest" && !pass.guild_chat && one(svc.hall.book.doc.root,"guest_chat") == "on"
         let _ = db.simple_query("UPDATE guest_passes SET expires=now()")?
@@ -168,7 +168,7 @@ test "guest sign-in rechecks the pass and Discord membership and guild chat is o
         assert room_access(mut db,svc,THIRD)?.state == "member" && guest_until(mut db,"pg_temp","2")?.is_empty()
         let invite = guest_request(r#"[{"name":"member","value":"2"}]"#)?
         let job = interaction(mut db,mut svc,invite,.Null)? ?? fail NotFound {}
-        assert job.body.contains("already belongs")
+        assert job.body.contains("already in the guild")
     }
 }
 
@@ -233,7 +233,7 @@ test "only managers set the limit and a new pass cannot be changed by earlier co
         let invite = guest_request(opts)?
         officer()
         discord.Fake.reply(200,r#"{"user":{"id":"2","username":"Oak","bot":true},"roles":[]}"#)
-        assert guest_action(mut db,rest,svc.config,invite)?.contains("another member")
+        assert guest_action(mut db,rest,svc.config,invite)?.contains("someone else")
         officer()
         officer("2")
         discord.Fake.reply(200,r#"{"type":1,"id":"82","recipients":[{"id":"2"}]}"#)

@@ -13,7 +13,7 @@ priv fn scheduled(mut db: pg.Conn,svc: Service,p: Panel,i: discord.Interaction,a
     svc.config.progression.events.for_each { key, plan =>
         templates.push(discord.Choice { value: key.clone(), label: plan.name.clone() })
     }
-    let parts: Vec<discord.Component> = [discord.Component.text("## Scheduled quests\n-# These are the same events as /event.")]
+    let parts: Vec<discord.Component> = [discord.Component.text("## Scheduled quests\n-# These are the same events as /event")]
     let b = svc.hall.book
     let events = rows(mut db,"""
         SELECT label,extract(epoch FROM starts)::bigint FROM ${b.space}.event
@@ -64,13 +64,13 @@ priv fn event_preview(mut db: pg.Conn,svc: Service,i: discord.Interaction,cid: d
     let reward = if d[3]!="0" { "${d[3]} ${svc.config.progression.currency.get("plural") ?? ""}" } else { "✓" }
     let ping = if d[7].is_empty() { "None" } else { "<@&${d[7]}>" }
     let preview = "## ${plan.emoji} ${d[0]}\n${plan.detail}\n**Starts**  <t:${d[1]}>\n**Ends**  <t:${d[2]}>\n**Reward**  $reward\n**Ping**  $ping"
-    if d[11]=="joined" { preview.push("\nEveryone who joins earns the reward at the end.") }
+    if d[11]=="joined" { preview.push("\nEveryone who joins gets the reward at the end") }
     else if !d[4].is_empty() {
         let mode = if d[9]=="t" { "Each" } else { "Together" }
         preview.push("\n**$mode**  ${d[4]} · ${activity_name(d[11])}")
-        if d[10]=="t" { preview.push("\nJoin before you start.") }
+        if d[10]=="t" { preview.push("\nJoin before you start") }
     }
-    if d[3]!="0" && d[5]!="0" { preview.push("\nMembers already earn ${d[5]} that day. The daily limit is 80.") }
+    if d[3]!="0" && d[5]!="0" { preview.push("\nMembers can already get ${d[5]} that day and the limit is 80") }
     let parts: Vec<discord.Component> = [discord.Component.text(preview)]
     for (action,title) in [("art","Events and travel"),("picture","Items and places")] {
         let choices: Vec<discord.Choice> = []
@@ -109,11 +109,11 @@ priv fn event_options(mut db: pg.Conn,svc: Service,i: discord.Interaction,cid: d
         options.push(discord.Choice { value: "joined",label: "No counter",default: .Some(d[0]=="joined") })
         let parts: Vec<discord.Component> = [
             discord.Component.label("Activity",discord.Component.select("kind",.Strings(options),"Choose an activity",1,1,[],.Some(true)),
-                "With no counter, everyone who joins earns the reward at the end."),
-            quest_input("goal","Goal",d[1],"Leave empty for no counter.",false),
-            discord.Component.label("Everyone has their own goal",discord.Component.checkbox("each",d[2]=="t"),"Leave off to work together."),
-            discord.Component.label("Members must join first",discord.Component.checkbox("join",d[3]=="t"),"Guests always join first."),
-            quest_input("pay","Reward",d[4],"Choose 0 to 80. The daily limit is 80."),
+                "No counter means everyone who joins gets the reward at the end"),
+            quest_input("goal","Goal",d[1],"Leave it empty for no counter",false),
+            discord.Component.label("Everyone has their own goal",discord.Component.checkbox("each",d[2]=="t"),"Off means everyone works on it together"),
+            discord.Component.label("Members must join first",discord.Component.checkbox("join",d[3]=="t"),"Guests always have to"),
+            quest_input("pay","Reward",d[4],"0 to 80, that's the daily limit"),
         ]
         return .Modal { custom_id: cid.seal(1,"event","terms/$id") ?? return bad, title: "Activity and goal",
             components: discord.components(parts) ?? return bad }
@@ -124,9 +124,9 @@ priv fn event_options(mut db: pg.Conn,svc: Service,i: discord.Interaction,cid: d
         let each = field(fields.get_view("each") ?? return bad,"value").as_bool() ?? return bad
         let join = field(fields.get_view("join") ?? return bad,"value").as_bool() ?? return bad
         let goal = std.num.parse_u64(quest_value(fields,"goal")) ?? 0
-        if kind!="joined" && (goal==0 || goal>1000000000000) { return applicant_note("The goal needs a number above 0.") }
+        if kind!="joined" && (goal==0 || goal>1000000000000) { return applicant_note("The goal has to be above 0") }
         let pay = std.num.parse_u64(quest_value(fields,"pay")) ?? 81
-        if pay>80 { return applicant_note("Choose a reward from 0 to 80.") }
+        if pay>80 { return applicant_note("The reward has to be 0 to 80") }
         let _ = rows(mut db,"""
             UPDATE $ns.event SET kind=$4,goal=CASE WHEN $4!='joined' THEN $5::bigint END,
               individual=$4!='joined' AND $6::bool,must_join=$4='joined' OR $7::bool,

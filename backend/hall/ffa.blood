@@ -66,7 +66,7 @@ priv fn ffa_list(atlas: Vec<Place>, page: u64) -> str {
         groups.insert(p.area_name.clone(),names)
         count += 1
     }
-    if count == 0 { return content("The FFA list is empty.") }
+    if count == 0 { return content("The FFA list is empty") }
     areas.sort()
     let pages: Vec<str> = []
     let text = ""
@@ -92,9 +92,9 @@ priv fn ffa_list(atlas: Vec<Place>, page: u64) -> str {
 
 priv fn ffa_edit(mut db: pg.Conn, atlas: Vec<Place>, action: str, input: str, manager: bool) -> str
     needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
-    if !manager { return "You need the Manage Server permission to change the FFA list." }
-    if !(action is "add" | "remove") { return "Use /ffa check to reopen this territory." }
-    let names = ffa_names(atlas,input) ?? return "Nothing changed. Give 1 to 25 territory names, separated by commas."
+    if !manager { return "You need Manage Server to change the FFA list" }
+    if !(action is "add" | "remove") { return "This one's old, use /ffa check" }
+    let names = ffa_names(atlas,input) ?? return "Nothing changed, I need 1 to 25 territory names with commas between them"
     let add = action == "add"
     let sql = if add {
         "INSERT INTO territory_ffa SELECT jsonb_array_elements_text($1::jsonb) ON CONFLICT DO NOTHING RETURNING territory"
@@ -110,7 +110,7 @@ priv fn ffa_edit(mut db: pg.Conn, atlas: Vec<Place>, action: str, input: str, ma
 }
 
 priv fn ffa_detail(atlas: Vec<Place>, name: str, manager: bool, attach: bool, dir: str) -> BotMessage needs { std.sys.Fs } {
-    let index = resolve_place(atlas,name) ?? return BotMessage { body: content("Choose a territory from the suggestions.") }
+    let index = resolve_place(atlas,name) ?? return BotMessage { body: content("Never heard of it, pick one from the suggestions") }
     let p = atlas[index]
     let owner = if p.prefix.is_empty() { "No recorded owner" }
         else { "Held by **${territory_text(p.prefix)}${if p.hq { " HQ" } else { "" }}**" }
@@ -163,5 +163,5 @@ priv fn ffa_answer(mut db: pg.Conn, cfg: Config, job: ResponseJob) -> BotMessage
         if action == "check" { return ffa_detail(atlas,input,job.manager,job.attach,cfg.terrain) }
         return BotMessage { body: prune_result(ffa_edit(mut db,atlas,action,input,job.manager)?) }
     }
-    BotMessage { body: content("That message isn't a territory alert. Use /ffa check to look up a territory.") }
+    BotMessage { body: content("That's not a territory alert, try /ffa check") }
 }

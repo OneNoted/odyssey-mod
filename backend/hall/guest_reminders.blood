@@ -10,13 +10,13 @@ priv fn guest_reminders(mut db: pg.Conn, rest: discord.Rest, cfg: Config, alarm:
     for row in passes {
         let rev = row[0]
         let end = "<t:${row[3]}:f>"
-        let sent = row[4] == "t" || direct_message(rest,row[1],"guest$rev",content("Your guest pass in ${cfg.brand} ends $end."))
+        let sent = row[4] == "t" || direct_message(rest,row[1],"guest$rev",content("Your guest pass in ${cfg.brand} ends $end"))
         let officer = row[5] == "t"
         if !officer && private_controls(cfg,row[2]) is .Some(cid) {
             let book = load_book(mut db,cfg)?
             let days = if one(book.doc.root,"stay") == "1" { "1" } else { "7" }
             let actions: Vec<discord.Component> = [guest_button(cid,"$days/$rev","Extend ${days}d"),guest_button(cid,"keep/$rev","Let it end")]
-            let body = guest_controls("The pass for <@${row[1]}> in ${cfg.brand} ends $end.",[discord.Component.row(actions)])
+            let body = guest_controls("The pass for <@${row[1]}> in ${cfg.brand} ends $end",[discord.Component.row(actions)])
             officer = direct_message(rest,row[2],"host$rev",body)
         }
         let _ = rows(mut db,"""

@@ -96,6 +96,7 @@ public final class Quads {
 
     public Quads glide() { return put(CURVE, segment(Motion.GLIDE, Motion.length(Motion.GLIDE), 255, 255)); }
     Quads light(float wait) { return put(CURVE, segment(Motion.OUT, .12f, 1, 255)).put(START, Float.floatToRawIntBits(wait)); }
+    Quads nudge(int pixels) { return glide().put(MOVE, eighths(pixels, 0)); }
     Quads loop(float dx) { return put(CURVE, segment(Motion.LOOP, Motion.length(Motion.LOOP), 255, 255)).put(MOVE, eighths(dx, 0)); }
 
     void finish(float now, boolean still, boolean fresh, boolean turned) {

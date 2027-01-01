@@ -38,7 +38,7 @@ test "audit shortcuts and signed controls share the original row, manager check,
         assert values(svc.hall.book.doc.root,"paused") == ["voice"]
         assert press(mut db,mut svc)?.contains("Audit log")
         let menu = press(mut db,mut svc,signed(svc,"jump"),["audit"])?
-        assert menu.contains("Pause or resume a channel") && !menu.contains("channel_types")
+        assert menu.contains("Stop or start a channel") && !menu.contains("channel_types")
         let bridge = press(mut db,mut svc,signed(svc,"jump"),["channels"])?
         assert bridge.contains(r#""channel_types":[0,5]"#)
         let status = audit_call(mut db,mut svc,"status")?
@@ -50,18 +50,18 @@ test "audit shortcuts and signed controls share the original row, manager check,
         let old = signed(svc,"set","paused")
         assert press(mut db,mut svc,signed(svc,"undo"))?.contains("Undo")
         assert scalar(mut db,"SELECT disabled_categories FROM audit_log_settings")? == "{voice}"
-        assert press(mut db,mut svc,old,["roles"])?.contains("settings changed since")
+        assert press(mut db,mut svc,old,["roles"])?.contains("while you had them open")
         let opts = r#"[{"name":"channel","value":"80"},{"name":"ignored","value":true}]"#
         assert audit_call(mut db,mut svc,"ignore-channel",opts)?.contains("Paused audit logging")
         assert scalar(mut db,"SELECT ignored_channel_ids FROM audit_log_settings")? == "{80}"
         assert press(mut db,mut svc,signed(svc,"set","ignored"),["80"])?.contains("Resumed")
         assert scalar(mut db,"SELECT ignored_channel_ids FROM audit_log_settings")? == "{}"
-        assert press(mut db,mut svc,signed(svc,"set","paused"),["unknown"])?.contains("category from the list")
+        assert press(mut db,mut svc,signed(svc,"set","paused"),["unknown"])?.contains("one from the list")
         let _ = db.simple_query("UPDATE audit_log_settings SET ignored_channel_ids='{83}'")?
         let latest = install_book(mut db,svc.config)?
         apply_book(mut svc,move latest)
         assert values(svc.hall.book.doc.root,"ignored") == ["83"]
-        assert press(mut db,mut svc,signed(svc,"undo"))?.contains("only undo within")
+        assert press(mut db,mut svc,signed(svc,"undo"))?.contains("15 minutes to undo")
         svc.config.features.clear()
         assert audit_call(mut db,mut svc,"status")?.is_empty()
         assert !press(mut db,mut svc)?.contains("Audit log")
@@ -88,6 +88,6 @@ test "private search combines person, role in event, both ends of a move, cursor
         let older = audit_call(mut db,mut svc,"query",r#"[{"name":"before","value":3},{"name":"channel","value":"83"}]"#)?
         assert older.contains("#2") && older.contains("#1") && !older.contains("#3")
         assert audit_call(mut db,mut svc,"query",r#"[{"name":"event","value":2}]"#)?.contains("#2")
-        assert audit_call(mut db,mut svc,"query",r#"[{"name":"target","value":"51"}]"#)?.contains("Nothing matched")
+        assert audit_call(mut db,mut svc,"query",r#"[{"name":"target","value":"51"}]"#)?.contains("Nothing like that")
     }
 }

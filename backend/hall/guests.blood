@@ -68,14 +68,14 @@ priv fn change_pass(mut db: pg.Conn, book: Book, rev: str, actor: str, days: u64
     needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
     let ns = book.space
     let limit = one(book.doc.root,"stay")
-    let stale = "That pass or your permissions changed. Run /guest again."
+    let stale = "That pass changed, run /guest again"
     if days == 0 {
         let ended = scalar(mut db,"""
             DELETE FROM $ns.guest_passes WHERE rev=$1 AND expires>now()
               AND EXISTS(SELECT FROM $ns.settings WHERE guild=$2 AND rev=$3) RETURNING person
             """,[rev.clone(),book.guild.clone(),"${book.revision}"])?
         if ended.is_empty() { return stale }
-        return "Ended the pass for <@$ended>."
+        return "Ended the pass for <@$ended>"
     }
     let end = scalar(mut db,"""
         WITH renew AS (
@@ -87,5 +87,5 @@ priv fn change_pass(mut db: pg.Conn, book: Book, rev: str, actor: str, days: u64
             guest_sent=false,officer_sent=false FROM renew r WHERE r.rev=g.rev AND r.until>g.expires
             AND EXISTS(SELECT FROM $ns.settings WHERE guild=$5 AND rev=$6) RETURNING extract(epoch FROM expires)::bigint
         """,[rev.clone(),"$days",limit,actor.clone(),book.guild.clone(),"${book.revision}"])?
-    if end.is_empty() { stale } else { "Extended the pass until <t:$end:f>." }
+    if end.is_empty() { stale } else { "Extended the pass until <t:$end:f>" }
 }

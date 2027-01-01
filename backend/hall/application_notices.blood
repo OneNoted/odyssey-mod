@@ -75,13 +75,13 @@ priv layer ApplicationQueue(a: GuildApplication, rev: str, notice: ApplicationNo
 
 priv fn private_notice(a: GuildApplication) -> Option<ApplicationNotice> {
     let intro = match a.state {
-        "submitted" if a.review_cycle > 0 => "We've reopened your application.",
-        "queued" => "You're in the queue. We'll let you know when a spot opens.",
-        "accepted" if !a.route.prefix.is_empty() => "Your application was approved! An inviter will look for you in game.",
+        "submitted" if a.review_cycle > 0 => "We've opened your application again",
+        "queued" => "You're in the queue, we'll let you know when a spot opens",
+        "accepted" if !a.route.prefix.is_empty() => "You're approved! Someone will look for you in game",
         "accepted" | "joined" => a.route.welcome.clone(),
-        "invited" => "Your invite is ready. Type `/guild join ${a.route.prefix}` in game.",
+        "invited" => "Your invite is ready, type `/guild join ${a.route.prefix}` in game",
         "declined" => "Your application was declined.${shared_decline(a)}",
-        "expired" => "This invitation has expired.",
+        "expired" => "This invitation has expired",
         _ => return .None,
     }
     let person = a.discord_user_id

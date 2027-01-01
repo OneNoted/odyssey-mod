@@ -25,7 +25,7 @@ priv fn audit_digest(mut db: pg.Conn, ns: str, id: str, attempt: u64, stamp: str
     if members.is_empty() { return "" }
     let last = members[members.len()-1][0]
     let e = AuditFact { at: std.num.parse_i64(stamp) ?? fail .Codec("timestamp"), source: "BURST" }
-    fact_field(mut e,"${members.len()} events  ·  #$id to #$last","The attached record lists each change. Search by event number with `/audit-log query`.")
+    fact_field(mut e,"${members.len()} events  ·  #$id to #$last","Every change is in the attached file, or look one up by number with `/audit-log query`")
     for (key,label) in AUDIT_CATEGORIES {
         let total: u64 = 0
         for row in members { if row[1] == key { total += 1 } }

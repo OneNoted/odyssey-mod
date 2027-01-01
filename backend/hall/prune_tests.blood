@@ -66,7 +66,7 @@ test "prune checks live access and stores exact previews in the shared database"
         let plan = scan_prune(mut db,rest,svc.config,moderator(),PruneFilters { count: 2 })?
         assert plan.ids == ["103","101"] && plan.limited && plan.scanned == 3
         let text = preview_prune(mut db,svc.config,moderator(),plan)?
-        assert text.contains("Stopped after checking 3 messages.") && text.contains("Delete 2 messages") && text.contains("channels/60/80/103")
+        assert text.contains("Stopped after checking 3 messages") && text.contains("Delete 2 messages") && text.contains("channels/60/80/103")
         assert scalar(mut db,"SELECT count(*) FROM pg_temp.prune_previews")? == "1"
     }
 }
@@ -98,19 +98,19 @@ test "prune defers only owned commands and binds one answer to actor channel and
         assert command(mut db,mut svc,"prune")?.is_none() && command(mut db,mut svc,"","1",confirm)?.is_none()
         svc.config.features = [.Prune]
         for other in [Moderator { user: "2", channel: "80" }, Moderator { user: "1", channel: "81" }] {
-            assert finish_prune(mut db,rest,svc.config,other,confirm)?.contains("has expired")
+            assert finish_prune(mut db,rest,svc.config,other,confirm)?.contains("That expired")
         }
-        assert finish_prune(mut db,rest,svc.config,moderator(),"${confirm}x")?.contains("has expired")
+        assert finish_prune(mut db,rest,svc.config,moderator(),"${confirm}x")?.contains("That expired")
         assert finish_prune(mut db,rest,svc.config,moderator(),cancel)?.contains("Cancelled")
-        assert finish_prune(mut db,rest,svc.config,moderator(),confirm)?.contains("has expired")
+        assert finish_prune(mut db,rest,svc.config,moderator(),confirm)?.contains("That expired")
         let plan = PrunePlan { filters: PruneFilters {}, ids: ["110"] }
         let expired = prune_id(preview_prune(mut db,svc.config,moderator(),plan)?)?
         let _ = db.simple_query("UPDATE pg_temp.prune_previews SET expires=now()")?
-        assert finish_prune(mut db,rest,svc.config,moderator(),expired)?.contains("has expired")
+        assert finish_prune(mut db,rest,svc.config,moderator(),expired)?.contains("That expired")
         let fresh = prune_id(preview_prune(mut db,svc.config,moderator(),plan)?)?
         mod_guild("1","66560","45")
-        assert finish_prune(mut db,rest,svc.config,moderator(),fresh)?.contains("1 may still be there")
-        assert finish_prune(mut db,rest,svc.config,moderator(),fresh)?.contains("has expired")
+        assert finish_prune(mut db,rest,svc.config,moderator(),fresh)?.contains("1 might still be there")
+        assert finish_prune(mut db,rest,svc.config,moderator(),fresh)?.contains("That expired")
         for req in discord.Fake.requests() { assert req.method is .Get }
     }
 }
