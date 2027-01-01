@@ -158,6 +158,7 @@ priv fn install_book(mut db: pg.Conn, cfg: Config) -> Book needs { std.sys.Net, 
         let b = load_book(mut tx,cfg)?
         if owns(cfg,.Applications) { import_applications(mut tx,mut b)? }
         if owns(cfg,.Progression) { install_levels(mut tx,b,cfg.progression)? }
+        if owns(cfg,.Audit) || owns(cfg,.Territory) { install_copies(mut tx,space)? }
         if owns(cfg,.Audit) {
             install_audit(mut tx,AuditLog { guild: b.guild.clone(), channel: cfg.audit_channel.clone(), bot: cfg.application.clone(), ns: space.clone() })?
             import_audit(mut tx,mut b)?

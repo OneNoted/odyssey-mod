@@ -15,7 +15,7 @@ priv struct Timers {
     event_send: u64 = std.u64.MAX,
     audit: u64 = 0,
     identity: u64 = 0,
-    land_send: u64 = 0, land_scan: u64 = 0,
+    land_send: u64 = 0, land_scan: u64 = 0, copies: u64 = 0,
     roster: u64 = 0,
     heartbeat: u64 = 0,
     presentation: u64 = 0,
@@ -200,6 +200,8 @@ priv fn work(mut db: pg.Conn, mut svc: Service, mut due: Timers, bus: Bus, mut s
         fire_audit(bus.identity,now)
         due.identity = bus.identity.at.load(.Acquire)
     }
+    fire_audit(bus.copies,now)
+    due.copies = bus.copies.at.load(.Acquire)
     if owns(svc.config,.Territory) { territory_tick(bus,mut due,svc.hall.roster,now) }
     if now >= due.roster && bus.roster.try_send(player_checks(mut db,svc.hall)?).is_ok() { due.roster = std.u64.MAX }
     if now >= due.cleanup {
@@ -290,7 +292,7 @@ priv fn deadline(svc: Service, due: Timers, now: u64) -> u64 {
         at = std.num.min(at,due.land_send)
         if now < svc.hall.roster.until && !svc.hall.roster.guilds.is_empty() { at = std.num.min(at,due.land_scan) }
     }
-    at = std.num.min(at,due.heartbeat)
+    at = std.num.min(std.num.min(at,due.heartbeat),due.copies)
     if svc.hall.replay.until > 0 { at = std.num.min(at,svc.hall.replay.until) }
     for r in svc.hall.recent { at = std.num.min(at,r.until) }
     if now >= svc.hall.roster.until { return at }

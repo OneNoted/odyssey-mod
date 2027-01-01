@@ -56,6 +56,7 @@ priv fn config(local: bool, mut issues: Vec<str>) -> (Config,pg.Config,std.Redac
     }
     let cfg = Config { bind, origin, wire, room, proxies, application, features: enabled, tree: std.sys.Env.var("HALL_TREE"),
         eco: setting_value("HALL_ECO_CHANNEL"), check_channel: setting_value("HALL_CHECK_CHANNEL"),
+        audit_copy: setting_value("HALL_AUDIT_COPY"), territory_copy: setting_value("HALL_TERRITORY_COPY"), report_channel: setting_value("HALL_REPORT_CHANNEL"),
         audit_channel: setting_value("DISCORD_AUDIT_LOG_CHANNEL_ID"), territory_channel: setting_value("DISCORD_TERRITORY_CHANNEL_ID"),
         terrain: setting_value("HALL_TERRAIN"), brand: branding.name.clone(), slug: branding.slug.clone(),
         progression: branding.progression.clone(), application_emoji: branding.application_emoji.clone(), tracks: branding.tracks.clone(),

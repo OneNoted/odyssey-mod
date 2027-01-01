@@ -25,6 +25,9 @@ test "a bug report reaches the chosen channel with its files, also from someone 
         let _ = db.simple_query("INSERT INTO room_tokens(token_hash,minecraft_uuid) VALUES(decode('${hash("member")}','hex'),'$FIRST'),(decode('${hash("stranger")}','hex'),'99999999-0000-4000-8000-000000000001')")?
         assert send_report(mut db,mut svc,"nobody",report_body("Broken"))?.status == 401
         assert send_report(mut db,mut svc,"member",report_body("Broken"))?.body.contains("reports_off")
+        svc.config.report_channel = "99"
+        assert send_report(mut db,mut svc,"member",report_body("Broken"))?.status == 0
+        assert std.mem.take(mut svc.api_job) is .Some(job) && job.report is .Some(report) && report.channel == "99"
         svc.hall.book.doc.root.fields.insert("reports",["81"])
         for bad in [report_body("  "),report_body("a".repeat(1501)),report_body("Broken",["../latest.log"])] {
             assert send_report(mut db,mut svc,"member",bad)?.status == 400

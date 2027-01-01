@@ -149,7 +149,7 @@ priv struct AuditState {
     recovery: AuditRecovery = AuditRecovery {},
 }
 
-priv fn audit_pass(mut db: pg.Conn, mut state: AuditState, mut journal: AuditLog, q: AuditBus, rest: discord.Rest, task: AuditTask)
+priv fn audit_pass(mut db: pg.Conn, mut state: AuditState, mut journal: AuditLog, q: AuditBus, rest: discord.Rest, task: AuditTask, copies: AuditAlarm)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, discord.Transport, http.Client, tls.Tls } fails { pg.Error } {
     let now = tick()
     let at = std.sys.Clock.wall().ns/1000000
@@ -201,7 +201,7 @@ priv fn audit_pass(mut db: pg.Conn, mut state: AuditState, mut journal: AuditLog
         .Posts => {
             if now < state.send { arm_audit(q.posts,state.send); return }
             provide { AuditQueue(journal.channel,journal.ns) } {
-                if deliver_bot(mut db,rest,journal.bot)? { state.send = tick()+1000 }
+                if deliver_bot(mut db,rest,journal.bot)? { state.send = tick()+1000; arm_audit(copies,0) }
             }
             let delay = scalar(mut db,"""
                 SELECT greatest(0,extract(epoch FROM greatest(lease_until,next_attempt_at)-now())*1000)::bigint
@@ -239,7 +239,7 @@ priv fn audit_worker(bus: Bus, rest: discord.Rest, cfg: Config, connection: pg.C
             let db = pg.connect(connection) ?? { log("audit_database_unavailable",0); arm_audit(alarm,tick()+5000); continue }
             defer { db.close() }
             while !bus.stop.load(.Acquire) {
-                if (try audit_pass(mut db,mut state,mut journal,bus.audit,rest,task)).is_err() {
+                if (try audit_pass(mut db,mut state,mut journal,bus.audit,rest,task,bus.copies)).is_err() {
                     log("audit_retry",0)
                     arm_audit(alarm,tick()+5000)
                     break

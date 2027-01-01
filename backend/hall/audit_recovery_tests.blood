@@ -44,7 +44,9 @@ test "a quiet resume rechecks native entries and invites and retries a malformed
         let state = AuditRecovery { started: true, seeded: true }
         audit_tick(q,"80",tick())
         let _ = audit_capture(q,audit_event(1,"RESUMED"),at)
-        audit_pass(mut db,mut store,mut journal,q,rest,.Store)?
+        let copies = AuditAlarm {}
+        defer release_alarm(move copies)
+        audit_pass(mut db,mut store,mut journal,q,rest,.Store,copies)?
         assert q.rescan.load(.Acquire)
         audit_tick(q,"80",tick()+1000)
         discord.Fake.reply(200,"{}")
