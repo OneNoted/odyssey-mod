@@ -93,6 +93,13 @@ final class ReportTest implements ReportView.Desk {
         type(" " + "long words ".repeat(20));
         assertTrue(look().stream().filter(text -> text.contains("long words")).count() > 1, "long lines wrap");
         keys(Key.ALL, Key.DELETE);
+        type("a\uD83D\uDE00");
+        keys(Key.ENTER);
+        type("bc");
+        keys(Key.UP);
+        type("!");
+        assertTrue(look().contains("a!\uD83D\uDE00"), "the caret never stands inside an emoji");
+        keys(Key.ALL, Key.DELETE);
         assertFalse(look().contains("first line"));
         type("x".repeat(ReportView.LONGEST + 50));
         stage.press("Send");

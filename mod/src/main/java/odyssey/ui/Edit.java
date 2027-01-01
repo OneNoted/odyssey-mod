@@ -99,8 +99,8 @@ public final class Edit {
     private int end(int row) { return row + 1 < rows.length ? rows[row + 1] - 1 : text.length(); }
 
     private void move(int to, boolean select) {
-        caret = to;
-        if (!select) anchor = to;
+        caret = to > 0 && to < text.length() && Character.isSurrogatePair(text.charAt(to - 1), text.charAt(to)) ? to - 1 : to;
+        if (!select) anchor = caret;
     }
 
     private int step(int way, boolean word) {
