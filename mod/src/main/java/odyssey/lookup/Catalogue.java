@@ -78,7 +78,10 @@ public final class Catalogue {
     public Icon icon(int id) { return entries[id].icon; }
     public String emblem(int id) { return entries[id].emblem; }
     public String api(int id) { return entries[id].api; }
-    boolean dated() { return lists.getOrDefault(Feed.ITEMS, List.of()).stream().allMatch(entry -> entry.emblem.isEmpty()); }
+    boolean dated() {
+        List<Entry> items = lists.getOrDefault(Feed.ITEMS, List.of());
+        return items.stream().allMatch(entry -> entry.emblem.isEmpty()) || items.stream().flatMap(entry -> entry.details.sources().stream()).allMatch(source -> source.reach() == 0);
+    }
 
     Entry entry(int id) { return entries[id]; }
 
