@@ -261,7 +261,7 @@ public final class Chat {
 
     static int reply(String id, String text) {
         if (Lines.reply(id) != null && send(text, id)) return 1;
-        Client.line(Component.literal("Could not send this reply."));
+        Note.TROUBLE.say("Couldn’t send this reply.");
         return 0;
     }
 
@@ -295,17 +295,15 @@ public final class Chat {
         ChatBar.update(frame);
         if (!delivery.drafts().isEmpty()) {
             delivery.drafts().forEach(ChatBar::refused);
-            Client.line(Component.literal("Couldn’t confirm delivery. Your text is saved.").withColor(Brand.ACCENT));
+            Note.TROUBLE.say("Couldn’t confirm delivery. Your text is saved.");
         }
-        if (frame instanceof Model.Access access && Lines.discord(access) != null)
-            Client.line(Component.literal("Run /link in Discord  ").append(Component.literal("[Open Discord]").withColor(Brand.ACCENT)
-                .withStyle(s -> s.withClickEvent(LINK))));
+        if (frame instanceof Model.Access access && Lines.discord(access) != null) Note.LINK.say("Run /link in Discord.", "Open Discord", LINK);
         if (frame instanceof Wire.Ack ack && !ack.ok() && !Home.answered(ack)) {
             String message = Lines.refusal(request, ack.reason());
-            if (message != null) Client.line(Component.literal(message).withColor(Brand.ACCENT));
+            if (message != null) Note.TROUBLE.say(message);
             if (request instanceof Wire.Say say) ChatBar.refused(say);
         }
-        if (frame instanceof Wire.Notice failure) Client.line(Component.literal(Brand.NAME + " · " + Lines.clean(failure.text())).withColor(Brand.ACCENT));
+        if (frame instanceof Wire.Notice notice) Note.of(notice).say(Lines.clean(notice.text()));
         if (frame instanceof Wire.Gone gone) {
             Pictures.remove(gone.id());
             redactions.remove(gone.id());
@@ -332,9 +330,15 @@ public final class Chat {
         var spans = Lines.chat(chat);
         write(line, spans.getFirst());
         Pictures.append(line, spans.getLast().text(), chat, Style.EMPTY.withColor(spans.getLast().color()));
-        visible.remove(lines.put(chat.id(), line));
-        visible.put(line, new Own(flag, quote));
         redactions.watch(chat.id(), line, false);
+        own(chat.id(), line, new Own(flag, quote));
+    }
+
+    static void note(Component line, Flags flag) { own(UUID.randomUUID().toString(), line, new Own(flag, null)); }
+
+    private static void own(String id, Component line, Own own) {
+        visible.remove(lines.put(id, line));
+        visible.put(line, own);
         if (lines.size() > 128) visible.remove(lines.pollFirstEntry().getValue());
         Client.line(line);
     }

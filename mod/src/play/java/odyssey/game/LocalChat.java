@@ -74,7 +74,7 @@ public final class LocalChat {
     }
 
     public static boolean contains(String text) { return rows().stream().anyMatch(row -> rendered(row, false).contains(text)); }
-    public static boolean barred() { return rows().stream().map(row -> rendered(row, false)).anyMatch(row -> row.contains("\ue001\ue016") && row.contains("come over")); }
+    public static boolean barred(String words) { return rows().stream().map(row -> rendered(row, false)).anyMatch(row -> row.contains("\ue001\ue016") && row.contains(words)); }
     public static boolean deleted() { return rendered(rows().getFirst(), false).contains("Message deleted"); }
     public static boolean faces() { return contains("■"); }
     public static boolean labels() { return contains(":wave:") && !faces(); }
@@ -138,10 +138,20 @@ public final class LocalChat {
 
     public static void said(String text) { guild(Component.literal(" " + text)); }
 
+    public static void notes() {
+        Note.SYSTEM.say("Role colors: On");
+        Note.UPDATE.say(Brand.NAME + " updated to 1.0.5.");
+        Note.UPDATE.say(Brand.NAME + " 1.0.6 is available.", "Install on quit", Chat.LINK);
+        Note.EVENT.say("Boat race is cancelled: The server is down, so we try again tomorrow at the same time with everybody who signed up.");
+        Note.GUEST.say("Your visit ends tomorrow.");
+        Note.LINK.say("Run /link in Discord.", "Open Discord", Chat.LINK);
+        Note.TROUBLE.say("Couldn’t confirm delivery. Your text is saved.");
+    }
+
     public static void system(String text) { Minecraft.getInstance().getConnection().handleSystemChat(new ClientboundSystemChatPacket(Component.literal(text), false)); }
 
     static void guild(Component body) {
-        var line = Component.empty().withColor(0x55ffff).append(Events.BADGE).append(" ").append(Component.literal(RANK[0]).append(Component.literal(RANK[1]).withColor(0))).append(" ")
+        var line = Component.empty().withColor(0x55ffff).append(Component.literal(Events.BADGE).withStyle(style -> style.withFont(new net.minecraft.network.chat.FontDescription.Resource(Identifier.withDefaultNamespace("chat/prefix"))))).append(" ").append(Component.literal(RANK[0]).append(Component.literal(RANK[1]).withColor(0))).append(" ")
             .append(Component.literal("Brannoc:").withColor(0x00aaaa)).append(body);
         var saved = line.copy();
         Minecraft.getInstance().getConnection().handleSystemChat(new ClientboundSystemChatPacket(line, false));

@@ -14,14 +14,12 @@ import net.fabricmc.fabric.api.client.command.v2.ClientCommandRegistrationCallba
 import net.fabricmc.fabric.api.client.command.v2.FabricClientCommandSource;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.screens.Screen;
-import net.minecraft.network.chat.Component;
 import odyssey.Brand;
 import odyssey.hud.Hud;
 import odyssey.lookup.Library;
 import odyssey.lookup.LookupView;
 import odyssey.lookup.Results;
 import odyssey.map.MapView;
-import odyssey.platform.Client;
 import odyssey.settings.Setting;
 import odyssey.settings.Settings;
 import odyssey.settings.SettingsView;
@@ -62,7 +60,7 @@ final class Commands {
         Minecraft.getInstance().schedule(() -> {
             Supplier<Ui.View> view = tabs().get(name);
             if (view != null) Stage.main().open(view.get());
-            else Client.line(Component.literal(!name.equals("Shop") || !Settings.SHOP.get() ? name + " is turned off in Settings." : Looks.now() == null ? "The shop hasn't loaded yet." : "The shop is still empty."));
+            else Note.SYSTEM.say(!name.equals("Shop") || !Settings.SHOP.get() ? name + " is turned off in Settings." : Looks.now() == null ? "The shop hasn't loaded yet." : "The shop is still empty.");
         });
         return 1;
     }
@@ -114,7 +112,7 @@ final class Commands {
 
     private static LiteralArgumentBuilder<FabricClientCommandSource> one(Setting<?> setting) {
         return LiteralArgumentBuilder.<FabricClientCommandSource>literal(setting.key).executes(context -> {
-            context.getSource().sendFeedback(Component.literal("%s is %s.".formatted(setting.label, setting.shown())));
+            Note.SYSTEM.say("%s: %s".formatted(setting.label, setting.shown()));
             return 1;
         }).then(RequiredArgumentBuilder.<FabricClientCommandSource, String>argument("value", greedyString()).suggests((context, suggestions) -> {
             for (String option : setting.kind.options()) if (option.toLowerCase().startsWith(suggestions.getRemainingLowerCase())) suggestions.suggest(option);
@@ -123,11 +121,11 @@ final class Commands {
             try {
                 setting.write(getString(context, "value"));
             } catch (IllegalArgumentException wrong) {
-                context.getSource().sendError(Component.literal(wrong.getMessage()));
+                Note.TROUBLE.say(wrong.getMessage());
                 return 0;
             }
-            if (setting.locked() != null) context.getSource().sendError(Component.literal(setting.locked() + "."));
-            else context.getSource().sendFeedback(Component.literal("%s is now %s.".formatted(setting.label, setting.shown())));
+            if (setting.locked() != null) Note.TROUBLE.say(setting.locked() + ".");
+            else Note.SYSTEM.say("%s: %s".formatted(setting.label, setting.shown()));
             return 1;
         }));
     }

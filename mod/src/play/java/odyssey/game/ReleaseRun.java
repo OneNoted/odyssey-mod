@@ -47,7 +47,7 @@ public final class ReleaseRun {
     private static Style offer(ClientGameTestContext game, Update.Release release) throws Exception {
         set("offer", release);
         game.runOnClient(mc -> Updates.tick());
-        if (!last.getString().contains(release.version()) || !last.getString().contains("[Install on quit]"))
+        if (!last.getString().contains(release.version()) || !last.getString().contains("Install on quit"))
             throw new AssertionError("No versioned offer");
         return last.getSiblings().getLast().getStyle();
     }

@@ -6,11 +6,9 @@ import net.fabricmc.loader.api.FabricLoader;
 import net.fabricmc.loader.api.Version;
 import net.fabricmc.loader.api.metadata.version.VersionPredicate;
 import net.minecraft.network.chat.ClickEvent;
-import net.minecraft.network.chat.Component;
 import net.minecraft.resources.Identifier;
 import odyssey.Brand;
 import odyssey.net.Update;
-import odyssey.platform.Client;
 import odyssey.settings.Settings;
 
 final class Updates {
@@ -78,7 +76,7 @@ final class Updates {
 
     static void tick() {
         if (notice != null) {
-            Client.line(Component.literal(notice).withColor(Brand.ACCENT));
+            Note.UPDATE.say(notice);
             notice = null;
         }
         String mode = Settings.UPDATES.get();
@@ -87,12 +85,11 @@ final class Updates {
         if ("Ask first".equals(mode) && pending != null && !pending.version().equals(prompted) && !updates.allowed(mode, pending.version())) {
             prompted = pending.version();
             button = new ClickEvent.Custom(Identifier.fromNamespaceAndPath(Brand.ID, "update"), java.util.Optional.empty());
-            Client.line(Component.literal(Brand.NAME + " " + prompted + " is available. ").append(Component.literal("[Install on quit]")
-                .withColor(Brand.ACCENT).withStyle(style -> style.withClickEvent(button))));
+            Note.UPDATE.say(Brand.NAME + " " + prompted + " is available.", "Install on quit", button);
         }
         if ("Ask first".equals(mode) && install != null && pending != null && updates.allowed(mode, pending.version()) && !pending.version().equals(promised)) {
             promised = pending.version();
-            Client.line(Component.literal(Brand.NAME + " " + promised + " installs when you quit.").withColor(Brand.ACCENT));
+            Note.UPDATE.say(Brand.NAME + " " + promised + " installs when you quit.");
         }
     }
 
