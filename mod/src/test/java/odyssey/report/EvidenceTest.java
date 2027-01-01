@@ -37,6 +37,10 @@ final class EvidenceTest {
         assertEquals("~/mods, ~\\mods", clean("/HOME/wren/mods, D:\\Users\\other\\mods"));
         assertEquals("Authorization: Bearer [removed]", clean("Authorization: Bearer abc.def"));
         assertEquals("--accessToken=[removed] token: \"[removed]\"", clean("--accessToken=abc token: \"xyz\""));
+        assertEquals("java_command: a.Main --username Wren --accessToken [removed] --uuid 1", clean("java_command: a.Main --username Wren --accessToken 0f3c9a --uuid 1"));
+        assertEquals("-Dauth.session.key=[removed] -Xmx4G", clean("-Dauth.session.key=0f3c9a -Xmx4G"));
+        assertEquals("PATH=x\nUSERNAME=[removed]\nOS=y", clean("PATH=x\nUSERNAME=Wren Smith\nOS=y"));
+        assertEquals("/tmp/hsperfdata/12", clean("/tmp/hsperfdata_wren/12"));
         assertEquals("(Session ID is [removed]", clean("(Session ID is token:1:2)"));
         assertEquals("got [removed] from [removed]", clean("got eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.c2ln from wren@example.org"));
     }

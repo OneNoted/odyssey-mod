@@ -101,6 +101,11 @@ final class ReportTest implements ReportView.Desk {
         assertTrue(look().contains("a!\uD83D\uDE00"), "the caret never stands inside an emoji");
         keys(Key.ALL, Key.DELETE);
         assertFalse(look().contains("first line"));
+        type("first\nsecond");
+        for (Key key : new Key[] {Key.ALL, Key.DELETE, Key.END, Key.DOWN}) stage.ui.key(key, false, false);
+        stage.ui.type("keys between two pictures");
+        assertTrue(look().contains("keys between two pictures"));
+        keys(Key.ALL, Key.DELETE);
         type("x".repeat(ReportView.LONGEST + 50));
         stage.press("Send");
         assertEquals(ReportView.LONGEST, sent.length());

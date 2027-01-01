@@ -1,8 +1,13 @@
 namespace hall
 
 priv const REPORTS: str = "/api/v3/reports"
+priv const REPORT_SPAN: u64 = 3600000
 
 priv struct BugReport { channel: str, body: str, files: Vec<discord.File> }
+
+priv fn still_counts(key: str, times: Vec<u64>, now: u64) -> bool {
+    !times.is_empty() && times[times.len()-1] + (if key.starts_with("report/") { REPORT_SPAN } else { 60000u64 }) > now
+}
 
 priv fn fact(payload: std.json.Value, key: str, most: u64) -> str { bounded(string(payload,key),most,1) }
 
@@ -29,7 +34,7 @@ priv fn file_report(mut db: pg.Conn, mut svc: Service, req: http.WireRequest, ra
     if !valid_ign(name) { name = "Unknown" }
     let who = if account.person.is_empty() { "not linked, `${account.uuid}`" } else { "<@${account.person}>" }
     let body = bug_card(name,who,input.payload,input.files,0xE5533D) ?? return invalid()
-    if limited(mut svc.hall.limits,"report/${account.uuid}",tick(),5,3600000) { return problem(429,"rate_limited","Too many reports") }
+    if limited(mut svc.hall.limits,"report/${account.uuid}",tick(),5,REPORT_SPAN) { return problem(429,"rate_limited","Too many reports") }
     svc.api_job = .Some(AutomationRequest { number, deadline: tick()+90000, token: std.Redacted.new(""),
         report: .Some(BugReport { channel, body, files: input.files.clone() }) })
     Response { status: 0, body: "" }

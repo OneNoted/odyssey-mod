@@ -47,6 +47,11 @@ test "a bug report reaches the chosen channel with its files, also from someone 
     }
 }
 
+test "the hourly limit survives the cleanup every minute" {
+    assert still_counts("report/a",[1000],3600000) && !still_counts("report/a",[1000],3601000)
+    assert still_counts("say/a",[1000],60000) && !still_counts("say/a",[1000],61000) && !still_counts("say/a",[],0)
+}
+
 test "the channel for reports is never guild chat and needs Attach Files" {
     let s = setting("reports") ?? fail NotFound {}
     let doc = Document {}

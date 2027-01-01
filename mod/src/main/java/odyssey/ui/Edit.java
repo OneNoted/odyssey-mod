@@ -40,6 +40,7 @@ public final class Edit {
 
     public void set(String value) {
         text = value;
+        rows = new int[] {0};
         caret = anchor = value.length();
         draft = "";
     }
@@ -99,6 +100,7 @@ public final class Edit {
     private int end(int row) { return row + 1 < rows.length ? rows[row + 1] - 1 : text.length(); }
 
     private void move(int to, boolean select) {
+        to = Math.clamp(to, 0, text.length());
         caret = to > 0 && to < text.length() && Character.isSurrogatePair(text.charAt(to - 1), text.charAt(to)) ? to - 1 : to;
         if (!select) anchor = caret;
     }
@@ -115,6 +117,7 @@ public final class Edit {
     private void apply(String next) {
         if (next.equals(text)) return;
         text = next;
+        rows = new int[] {0};
         changed.accept(next);
     }
 }
