@@ -42,13 +42,11 @@ priv fn stub_wynn(token: str = GRANTED, identity: str = ACCOUNT) needs { http.Cl
     http.ClientStubCtrl.on_get("/v3/oauth/me",200,identity)
 }
 
-test "the generated URL binds the redirect, client and scope and replaces stale PKCE" {
+test "the generated URL binds the redirect, client and scope and sends no PKCE" {
     let cfg = sandbox_links()?
-    let url = authorize_url(cfg.oauth,"sample","fresh")
-    assert url.contains("code_challenge_method=S256") && url.contains("state=fresh")
-    assert !url.contains("old") && !url.contains("sample") && !url.contains("made")
-    assert verifier(cfg.oauth,"sample","fresh") != verifier(cfg.oauth,"other","fresh")
-    assert verifier(cfg.oauth,"sample","fresh") != verifier(cfg.oauth,"sample","other")
+    let url = authorize_url(cfg.oauth,"fresh")
+    assert url.ends_with("&state=fresh") && !url.contains("code_challenge")
+    assert !url.contains("old") && !url.contains("made")
     for bad in ["$GENERATED&scope=identify","$GENERATED&client_id=client","$GENERATED&redirect_uri=x",
         GENERATED.replace("identify","online"),GENERATED.replace("stage","wrong"),GENERATED.replace("https:","http:")] {
         assert (try oauth(PORTAL,"client",std.Redacted.new("fake"),bad)).is_err()
@@ -59,7 +57,7 @@ test "the generated URL binds the redirect, client and scope and replaces stale 
 }
 
 @tag("postgres")
-test "one browser exchanges one code with S256 and chooses only a returned account" {
+test "one browser exchanges one code and chooses only a returned account" {
     provide { crypto.Unaudited, std.sys.Host, tls.Disabled, http.Client.Stub(http.ClientStubConfig.empty()) } {
         let cfg = sandbox_links()?
         let (db, _) = test_database(fixture)?
@@ -72,7 +70,7 @@ test "one browser exchanges one code with S256 and chooses only a returned accou
         assert start.headers.contains("; Path=/; HttpOnly; SameSite=Lax; Max-Age=600; Secure")
         assert visit(mut db,cfg,path)?.status == 401
         let cookie = between(start.headers,"__Host-hall_link=",";")
-        let state = between(start.headers,"&state=","&")
+        let state = between(start.headers,"&state=","\r\n")
         assert nonce(cookie)?.len() == 32 && nonce(state)?.len() == 32
         let callback = "$CALLBACK?code=fake-code&state=$state"
         assert visit(mut db,cfg,callback,cookie,"HEAD")?.status == 405
@@ -83,11 +81,11 @@ test "one browser exchanges one code with S256 and chooses only a returned accou
         assert visit(mut db,cfg,"$CALLBACK?state=$state&code=%FF",cookie)?.status == 400
         assert visit(mut db,cfg,callback)?.status == 400
         let task = visit(mut db,cfg,callback,cookie)?
-        let .Some(.Link { number: 7, task: .Exchange { attempt, code, key } }) = task.proof else { fail NotFound {} }
+        let .Some(.Link { number: 7, task: .Exchange { attempt, code } }) = task.proof else { fail NotFound {} }
         assert visit(mut db,cfg,callback,cookie)?.status == 400
         assert http.ClientStubCtrl.request_count() == 0
         stub_wynn()
-        let accounts = exchange(cfg.oauth,code.expose().to_owned(),key.expose().to_owned())?
+        let accounts = exchange(cfg.oauth,code.expose().to_owned())?
         let requests = http.ClientStubCtrl.requests()
         assert requests.len() == 2 && requests[0].url == "$WYNN/token" && requests[1].url == "$WYNN/me"
         assert requests[0].headers.get("content-type") == .Some("application/x-www-form-urlencoded")
@@ -95,8 +93,7 @@ test "one browser exchanges one code with S256 and chooses only a returned accou
         let grant = http.parse_query<Grant>(data)?
         assert grant.client_secret == "made+up&private" && grant.code == "fake-code" && grant.grant_type == "authorization_code"
         assert grant.redirect_uri == "$PORTAL$CALLBACK" && grant.client_id == "client"
-        assert grant.code_verifier.len() == 43 && !start.headers.contains(grant.code_verifier)
-        assert start.headers.contains("code_challenge=${std.enc.base64_str(std.crypto.sha256(grant.code_verifier),.UrlNoPad)}")
+        assert !data.contains("code_verifier") && !start.headers.contains("code_challenge")
         assert requests[1].headers.get("authorization") == .Some("Bearer fake-access")
         let redirect = finish_link(mut db,cfg.pages,.Profiles { attempt: attempt.clone(), profiles: accounts })?
         assert_browser(redirect)
@@ -146,7 +143,7 @@ test "wrong grants, clients, scopes and malformed profiles fail closed" {
     for token in [GRANTED.replace("Bearer","Basic"),GRANTED.replace("identify","identify online"),GRANTED.replace("fake-access","")] {
         provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
             stub_wynn(token)
-            assert (try exchange(cfg.oauth,"sample","key")).is_err()
+            assert (try exchange(cfg.oauth,"sample")).is_err()
             assert http.ClientStubCtrl.request_count() == 1
         }
     }
@@ -154,12 +151,12 @@ test "wrong grants, clients, scopes and malformed profiles fail closed" {
         ACCOUNT.replace("Zinc",""),ACCOUNT.replace("Zinc","seventeen-letters")] {
         provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
             stub_wynn(GRANTED,me)
-            assert (try exchange(cfg.oauth,"sample","key")).is_err()
+            assert (try exchange(cfg.oauth,"sample")).is_err()
         }
     }
     provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
         stub_wynn(GRANTED,r#"{"application":{"client_id":"client","scopes":["identify"]},"profiles":{}}"#)
-        assert exchange(cfg.oauth,"sample","key")?.is_empty()
+        assert exchange(cfg.oauth,"sample")?.is_empty()
     }
 }
 
@@ -266,7 +263,7 @@ test "a rejected upstream consumes the code without showing or persisting its re
         let token = issue_link(mut db,"1")?
         let start = visit(mut db,cfg,"/link/$token")?
         let cookie = between(start.headers,"__Host-hall_link=",";")
-        let state = between(start.headers,"&state=","&")
+        let state = between(start.headers,"&state=","\r\n")
         let target = "$CALLBACK?state=$state&code=fake-code"
         let callback = visit(mut db,cfg,target,cookie)?
         let .Some(.Link { task, .. }) = callback.proof else { fail NotFound {} }

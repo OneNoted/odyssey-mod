@@ -54,18 +54,10 @@ priv fn oauth_config(origin: str, required: bool, mut issues: Vec<str>) -> Optio
     .Some(cfg)
 }
 
-priv fn verifier(cfg: OAuth, cookie: str, state: str) -> str {
-    let key: view str = cfg.secret.expose()
-    std.enc.base64_str(std.crypto.hmac_sha256(key,"pkce/$cookie/$state"),.UrlNoPad)
-}
-
-priv fn authorize_url(cfg: OAuth, cookie: str, state: str) -> str {
-    let challenge = std.enc.base64_str(std.crypto.sha256(verifier(cfg,cookie,state)),.UrlNoPad)
-    "${cfg.authorize}&state=$state&code_challenge_method=S256&code_challenge=$challenge"
-}
+priv fn authorize_url(cfg: OAuth, state: str) -> str { "${cfg.authorize}&state=$state" }
 
 @derive(http.Query)
-priv struct Grant { grant_type: str, client_id: str, client_secret: str, redirect_uri: str, code: str, code_verifier: str }
+priv struct Grant { grant_type: str, client_id: str, client_secret: str, redirect_uri: str, code: str }
 
 @derive(std.Json)
 priv struct AccessToken { access_token: str, token_type: str, scope: str }
@@ -89,14 +81,13 @@ priv fn wynn_json<T: std.Json>(move req: http.ClientRequest) -> T needs { http.C
     std.json.decode<T>(text) ?? fail Malformed { at: 0 }
 }
 
-priv fn exchange(cfg: OAuth, move code: str, move proof_key: str, api: str = WYNN) -> Vec<Owned> needs { http.Client } fails { Malformed } {
+priv fn exchange(cfg: OAuth, move code: str, api: str = WYNN) -> Vec<Owned> needs { http.Client } fails { Malformed } {
     let bad = Malformed { at: 0 }
     let grant = Grant { grant_type: "authorization_code", client_id: cfg.client.clone(), client_secret: cfg.secret.expose().to_owned(),
-        redirect_uri: cfg.redirect.clone(), code: move code, code_verifier: move proof_key }
+        redirect_uri: cfg.redirect.clone(), code: move code }
     defer {
         std.text.zeroize(mut grant.client_secret)
         std.text.zeroize(mut grant.code)
-        std.text.zeroize(mut grant.code_verifier)
     }
     let req = http.ClientRequest.post("$api/token").with_text_body(http.format_query(grant))
         .with_header("Content-Type","application/x-www-form-urlencoded") ?? fail bad

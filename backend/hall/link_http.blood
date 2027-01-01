@@ -9,7 +9,7 @@ priv struct Callback { state: str, code: str, error: Option<str> }
 priv struct Pick { csrf: str, profile_uuid: str }
 
 priv enum LinkTask {
-    Exchange { attempt: str, code: std.Redacted<str>, key: std.Redacted<str> },
+    Exchange { attempt: str, code: std.Redacted<str> },
     Lookup(Options),
     Check(Selection),
 }
@@ -35,7 +35,7 @@ priv fn link_request(mut db: pg.Conn, cfg: Linking, req: http.WireRequest, raw: 
         let cookie = random_token()?
         let state = random_token()?
         if path.len() > 134 || !open_link(mut db,path[6..],cookie,state)? { return link_error(p,401) }
-        let url = authorize_url(cfg.oauth,cookie,state)
+        let url = authorize_url(cfg.oauth,state)
         return browser(p,307,"","","Location: $url\r\n${set_cookie(p,cookie,600)}")
     }
     let cookie = http.cookie_str_opt(req,raw,cookie_name(p)) ?? return link_error(p,400)
@@ -47,9 +47,8 @@ priv fn link_request(mut db: pg.Conn, cfg: Linking, req: http.WireRequest, raw: 
         }
         let attempt = consume_code(mut db,cookie,form.state,form.code)?
         if attempt.is_empty() { return link_error(p,400) }
-        let key = verifier(cfg.oauth,cookie,form.state)
         return Response { status: 0, body: "", proof: .Some(.Link { number, task: .Exchange { attempt,
-            code: std.Redacted.new(form.code.clone()), key: std.Redacted.new(key) } }) }
+            code: std.Redacted.new(form.code.clone()) } }) }
     }
     if req.head.method is .Get {
         let .Some(options) = choices(mut db,cookie,random_token()?)? else { return link_error(p,400) }

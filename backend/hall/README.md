@@ -126,7 +126,7 @@ Run `blood check`, `blood lint` and `blood test` from `backend` with a disposabl
 | --- | --- |
 | [auth](auth_tests.blood) | Client proof vectors, canonical origins, proxy boundaries, nonce validation, complete rosters, single-use and expired challenges, outside and unlinked accounts, session expiry and revocation |
 | [Settings](settings_tests.blood) and [role pings](pings_tests.blood) | Private screens, concurrent edits, permissions, history, delivery and cooldowns |
-| [Linking](link_tests.blood) | PKCE, one-time secrets, browser headers and cookies, profile ownership, expiry, races and fresh Discord eligibility |
+| [Linking](link_tests.blood) | One-time secrets, browser headers and cookies, profile ownership, expiry, races and fresh Discord eligibility |
 | [Commands](command_tests.blood) | Command ownership, private replies, IP and user limits, signed unlink confirmation, session revocation and automatic mod retry |
 | [store](store_tests.blood) | Schema drift, failed migrations and exclusive leadership on two connections |
 | [wire](wire_tests.blood) | Decode and encode every shared v2 fixture with exactly the same fields |
