@@ -208,7 +208,7 @@ test "a waiting mod retries after a worker finishes linking and receives a hashe
         let token = between(job.body,"$PORTAL/link/","\"")
         let start = routed(mut db,mut svc,"/link/$token")?
         let cookie = between(start.headers,"__Host-hall_link=",";")
-        let state = between(start.headers,"&state=","&")
+        let state = between(start.headers,"&state=","\r\n")
         let callback = routed(mut db,mut svc,"$CALLBACK?state=$state&code=fake-code",cookie)?
         let oauth_job = callback.proof ?? fail NotFound {}
         assert routed(mut db,mut svc,"/health/live")?.status == 200

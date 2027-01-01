@@ -21,9 +21,9 @@ priv fn lookup_recipient(rest: discord.Rest, room: Room, person: str) -> Option<
 priv fn perform_link(rest: discord.Rest, cfg: OAuth, room: Room, task: LinkTask, lab: Option<u16> = .None) -> LinkResult
     needs { http.Client, discord.Transport, std.sys.Clock, std.sys.Random } {
     match task {
-        .Exchange { attempt, code, key } => {
+        .Exchange { attempt, code } => {
             let api = if lab is .Some(port) { "http://127.0.0.1:$port/v3/oauth" } else { WYNN }
-            let profiles = exchange(cfg,code.expose().to_owned(),key.expose().to_owned(),api) ?? return .Unavailable
+            let profiles = exchange(cfg,code.expose().to_owned(),api) ?? return .Unavailable
             .Profiles { attempt: attempt.clone(), profiles }
         },
         .Lookup(options) => {
