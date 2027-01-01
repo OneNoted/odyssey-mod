@@ -15,6 +15,7 @@ pub struct Config {
     pub guild: Id
     pub application: Id
     pub intents: Intents
+    pub second: Option<Id> = .None
 }
 
 @derive(Copy, Eq)

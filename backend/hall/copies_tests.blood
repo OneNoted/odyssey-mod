@@ -3,7 +3,7 @@ namespace hall
 @tag("postgres")
 test "a finished card is copied once to the other server with its files, names for roles and no ping" {
     provide { crypto.Unaudited, std.sys.Host, tls.Disabled, discord.Offline, http.Client.Stub(http.ClientStubConfig.empty()) } {
-        let (db, _) = test_database(audit_fixture)?
+        let (db, _) = test_database(audit_lab)?
         defer { db.close() }
         install_copies(mut db,"pg_temp")?
         let rest = test_bot()?
@@ -22,13 +22,14 @@ test "a finished card is copied once to the other server with its files, names f
             "image":{"url":"https://cdn.discordapp.com/attachments/81/501/territory.png?ex=1","proxy_url":"x","width":3},"footer":{"text":"Event #5"}}],
             "attachments":[{"id":"1","filename":"log.txt","url":"https://cdn.discordapp.com/attachments/81/501/log.txt?ex=1"}]}"#)
         discord.Fake.reply(200,r#"[{"id":"42","name":"The \"Warden\""},{"id":"43","name":"Scout"}]"#)
+        let _ = db.simple_query("INSERT INTO audit_context(kind,id,body) VALUES('member','11','{\"nick\":null,\"user\":{\"username\":\"fern\",\"global_name\":\"Fern\"}}')")?
         discord.Fake.reply(200,r#"{"id":"900"}"#)
         assert copy_next(mut db,rest,"pg_temp","60","audit","81","77")? == .Some(1000)
         let sent = discord.Fake.requests()[2]
         let .Bytes { data: raw } = sent.body else { fail NotFound {} }
         let data = std.text.from_utf8_slice(raw)?
         assert sent.url.ends_with("/channels/77/messages") && data.contains("picture") && data.contains("log.txt")
-        assert data.contains("@The \\\"Warden\\\" for <@11>") && data.contains("@Scout") && !data.contains("<@&") && !data.contains("proxy_url")
+        assert data.contains("@The \\\"Warden\\\" for @Fern") && data.contains("@Scout") && !data.contains("<@&") && !data.contains("proxy_url")
         assert data.contains("attachment://territory.png") && data.contains("Main server · Event #5") && data.contains(NO_PINGS[1..NO_PINGS.len()-1])
         assert copy_next(mut db,rest,"pg_temp","60","audit","81","77")?.is_none() && discord.Fake.requests().len() == 3
         assert rows(mut db,"SELECT message,sent FROM copies WHERE source='audit' AND message<>'start'")? == [["501","900"]]
@@ -38,7 +39,7 @@ test "a finished card is copied once to the other server with its files, names f
 @tag("postgres")
 test "a card that names make too long is copied as it was" {
     provide { crypto.Unaudited, std.sys.Host, tls.Disabled, discord.Offline, http.Client.Stub(http.ClientStubConfig.empty()) } {
-        let (db, _) = test_database(audit_fixture)?
+        let (db, _) = test_database(audit_lab)?
         defer { db.close() }
         install_copies(mut db,"pg_temp")?
         let rest = test_bot()?
@@ -66,7 +67,7 @@ test "a card that names make too long is copied as it was" {
 @tag("postgres")
 test "a copy waits out a problem and a deleted card doesn't hold up the next one" {
     provide { crypto.Unaudited, std.sys.Host, tls.Disabled, discord.Offline, http.Client.Stub(http.ClientStubConfig.empty()) } {
-        let (db, _) = test_database(audit_fixture)?
+        let (db, _) = test_database(audit_lab)?
         defer { db.close() }
         install_copies(mut db,"pg_temp")?
         let rest = test_bot()?
@@ -89,7 +90,7 @@ test "a copy waits out a problem and a deleted card doesn't hold up the next one
 @tag("postgres")
 test "a card whose file can't be fetched waits, and goes out with the link after three tries" {
     provide { crypto.Unaudited, std.sys.Host, tls.Disabled, discord.Offline, http.Client.Stub(http.ClientStubConfig.empty()) } {
-        let (db, _) = test_database(audit_fixture)?
+        let (db, _) = test_database(audit_lab)?
         defer { db.close() }
         install_copies(mut db,"pg_temp")?
         let rest = test_bot()?
@@ -111,5 +112,21 @@ test "a card whose file can't be fetched waits, and goes out with the link after
         let _ = copy_next(mut db,rest,"pg_temp","60","audit","81","77")?
         assert discord.Fake.requests()[4].body is .Json { data } && data.contains("cdn.discordapp.com/attachments/81/501/cat.png")
         assert scalar(mut db,"SELECT sent FROM copies WHERE message='501'")? == "900"
+    }
+}
+
+@tag("postgres")
+test "a copy names people the other server doesn't know and keeps the mention of those it does" {
+    provide { crypto.Unaudited, std.sys.Host, tls.Disabled, discord.Offline } {
+        let (db, _) = test_database(audit_lab)?
+        defer { db.close() }
+        let rest = test_bot()?
+        defer rest.close()
+        let _ = db.simple_query(r#"INSERT INTO audit_context(kind,id,body) VALUES('member','11','{"nick":"Old \"Fern\"","user":{"username":"fern"}}'),('member','12','{"user":{"username":"moss"}}')"#)?
+        discord.Fake.reply(200,r#"{"id":"13","username":"reed","global_name":"Reed"}"#)
+        discord.Fake.reply(404,r#"{"code":10013}"#)
+        let text = people_names(mut db,rest,"pg_temp","","{\"a\":\"<@11> <@12> <@13> <@14> <@11> <@&15>\"}")?
+        assert text == "{\"a\":\"@Old \\\"Fern\\\" @moss @Reed <@14> @Old \\\"Fern\\\" <@&15>\"}"
+        assert people_names(mut db,rest,"pg_temp","pg_temp","<@11>")? == "<@11>"
     }
 }

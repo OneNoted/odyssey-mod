@@ -104,8 +104,10 @@ priv fn pump(mut ws: http.WsConn, mut s: Session, config: Config, stop: std.sync
                     on(event)
                     if event is .Dispatch { kind: "GUILD_CREATE", data, .. } && config.intents.bits & 2 != 0 {
                         let guild = std.json.Cursor.new(data).opt_str("id") ?? .None
-                        if guild == .Some(config.guild.text()) {
-                            ws.send_text(request_members(config.guild), now + 5000 * MS) ?? return reconnect(mut s)
+                        for id in [config.guild, config.second ?? config.guild] {
+                            if guild != .Some(id.text()) { continue }
+                            ws.send_text(request_members(id), now + 5000 * MS) ?? return reconnect(mut s)
+                            break
                         }
                     }
                 }
