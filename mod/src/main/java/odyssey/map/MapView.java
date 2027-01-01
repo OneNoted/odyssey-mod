@@ -35,6 +35,7 @@ public final class MapView implements Ui.View {
 
     private static final int EDGE = 8, GAP = 5, PANEL = 190, CARD = 176, ROW = 16, FACT = 11, STEP = 60, ROOM = 8, STEPS = 5, KEEP = 250_000_000;
     private static final float TWICE = .3f;
+    private static final String OFF = "The land is off";
     private static boolean prepared;
     private final WorldMap map;
     private final Edit query = new Edit(48, text -> search());
@@ -73,7 +74,7 @@ public final class MapView implements Ui.View {
     public boolean stale() {
         if (ui == null) return true;
         if (ui.plain()) return false;
-        if (!land.equals(Settings.MAP_LAND.get() ? Terrain.state() : "")) return true;
+        if (!land.equals(land())) return true;
         Layer pointed = null;
         if (panel == Panel.LAYERS && found.isEmpty()) for (Layer layer : Layer.values()) if (layer != Layer.GUILDS && ui.on(layer.key)) pointed = layer;
         map.point(pointed);
@@ -250,11 +251,20 @@ public final class MapView implements Ui.View {
         window.with(parts.tower(closer, away, aim).at(EDGE, ui.high() - 7 - (me == null ? 41 : 61)));
         if (map.chosen() != null && query.text().isEmpty()) window.with(card(parts).at(ui.wide() - beside() - CARD, panel == Panel.SHUT ? first + 29 : first));
         Node hint = hint(parts);
-        land = Settings.MAP_LAND.get() ? Terrain.state() : "";
-        if (hint == null && !land.isEmpty()) hint = Node.row(Node.text(land, t.quiet)).pad(7, 5).under(p -> Kit.plate(p, ui.type().width(land, false) + 13, 17)).height(17);
+        land = land();
+        if (hint == null && land.equals(OFF)) hint = turnOn(parts);
+        else if (hint == null && !land.isEmpty()) hint = Node.row(Node.text(land, t.quiet)).pad(7, 5).under(p -> Kit.plate(p, ui.type().width(land, false) + 13, 17)).height(17);
         if (hint != null) window.with(hint.at(EDGE + 25, ui.high() - 7 - hint.high()));
         for (Node kid : window.kids()) if (kid != area) over.add(kid);
         return window;
+    }
+
+    private static String land() { return Settings.MAP_LAND.get() ? Terrain.state() : OFF; }
+
+    private Node turnOn(Parts parts) {
+        Node on = parts.button("Turn on", null, Parts.Kind.PLAIN, () -> Settings.MAP_LAND.set(true));
+        int wide = ui.type().width(OFF, false) + 8 + on.wide() + 14;
+        return Node.row(Node.text(OFF, t.quiet), on).gap(8).center().pad(7, 4).size(wide, 27).key("land").under(p -> Kit.plate(p, wide, 27));
     }
 
     private static Node plate(int wide, List<Node> kids) {
