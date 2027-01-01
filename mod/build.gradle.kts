@@ -129,6 +129,7 @@ dependencies {
     for (part in listOf("lwjgl", "lwjgl-opengl")) {
         "previewImplementation"("org.lwjgl:$part:3.3.3")
         natives("org.lwjgl:$part:3.3.3:natives-linux")
+        natives("org.lwjgl:$part:3.3.3:natives-linux-arm64")
     }
     "previewImplementation"("org.lwjgl:lwjgl-egl:3.3.3")
     testImplementation("org.junit.jupiter:junit-jupiter:6.0.2")
