@@ -15,7 +15,7 @@ jars=$(find ~/.gradle/caches/modules-2 \( -name 'junit-platform-console-standalo
 mapfile -t classes < <(cd src/test/java && find . -name '*Test.java' ! -name JarTest.java | sed 's/^\.\///; s/\.java$//; s/\//./g' | grep -E "$(IFS='|'; echo "${*:-.}")")
 "$java/javac" -J-Xmx500m -proc:none -Xlint:all,-classfile,-processing,-serial,-this-escape,-path -Werror -d "$out" -cp "$jars" \
     -sourcepath build/mc26/brand/java:src/test/java:src/main/java:src/preview/java:src/look/java \
-    $(find src/test/java -name "*Test.java" ! -name JarTest.java) src/test/java/odyssey/Tidy.java $(find src/main/java/*/{ui,lookup,map} -name '*.java') >"$out/javac" 2>&1 || {
+    $(find src/test/java -name "*Test.java" ! -name JarTest.java) src/test/java/odyssey/{Tidy,Unchanged}.java $(find src/main/java/*/{ui,lookup,map} -name '*.java') >"$out/javac" 2>&1 || {
     grep -v '^Note' "$out/javac"
     exit 1
 }
