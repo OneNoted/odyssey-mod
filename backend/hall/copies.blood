@@ -102,17 +102,18 @@ priv fn copy_next(mut db: pg.Conn, rest: discord.Rest, ns: str, guild: str, sour
         .Ok(message) => {
             let links: Map<str,str> = Map.new()
             let plain = copied_card(message,mut links)
-            let body = role_names(rest,guild,plain)
             let files = copied_files(links)
+            let bare = plain.clone()
             for name in links.keys() {
-                if files.find_index({ f => f.name == name }).is_none() { body = body.replace("attachment://$name",links.get(name) ?? "") }
+                let link = links.get(name) ?? ""
+                bare = bare.replace("attachment://$name",link)
+                if files.find_index({ f => f.name == name }).is_none() { plain = plain.replace("attachment://$name",link) }
             }
+            let body = role_names(rest,guild,plain)
             let job = BotJob { key: id.clone(), channel: to.clone(), nonce: "c$id", attempt: tries+1, since_ms: 0, once: true }
             let result = if files.len() < links.len() && tries < 3 { BotResult.Retry(pause) } else { bot_write(rest,job,body,files,pause) }
-            if result is .Rejected && (!files.is_empty() || body != plain) {
-                for name in links.keys() { plain = plain.replace("attachment://$name",links.get(name) ?? "") }
-                result = bot_write(rest,job,plain,[],pause)
-            }
+            if result is .Rejected && body != plain { result = bot_write(rest,job,plain,files,pause) }
+            if result is .Rejected && !files.is_empty() { result = bot_write(rest,job,bare,[],pause) }
             result
         },
         .Err(.Api { status: 404, .. }) => BotResult.Rejected,

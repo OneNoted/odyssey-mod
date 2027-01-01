@@ -47,14 +47,18 @@ test "a card that names make too long is copied as it was" {
             INSERT INTO audit_log_events(category,event_type,summary,payload,delivery_state,discord_message_id,terminal_at)
               VALUES('roles','role_update','x','{}','delivered','501',now()+interval '1 second')
             """)?
-        discord.Fake.reply(200,r#"{"id":"501","embeds":[{"title":"<@&42>"}],"attachments":[]}"#)
+        http.ClientStubCtrl.on_get("/attachments/81/501/log.txt",200,"text")
+        discord.Fake.reply(200,r#"{"id":"501","embeds":[{"title":"<@&42>"}],"attachments":[{"url":"https://cdn.discordapp.com/attachments/81/501/log.txt?ex=1"}]}"#)
         discord.Fake.reply(200,r#"[{"id":"42","name":"Long"}]"#)
         discord.Fake.reply(400,r#"{"code":50035}"#)
         discord.Fake.reply(200,r#"{"id":"900"}"#)
         let _ = copy_next(mut db,rest,"pg_temp","60","audit","81","77")?
         let sent = discord.Fake.requests()
-        assert sent[2].body is .Json { data } && data.contains("@Long")
-        assert sent[3].body is .Json { data } && data.contains("<@&42>")
+        for (at,title) in [(2u64,"@Long"),(3u64,"<@&42>")] {
+            let .Bytes { data: raw } = sent[at].body else { fail NotFound {} }
+            let data = std.text.from_utf8_slice(raw)?
+            assert data.contains(title) && data.contains("log.txt")
+        }
         assert scalar(mut db,"SELECT sent FROM copies WHERE message='501'")? == "900"
     }
 }
