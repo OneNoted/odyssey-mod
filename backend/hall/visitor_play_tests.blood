@@ -148,7 +148,7 @@ test "only the playing guest learns their guild as ordinary player checks find, 
             budget.resume = 0
             budget.last.clear()
             sample_outside(mut budget,mut svc.hall.roster,accounts,.Some(port))
-            send(mut svc.hall.peers[0],r#"{"type":"notice","code":"gap","text":"Earlier"}"#)
+            send(mut svc.hall.peers[0],r#"{"type":"notice","code":"event_cancelled","text":"Earlier"}"#)
             refresh_room(mut db,mut svc)?
             let frames = v3_out(mut svc.hall.peers[0])?
             assert frames.len()==2 && string(frames[0],"type")=="notice"

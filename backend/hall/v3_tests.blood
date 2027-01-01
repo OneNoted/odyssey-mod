@@ -132,6 +132,9 @@ test "say is once across reconnects, goes to v2 and Discord and comes back as a 
         resume_room(mut db,mut svc.hall.peers[0],"pg_temp",svc.hall.directory,0)?
         let left = v3_out(mut svc.hall.peers[0])?
         assert left.len()==1 && !left[0].encode().contains("hello")
+        let _ = db.simple_query("UPDATE room_messages SET sent=now()-interval '1 hour'")?
+        resume_room(mut db,mut svc.hall.peers[0],"pg_temp",svc.hall.directory,0)?
+        assert svc.hall.peers[0].tx.is_empty()
     }
 }
 @tag("postgres")
