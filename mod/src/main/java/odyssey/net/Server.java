@@ -52,7 +52,7 @@ public final class Server {
                     switch (code) {
                         case "invalid_request", "token_invalid", "identity_conflict", "identity_not_linked",
                             "roster_unavailable", "upstream_error", "discord_unavailable", "chat_unverified",
-                            "standby", "rate_limited", "not_found", "protocol_invalid", "session_proof_required" -> {
+                            "standby", "rate_limited", "reports_off", "not_found", "protocol_invalid", "session_proof_required" -> {
                             return new Refusal(status, code);
                         }
                     }
@@ -132,6 +132,29 @@ public final class Server {
             .header("User-Agent", "guild-mod/" + Brand.VERSION).header("Authorization", "Bearer " + bearer)
             .header("Content-Type", "image/png").PUT(HttpRequest.BodyPublishers.ofByteArray(png)).build();
         Web.HTTP.send(request, HttpResponse.BodyHandlers.discarding());
+    }
+
+    boolean signed() { return token != null; }
+
+    String report(Map<String, String> about, Map<String, byte[]> files) throws IOException, InterruptedException {
+        String bearer = token, line = "report-" + java.util.UUID.randomUUID();
+        if (bearer == null) return "token_invalid";
+        var body = new java.io.ByteArrayOutputStream();
+        part(body, line, "name=\"payload_json\"", JSON.toJson(about).getBytes(UTF_8));
+        int count = 0;
+        for (var file : files.entrySet()) if (file.getValue().length > 0) part(body, line, "name=\"files[" + count++ + "]\"; filename=\"" + file.getKey() + "\"", file.getValue());
+        body.write(("--" + line + "--\r\n").getBytes(UTF_8));
+        var request = HttpRequest.newBuilder(origin.resolve("/api/v3/reports")).timeout(Duration.ofSeconds(60))
+            .header("User-Agent", "guild-mod/" + Brand.VERSION).header("Authorization", "Bearer " + bearer)
+            .header("Content-Type", "multipart/form-data; boundary=" + line).POST(HttpRequest.BodyPublishers.ofByteArray(body.toByteArray())).build();
+        var answer = Web.HTTP.send(request, HttpResponse.BodyHandlers.ofString());
+        return answer.statusCode() == 201 ? "" : Refusal.http(answer.statusCode(), answer.body()).code;
+    }
+
+    private static void part(java.io.ByteArrayOutputStream out, String line, String head, byte[] data) throws IOException {
+        out.write(("--" + line + "\r\nContent-Disposition: form-data; " + head + "\r\n\r\n").getBytes(UTF_8));
+        out.write(data);
+        out.write("\r\n".getBytes(UTF_8));
     }
 
     void forget() { token = null; cache.clear(); }

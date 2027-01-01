@@ -49,6 +49,7 @@ public final class MapView implements Ui.View {
     private boolean moved;
     private Node area;
     private Ui ui;
+    private String land = "";
     private Theme t;
 
     public MapView() { this(WorldMap.get()); }
@@ -72,6 +73,7 @@ public final class MapView implements Ui.View {
     public boolean stale() {
         if (ui == null) return true;
         if (ui.plain()) return false;
+        if (!land.equals(Settings.MAP_LAND.get() ? Terrain.state() : "")) return true;
         Layer pointed = null;
         if (panel == Panel.LAYERS && found.isEmpty()) for (Layer layer : Layer.values()) if (layer != Layer.GUILDS && ui.on(layer.key)) pointed = layer;
         map.point(pointed);
@@ -248,6 +250,8 @@ public final class MapView implements Ui.View {
         window.with(parts.tower(closer, away, aim).at(EDGE, ui.high() - 7 - (me == null ? 41 : 61)));
         if (map.chosen() != null && query.text().isEmpty()) window.with(card(parts).at(ui.wide() - beside() - CARD, panel == Panel.SHUT ? first + 29 : first));
         Node hint = hint(parts);
+        land = Settings.MAP_LAND.get() ? Terrain.state() : "";
+        if (hint == null && !land.isEmpty()) hint = Node.row(Node.text(land, t.quiet)).pad(7, 5).under(p -> Kit.plate(p, ui.type().width(land, false) + 13, 17)).height(17);
         if (hint != null) window.with(hint.at(EDGE + 25, ui.high() - 7 - hint.high()));
         for (Node kid : window.kids()) if (kid != area) over.add(kid);
         return window;

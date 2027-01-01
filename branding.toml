@@ -117,9 +117,9 @@ raid = { one = "Complete a guild raid", many = "Complete {goal} guild raids" }
 outside_raid = { one = "Complete a raid", many = "Complete {goal} raids" }
 mixed_raid = { one = "Complete a guild raid here or any raid outside", many = "Complete {goal} raids with the guild here or any party outside" }
 guild_xp = { one = "Contribute {goal} guild XP" }
-war = { one = "Fight in a war", many = "Fight in {goal} wars", note = "May count after you log out." }
-lootrun = { one = "Finish a lootrun", many = "Finish {goal} lootruns", note = "May count after you log out." }
-world = { one = "Finish a world event", many = "Finish {goal} world events", note = "May count after you log out." }
+war = { one = "Fight in a war", many = "Fight in {goal} wars" }
+lootrun = { one = "Finish a lootrun", many = "Finish {goal} lootruns" }
+world = { one = "Finish a world event", many = "Finish {goal} world events" }
 dungeon = { one = "Clear a dungeon", many = "Clear {goal} dungeons", note = "May count after you log out." }
 cave = { one = "Explore a cave", many = "Explore {goal} caves", note = "May count after you log out." }
 quest = { one = "Finish a quest", many = "Finish {goal} quests", note = "May count after you log out." }

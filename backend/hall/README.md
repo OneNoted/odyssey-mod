@@ -132,6 +132,7 @@ Run `blood check`, `blood lint` and `blood test` from `backend` with a disposabl
 | [wire](wire_tests.blood) | Decode and encode every shared v2 fixture with exactly the same fields |
 | [v3](v3_tests.blood) | Shared examples, linking while connected, guest frames, mixed-version chat and events, replay, deletion, relay grants, mentions, uploads and HTTP validators |
 | [socket](socket_tests.blood) | Real TCP upgrade, welcome and snapshot order, traffic both ways, live revocation, reconnect pacing, event replay limits, masking, fragmentation, binary and unknown fields |
+| [Reports](reports_tests.blood) | Bug reports with files, from linked and unlinked players, refusals, limits and the channel check |
 | [bridge](bridge_tests.blood) | Cross-guild visibility, author repeats, persisted replay, ownership of IDs, late write failure, kick and rejoin after restart |
 | [schedules](schedules_tests.blood) | Virtual deadlines, seeded reconnects, duplicate reports, disconnects, one person on two accounts, leave and stale roster, event support and actor claims, FIFO matching, transactional rollback, crashes before and after sending |
 | [items](items_tests.blood) | Unicode normalization, unsupported previews, replacement of bad images, image provenance and redaction |

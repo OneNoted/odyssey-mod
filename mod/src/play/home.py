@@ -142,6 +142,14 @@ async def serve(req):
         start = now + timedelta(hours=1)
         return web.json_response(dict(events=[dict(id="e10", text="Boat race", icon="ship", must_join=True, individual=False, starts_at=start.isoformat(timespec="seconds").replace("+00:00", "Z"),
             ends_at=(start + timedelta(hours=2)).isoformat(timespec="seconds").replace("+00:00", "Z"), pay=40, people=14, joined="e10" in wallet.get("joined", []), goal=None)]))
+    if req.path == "/api/v3/reports":
+        parts = {}
+        async for part in await req.multipart():
+            parts[part.filename or part.name] = (await part.read()).decode()
+        live["report"] = parts
+        return web.json_response({}, status=201)
+    if req.path == "/report":
+        return web.json_response(live.get("report"))
     if req.path == "/api/v3/shop":
         return web.json_response(dict(coins=wallet["coins"], revision=1, sections=[], items=[dict(id=i, kind=k, text=t, price=p, owned=i in wallet["owned"], style=s, revision=1) for i, k, t, p, s in SHOP]))
     if req.path != "/api/v3/ws":

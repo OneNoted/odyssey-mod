@@ -211,7 +211,7 @@ priv fn work(mut db: pg.Conn, mut svc: Service, mut due: Timers, bus: Bus, mut s
             let _ = db.simple_query("DELETE FROM $ns.ping_uses WHERE used_at < now()-interval '1 day'")?
         }
         svc.hall.answers.retain { _, answer => answer.expires > now }
-        svc.hall.limits.retain { _, times => !times.is_empty() && times[times.len()-1]+60000 > now }
+        svc.hall.limits.retain { key, times => still_counts(key,times,now) }
         svc.budgets.retain { _, next => next > now }
         svc.confirmations.retain { _, c => c.expires > now }
         svc.drafts.retain { _, d => d.expires > now }

@@ -30,6 +30,7 @@ final class GoldenTest {
         "map-near,2,false",
         "level,2,false",
         "quests,2,false",
+        "report,2,false",
         "quests-swap,2,true",
         "things,2,false",
         "hud,2,true",

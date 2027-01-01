@@ -300,16 +300,17 @@ class Script {
         return new double[] {(box[0] + box[2] / 2.0) / dot, (box[1] + box[3] / 2.0) / dot};
     }
 
-    static void tell(int port, String path) {
+    static String tell(int port, String path) {
         try (var client = HttpClient.newHttpClient()) {
             var answer = client.send(HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + port + path)).build(), HttpResponse.BodyHandlers.ofString());
             if (answer.statusCode() != 200) throw new AssertionError(path + " returned " + answer.statusCode());
+            return answer.body();
         } catch (IOException | InterruptedException failed) {
             throw new AssertionError(failed);
         }
     }
 
-    static void tell(String path) { tell(PORT, path); }
+    static String tell(String path) { return tell(PORT, path); }
 
     void join() {
         game.runOnClient(mc -> LocalChat.connect(PORT));

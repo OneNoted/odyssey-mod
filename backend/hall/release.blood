@@ -45,7 +45,7 @@ priv fn upload(mime: str, data: [u8]) -> Upload fails { Malformed } {
         }
         pos = end+2
     }
-    if out.files.is_empty() || !out.payload.is_object() { fail bad }
+    if !out.payload.is_object() { fail bad }
     out
 }
 

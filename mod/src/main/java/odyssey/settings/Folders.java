@@ -25,6 +25,7 @@ public final class Folders {
     public Path heads() { return cache.resolve("heads.txt"); }
     public Path home() { return cache.resolve("home.txt"); }
     public Path level() { return cache.resolve("level"); }
+    public Path crash() { return cache.resolve("crash"); }
     public Path land() { return cache.resolve("land"); }
     public Path pictures() { return cache.resolve("pictures"); }
 

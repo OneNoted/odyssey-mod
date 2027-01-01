@@ -12,17 +12,18 @@ import odyssey.ui.Thing;
 import odyssey.ui.Ui;
 
 public final class SettingsView implements Ui.View {
-    private final Runnable play, arrange;
+    private final Runnable play, arrange, report;
     private final Edit search = new Edit(24, text -> {});
     private Setting<String> open;
     private Node opened;
     private Ui ui;
 
-    public SettingsView(Runnable play) { this(play, () -> {}, ""); }
+    public SettingsView(Runnable play) { this(play, () -> {}, () -> {}, ""); }
 
-    public SettingsView(Runnable play, Runnable arrange, String about) {
+    public SettingsView(Runnable play, Runnable arrange, Runnable report, String about) {
         this.play = play;
         this.arrange = arrange;
+        this.report = report;
         search.set(about);
     }
 
@@ -60,7 +61,7 @@ public final class SettingsView implements Ui.View {
             if (on) card.with(hovering(mine.stream().map(setting -> row(parts, theme, setting, "")).toArray(Node[]::new))).with(Node.stack().height(2));
         }
         Node field = parts.field("search", "Search", Icon.SEARCH, 190, search, "");
-        Node page = parts.page(null, Node.column(Node.row(field).fill(), list.scroll().rail(-9).grow(1).key(find.isEmpty() ? "all" : "found")).gap(8), null);
+        Node page = parts.page(null, Node.column(Node.row(field, Node.space(), parts.button("Report a bug", null, Parts.Kind.PLAIN, report)).center().fill(), list.scroll().rail(-9).grow(1).key(find.isEmpty() ? "all" : "found")).gap(8), null);
         return open == null ? page : page.with(parts.menu(88, open.kind.options(), open.get(), this::pick).drops(opened));
     }
 

@@ -250,6 +250,49 @@ public final class Parts {
         });
     }
 
+    public Node area(String key, String hint, int wide, int rows, Edit edit) {
+        Node node = Node.stack().size(wide, rows * 10 + 11).key(key).says(hint, "Text field", edit.text(), "");
+        node.edit = edit;
+        return node.paint(p -> {
+            boolean here = ui.focused(node);
+            String shown = edit.shown();
+            int room = wide - 15, caret = edit.caret();
+            int[] starts = wrap(p, shown, room);
+            edit.rows(starts);
+            int at = edit.row(caret), top = Math.max(0, at - rows + 1);
+            sunken(p, 0, wide, node.height(), ui.hovered(node) ? t.a : t.line);
+            if (here) p.box(0, 0, wide, node.height()).ring(t.a, t.b);
+            if (shown.isEmpty()) p.text(hint, 7, 7, room, t.quiet);
+            for (int row = top; row < Math.min(starts.length, top + rows); row++) {
+                int from = starts[row], to = row + 1 < starts.length ? starts[row + 1] : shown.length(), y = 7 + (row - top) * 10;
+                int first = Math.clamp(edit.from(), from, to), last = Math.clamp(edit.to(), from, to);
+                if (here && edit.draft() == 0 && last > first) p.box(7 + p.width(shown.substring(from, first)), y - 1, p.width(shown.substring(first, last).replace('\n', ' ')), 10).fill(alpha(t.a, .5));
+                String line = shown.substring(from, to).replace("\n", "");
+                if (!line.isEmpty()) p.text(line, 7, y, p.width(line), Theme.TEXT);
+                if (here && row == at) p.box(7 + p.width(shown.substring(from, caret)) - (shown.isEmpty() ? 2 : 1), y - 1, 1, 10).fill(t.b);
+            }
+        });
+    }
+
+    private static int[] wrap(Paint p, String text, int room) {
+        List<Integer> starts = new java.util.ArrayList<>(List.of(0));
+        int from = 0, space = -1;
+        for (int i = 0; i < text.length(); i++) {
+            char c = text.charAt(i);
+            if (c == '\n') {
+                starts.add(from = i + 1);
+                space = -1;
+                continue;
+            }
+            if (c == ' ') space = i;
+            else if (i > from && !Character.isLowSurrogate(c) && p.width(text.substring(from, text.offsetByCodePoints(i, 1))) > room) {
+                starts.add(from = space >= from ? space + 1 : i);
+                space = -1;
+            }
+        }
+        return starts.stream().mapToInt(Integer::intValue).toArray();
+    }
+
     private void words(Paint p, String text, int from, int end, int x, List<Edit.Span> known) {
         for (Edit.Span span : known) {
             int left = Math.clamp(span.from(), from, end), right = Math.clamp(span.to(), left, end);

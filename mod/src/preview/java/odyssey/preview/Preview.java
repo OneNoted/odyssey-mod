@@ -66,6 +66,10 @@ public final class Preview {
             stage.level(Invented.progress());
         }, 1.2f)),
         Map.entry("level-next", new Scene(stage -> stage.level(Invented.progress()).press("Level 40"), 1.2f)),
+        Map.entry("report", new Scene(stage -> stage.report("The map stays black after I switch worlds. It started yesterday evening, and opening it a second time doesn't help.\n\nIt only happens on US servers"), 1.2f)),
+        Map.entry("report-empty", new Scene(stage -> stage.report(""), 1.2f)),
+        Map.entry("report-failed", new Scene(stage -> stage.report("No map").press("Crash report").press("Send"), 1.2f)),
+        Map.entry("report-sent", new Scene(stage -> stage.report("The map stays black").press("Send"), 1.2f)),
         Map.entry("quests", new Scene(stage -> stage.quests(Errands.day()), 1.2f)),
         Map.entry("quests-old", new Scene(stage -> stage.quests(Errands.day().standing(Standing.UNREACHABLE, "As of 14:05")), 1.2f)),
         Map.entry("quests-swap", new Scene(stage -> stage.quests(Errands.morning(false)).press("Finish 3 world events"), 1.2f)),
@@ -339,6 +343,13 @@ public final class Preview {
         public Stage quests(Errands all) { return page(new QuestsView(all, all)); }
         public Stage level(Progress progress) { return level(progress, new Errands()); }
         Stage level(Progress progress, Errands door) { return page(new LevelView(() -> progress, door)); }
+
+        Stage report(String text) {
+            page(new odyssey.report.ReportView(Errands.desk(true), text));
+            if (!text.isEmpty()) ui.type(".");
+            frame(.1f);
+            return this;
+        }
 
         private Stage page(Ui.View view) {
             tabs(TABS, () -> view);

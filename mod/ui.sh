@@ -3,7 +3,7 @@ set -euo pipefail
 cd "$(dirname "$0")"
 name=${1:-settings} out=build/ui classes=build/ui/classes
 [[ $out/classpath -nt build.gradle.kts ]] || ./gradlew -q uiSetup
-sources=(src/main/java/odyssey/ui src/main/java/odyssey/settings src/main/java/odyssey/lookup src/main/java/odyssey/home src/main/java/odyssey/hud src/main/java/odyssey/level src/main/java/odyssey/map src/main/java/odyssey/net src/main/java/odyssey/chat src/main/java/odyssey/shop src/main/java/odyssey/sidebar build/mc26/brand/java src/look/java src/preview/java)
+sources=(src/main/java/odyssey/ui src/main/java/odyssey/settings src/main/java/odyssey/lookup src/main/java/odyssey/home src/main/java/odyssey/hud src/main/java/odyssey/level src/main/java/odyssey/map src/main/java/odyssey/net src/main/java/odyssey/chat src/main/java/odyssey/shop src/main/java/odyssey/report src/main/java/odyssey/sidebar build/mc26/brand/java src/look/java src/preview/java)
 if [[ ! -f $classes/done || -n $(find "${sources[@]}" -newer $classes/done -print -quit) ]]; then
     rm -rf $classes
     find "${sources[@]}" -name '*.java' -print0 | xargs -0 javac -proc:none -implicit:none -g:none -nowarn --release 21 -cp "$(<$out/classpath)" -d $classes

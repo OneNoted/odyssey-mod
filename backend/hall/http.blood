@@ -272,6 +272,7 @@ priv fn route(mut db: pg.Conn, mut svc: Service, req: http.WireRequest, raw: [u8
         return upgrade(mut db,mut svc,req,raw,number)?
     }
     let v3 = path == COMPLETE_V3
+    if path == REPORTS && req.head.method is .Post { return file_report(mut db,mut svc,req,raw,number)? }
     if !v3 && path.starts_with("/api/v3/") { return room_http(mut db,mut svc,req,raw)? }
     if !(req.head.method is .Post) || (!v3 && path != CHALLENGE_PATH && path != COMPLETE_PATH) {
         return problem(404,"not_found","Unknown route")

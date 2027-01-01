@@ -11,6 +11,8 @@ import odyssey.level.QuestsView;
 import odyssey.net.Lists;
 import odyssey.net.Model;
 import odyssey.net.Standing;
+import odyssey.report.ReportView;
+import odyssey.ui.Thing;
 
 public final class Errands implements QuestsView.Source, Door {
     private static final String MONDAY = "2027-01-04T00:00:00Z", LATER = "Counts a few minutes after you log out", SOON = "Counts within two minutes";
@@ -29,6 +31,15 @@ public final class Errands implements QuestsView.Source, Door {
     public static Model.Quest week(long done, long days, String state) { return new Model.Quest("w1", "weekly", "world", "Finish 8 world events", done, 8, new Model.Way("Be around on 4 days", days, 4), null, MONDAY, state, 80, LATER); }
     public static Model.Quest guild(long done, String state) { return new Model.Quest("g1", "guild", "war", "Fight 100 wars together", done, 100, null, 12, MONDAY, state, 40, "Everyone who was active this week gets it"); }
     public static Lists.Event race(boolean joined) { return new Lists.Event("e9", "Boat race", "event", "2026-12-28T21:00:00Z", "2026-12-28T23:00:00Z", 40, 14, joined, false, true, null); }
+
+    public static ReportView.Desk desk(boolean live) {
+        return new ReportView.Desk() {
+            @Override public List<ReportView.File> files() { return List.of(new ReportView.File("latest.log", "Game log", "1.2 MB", Thing.SCROLL), new ReportView.File("crash.txt", "Crash report", "Today at 14:31", Thing.CAMP)); }
+            @Override public boolean live() { return live; }
+            @Override public void send(String text, java.util.Set<String> names, Consumer<String> answer) { answer.accept(text.startsWith("No") ? "Couldn’t send it. Try again." : null); }
+            @Override public void close() {}
+        };
+    }
 
     public static Errands day() {
         Errands all = new Errands().quests(raids(1, "open"), xp(310_000_000, "open"), cave(1, "paid"), week(5, 1, "open"), guild(78, "open"));
