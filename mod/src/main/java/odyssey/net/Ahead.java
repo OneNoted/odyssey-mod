@@ -8,8 +8,14 @@ import java.util.Map;
 public final class Ahead {
     private static final Map<String, Long> seen = new HashMap<>(), ours = new HashMap<>(), told = new HashMap<>();
     private static Model.Me sent;
+    private static boolean joining;
 
     private Ahead() {}
+
+    static synchronized void join() {
+        joining = true;
+        told.clear();
+    }
 
     static synchronized Wire.News heard(Wire.News news) {
         if (news instanceof Model.Moment moment && "progress".equals(moment.kind()) && moment.by() != null) {
@@ -25,8 +31,9 @@ public final class Ahead {
             long known = before == null ? 0 : Math.clamp(quest.done() - before, 0, ours.getOrDefault(quest.id(), 0L));
             if (known == 0) continue;
             ours.merge(quest.id(), -known, Long::sum);
-            told.merge(quest.id(), known, Long::sum);
+            if (!joining) told.merge(quest.id(), known, Long::sum);
         }
+        joining = false;
         return shown();
     }
 
