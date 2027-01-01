@@ -295,7 +295,7 @@ public final class Chat {
         ChatBar.update(frame);
         if (!delivery.drafts().isEmpty()) {
             delivery.drafts().forEach(ChatBar::refused);
-            Client.line(Component.literal("Couldn’t confirm delivery. Your text is saved.").withColor(Brand.ACCENT));
+            Client.line(Component.literal("Could not confirm delivery. Your text is saved.").withColor(Brand.ACCENT));
         }
         if (frame instanceof Model.Access access && Lines.discord(access) != null)
             Client.line(Component.literal("Run /link in Discord  ").append(Component.literal("[Open Discord]").withColor(Brand.ACCENT)
