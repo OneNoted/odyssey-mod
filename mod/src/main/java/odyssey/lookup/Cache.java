@@ -93,7 +93,7 @@ final class Cache {
         }
 
         void source(Source s) throws IOException {
-            text(s.name()); text(s.type()); writeInt(s.x()); writeInt(s.y()); writeInt(s.z()); writeBoolean(s.placed());
+            text(s.name()); text(s.type()); writeInt(s.x()); writeInt(s.y()); writeInt(s.z()); writeByte(s.placed() ? 1 + Math.min(254, s.reach()) : 0);
         }
 
         void entry(Entry e) throws IOException {
@@ -132,7 +132,11 @@ final class Cache {
         }
 
         Stat stat() throws IOException { return new Stat(text(), readInt(), readInt(), readBoolean(), readBoolean()); }
-        Source source() throws IOException { return new Source(text(), text(), readInt(), readInt(), readInt(), readBoolean()); }
+        Source source() throws IOException {
+            String name = text(), type = text();
+            int x = readInt(), y = readInt(), z = readInt(), reach = readUnsignedByte() - 1;
+            return new Source(name, type, x, y, z, reach >= 0, Math.max(0, reach));
+        }
 
         Entry entry() throws IOException {
             String name = text();

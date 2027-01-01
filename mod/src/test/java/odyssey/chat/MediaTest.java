@@ -10,9 +10,15 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 class MediaTest {
+    private static byte[] picture() throws java.io.IOException {
+        var out = new java.io.ByteArrayOutputStream();
+        javax.imageio.ImageIO.write(new java.awt.image.BufferedImage(64, 64, java.awt.image.BufferedImage.TYPE_INT_RGB), "png", out);
+        return out.toByteArray();
+    }
+
     @Test void burstsWaitBehindTheTwoDecodersAndAFailedRequestCanRetry(@TempDir Path path) throws Exception {
         var cache = new Media(path);
-        var image = ItemCard.png(List.of(new ItemCard.Row("Hello", 0xeeeeee)));
+        var image = picture();
         var urls = new java.util.ArrayList<java.net.URI>();
         for (int i = 1; i <= 30; i++) {
             var uri = Media.allowed("https://cdn.discordapp.com/emojis/" + i + ".png");
@@ -59,7 +65,7 @@ class MediaTest {
         assertThrows(java.io.IOException.class, () -> Film.decode(new byte[Media.LIMIT + 1], 48));
         assertThrows(java.io.IOException.class, () -> Film.decode(new byte[]{1, 2, 3}, 48));
         var uri = Media.allowed("https://media.discordapp.net/attachments/1/2/photo.png");
-        byte[] image = ItemCard.png(List.of(new ItemCard.Row("Hello", 0xeeeeee)));
+        byte[] image = picture();
         Files.write(path.resolve(Media.key(uri)), image);
         var cache = new Media(path);
         var first = cache.load(uri, 48);

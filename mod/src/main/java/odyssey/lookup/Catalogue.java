@@ -14,7 +14,9 @@ public final class Catalogue {
     public enum Tier { NONE, NORMAL, UNIQUE, RARE, SET, LEGENDARY, FABLED, MYTHIC, STAR0, STAR1, STAR2, STAR3 }
     public record Icon(String item, int model, String select, String skin) {}
     public record Stat(String name, int min, int max, boolean percent, boolean good) {}
-    public record Source(String name, String type, int x, int y, int z, boolean placed) {}
+    public record Source(String name, String type, int x, int y, int z, boolean placed, int reach) {
+        public Source(String name, String type, int x, int y, int z, boolean placed) { this(name, type, x, y, z, placed, 0); }
+    }
     public record Details(List<String> needs, List<Stat> base, List<Stat> stats, List<Source> sources,
                           List<String> notes, List<String> majors, String set, String lore) {}
 
@@ -76,7 +78,10 @@ public final class Catalogue {
     public Icon icon(int id) { return entries[id].icon; }
     public String emblem(int id) { return entries[id].emblem; }
     public String api(int id) { return entries[id].api; }
-    boolean dated() { return lists.getOrDefault(Feed.ITEMS, List.of()).stream().allMatch(entry -> entry.emblem.isEmpty()); }
+    boolean dated() {
+        List<Entry> items = lists.getOrDefault(Feed.ITEMS, List.of());
+        return items.stream().allMatch(entry -> entry.emblem.isEmpty()) || items.stream().flatMap(entry -> entry.details.sources().stream()).allMatch(source -> source.reach() == 0);
+    }
 
     Entry entry(int id) { return entries[id]; }
 

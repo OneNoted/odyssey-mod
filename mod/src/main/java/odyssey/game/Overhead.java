@@ -90,7 +90,7 @@ public final class Overhead implements HudView.Outside {
     }
 
     static List<Box> around() {
-        List<Box> out = live().taken(Client.bosses());
+        List<Box> out = live().taken(Client.bosses().size());
         for (Other other : live().wynntils()) out.add(other.box());
         if (Settings.HUD.get() && here()) out.addAll(live().view.seen());
         return out;

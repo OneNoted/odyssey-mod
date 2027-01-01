@@ -46,7 +46,7 @@ public final class WorldMap {
     }
 
     private static final long PATIENCE = 200_000, OFTEN = 2_000_000_000L;
-    private static final int STEP = 8, FEW = 8, MOST = 160, FAR = 30_000;
+    private static final int STEP = 8, FEW = 8, ROUND = 8, FAR = 30_000;
     private static final double NEAR = -1.125;
     public static LongSupplier clock = System::currentTimeMillis;
     private static volatile Owners owners = Owners.NONE;
@@ -67,7 +67,8 @@ public final class WorldMap {
     private View.Room room = new View.Room(0, 0, 1, 1, 0);
     private Words words = new Words();
     private List<String> lessons = List.of();
-    private List<Spot> guides = List.of();
+    public record Guide(int x, int z, int reach) {}
+    private List<Guide> guides = List.of();
     private List<Pins.Pin> pins = List.of();
     private Tint tint = Tint.GUILD;
     private Sketch sketch;
@@ -153,12 +154,12 @@ public final class WorldMap {
         return true;
     }
 
-    public void guide(List<Spot> spots) {
+    public void guide(List<Guide> spots) {
         if (guides.equals(spots)) return;
         guides = List.copyOf(spots);
         overlaid = false;
         if (spots.isEmpty()) return;
-        double[] to = view.around(spots.stream().map(spot -> new int[] {spot.x(), spot.z(), spot.x(), spot.z()}).toList(), 900);
+        double[] to = view.around(spots.stream().map(spot -> new int[] {spot.x() - spot.reach(), spot.z() - spot.reach(), spot.x() + spot.reach(), spot.z() + spot.reach()}).toList(), 900);
         view.place(to[0], to[1], to[2]);
     }
 
@@ -330,8 +331,9 @@ public final class WorldMap {
             }
             outline(land, theme.b, .2);
         }
-        for (Spot spot : guides.subList(0, Math.min(guides.size(), MOST))) {
-            if (guides.size() > FEW) chart.box(spot.x(), spot.z(), -dot, -dot, 3 * dot, 3 * dot).fill(theme.b).ring(theme.ink, theme.ink);
+        for (Guide spot : guides) reach(spot);
+        for (Guide spot : guides) {
+            if (guides.size() > FEW) chart.box(spot.x(), spot.z(), -3 * dot, -3 * dot, 7 * dot, 7 * dot).fill(theme.b).ring(Theme.WHITE, Theme.WHITE);
             else pin(spot.x(), spot.z());
         }
         for (Pins.Pin pin : pins) pin(pin.x(), pin.z());
@@ -364,6 +366,15 @@ public final class WorldMap {
 
     private void outline(Land land, int color, double fill) {
         chart.area(land.x0(), land.z0(), land.x1() - land.x0(), land.z1() - land.z0()).fill(alpha(color, fill)).ring(color, color);
+    }
+
+    private void reach(Guide spot) {
+        int step = Math.max(1, spot.reach() / ROUND);
+        for (int down = -spot.reach(); down < spot.reach(); down += step) {
+            double middle = down + step / 2.0;
+            int half = (int) Math.round(Math.sqrt(Math.max(0, spot.reach() * spot.reach() - middle * middle)));
+            if (half > 0) chart.area(spot.x() - half, spot.z() + down, 2 * half, step).fill(alpha(theme.b, .45));
+        }
     }
 
     private void pin(int x, int z) { Sketch.thing(chart, x, z, Thing.PIN, 0, -5, dot, theme); }

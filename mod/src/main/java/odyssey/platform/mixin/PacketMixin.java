@@ -13,6 +13,7 @@ abstract class PacketMixin {
     @WrapMethod(method = "handleSystemChat", require = 0)
     private void odyssey$packet(ClientboundSystemChatPacket packet, Operation<Void> original) {
         if (Chat.reading() && !packet.overlay()) Chat.packet(packet.content());
+        if (!packet.overlay()) Chat.feat(packet.content());
         original.call(packet);
     }
 

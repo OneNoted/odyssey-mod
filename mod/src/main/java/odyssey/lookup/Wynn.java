@@ -172,7 +172,7 @@ final class Wynn {
 
     private Source source(String name, String type, JsonArray xyz) {
         if (xyz.size() < 3 || xyz.get(0).getAsInt() == 99999) return new Source(pool(name), type, 0, 0, 0, false);
-        return new Source(pool(name), type, xyz.get(0).getAsInt(), xyz.get(1).getAsInt(), xyz.get(2).getAsInt(), true);
+        return new Source(pool(name), type, xyz.get(0).getAsInt(), xyz.get(1).getAsInt(), xyz.get(2).getAsInt(), true, xyz.size() > 3 ? Math.max(0, xyz.get(3).getAsInt()) : 0);
     }
 
     private Source point(String name, String type, JsonObject o) {

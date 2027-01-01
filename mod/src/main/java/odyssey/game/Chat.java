@@ -17,12 +17,15 @@ import net.minecraft.network.chat.MutableComponent;
 import net.minecraft.network.chat.Style;
 import net.minecraft.network.chat.contents.PlainTextContents;
 import net.minecraft.util.FormattedCharSequence;
+import net.minecraft.world.BossEvent;
 import odyssey.Brand;
 import odyssey.chat.Directory;
 import odyssey.chat.Events;
 import odyssey.chat.Guild;
 import odyssey.chat.Lines;
 import odyssey.chat.Redactions;
+import odyssey.level.Feats;
+import odyssey.net.Ahead;
 import odyssey.net.Bridge;
 import odyssey.net.Model;
 import odyssey.net.Server;
@@ -44,6 +47,8 @@ public final class Chat {
     private static FormattedText last;
     private static Directory names;
     private static ServerData address;
+    private static final Feats FEATS = new Feats();
+    private static int ticks;
     static volatile Bridge bridge;
     public static Bridge connection() { return bridge; }
     private static boolean failed, enabled, announce, rewrap;
@@ -72,6 +77,7 @@ public final class Chat {
             if (names != null && !names.matches(bridge.grant())) names = null;
             bridge.tick(mc.player != null && mc.level != null, Chat::show);
             Emoji.tick();
+            if (ticks++ % 10 == 0) for (Object boss : Client.bosses()) if (boss instanceof BossEvent bar) FEATS.boss(bar.getName().getString(), System.nanoTime());
         } else {
             Standing idle = enabled ? Standing.AWAY : Standing.OFF;
             if (state.standing() != idle) state = new Standing.State(idle);
@@ -152,8 +158,18 @@ public final class Chat {
                 if (!line.username().equalsIgnoreCase(Minecraft.getInstance().getUser().getName())) Sounds.mention(line.body(), false);
                 Shares shares = Settings.ITEMS.get() ? Shares.read(component, line.body()) : new Shares();
                 bridge.line(new Wire.Line(UUID.randomUUID().toString(), relay.grant(), line.username(), line.body(),
-                    shares.items.isEmpty() ? null : shares.items), shares.rows);
+                    shares.items.isEmpty() ? null : shares.items), shares.rows.isEmpty() ? null : shares::picture);
             }
+        } catch (RuntimeException problem) { warn(); }
+    }
+
+    public static void feat(Component line) {
+        if (!Minecraft.getInstance().isSameThread() || bridge == null) return;
+        try {
+            StringBuilder names = new StringBuilder();
+            for (Component part : Client.flat(line)) if (part.getStyle().getInsertion() != null) names.append(part.getStyle().getInsertion()).append(' ');
+            String what = FEATS.chat(line.getString(), names.toString(), Minecraft.getInstance().getUser().getName(), System.nanoTime());
+            if (what != null) Ahead.did(what);
         } catch (RuntimeException problem) { warn(); }
     }
 
