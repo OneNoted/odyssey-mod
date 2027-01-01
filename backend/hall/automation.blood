@@ -81,7 +81,7 @@ priv fn verified(post: Release, actual: std.json.Value) -> bool needs { http.Cli
     let targets = array(field(want,"components"))
     if cards.len() != 1 || number(card,"type") != 17 || field(card,"accent_color").as_u64() != field(want,"accent_color").as_u64()
         || nodes.len() != targets.len() || (field(card,"spoiler").as_bool() ?? false) { return false }
-    let url = ""
+    let urls: Vec<str> = []
     for i in 0..nodes.len() {
         let node = nodes[i]
         if number(node,"type") != number(targets[i],"type") || (field(node,"spoiler").as_bool() ?? false) { return false }
@@ -89,18 +89,19 @@ priv fn verified(post: Release, actual: std.json.Value) -> bool needs { http.Cli
             10 => if string(node,"content") != string(targets[i],"content") { return false },
             14 => if number(node,"spacing") != 1 || field(node,"divider").as_bool() != .Some(true) { return false },
             13 => {
-                if post.files.is_empty() || string(node,"name") != post.files[0].name { return false }
-                url = string(field(node,"file"),"url")
+                if urls.len() == post.files.len() || string(node,"name") != post.files[urls.len()].name { return false }
+                urls.push(string(field(node,"file"),"url"))
             },
             _ => return false,
         }
     }
-    if post.files.is_empty() { return true }
+    if urls.len() != post.files.len() { return false }
     for file in array(attachments) {
-        if string(file,"filename") != post.files[0].name || number(file,"flags") & 8 != 0 || !field(file,"description").is_null()
-            || string(file,"url") != url { return false }
+        let .Some(i) = post.files.find_index({ f => f.name == string(file,"filename") }) else { return false }
+        if number(file,"flags") & 8 != 0 || !field(file,"description").is_null() || string(file,"url") != urls[i] { return false }
     }
-    read_attachment(url,post.files[0])
+    for i in 0..urls.len() { if !read_attachment(urls[i],post.files[i]) { return false } }
+    true
 }
 
 priv fn receipt(mut db: pg.Conn, rest: discord.Rest, cfg: Config, key: Vec<str>, channel: str, post: Option<Release>, dry: bool) -> Response

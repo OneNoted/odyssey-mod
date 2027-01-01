@@ -27,7 +27,7 @@ For a separate reader use `read_links: true`, no destinations and an `auth` obje
 
 * `GET /api/v1/links` returns the guild ID and the Discord user ID, Minecraft UUID and username for each main account, ordered by Discord ID.
 * `GET /api/v1/version` returns the tested Git tree from `HALL_TREE`. This public probe needs no bearer token.
-* `POST /api/v1/automations/{destination}/messages/{key}` takes plain JSON text or one coloured Components V2 release card. The card contains text, dividers and at most one file. Use the publisher's multipart layout with a JSON part named `payload_json` (64 KiB) and a file named `files[0]` (8 MiB). Mention parsing is always disabled. General embeds and arbitrary interactive components are outside this API.
+* `POST /api/v1/automations/{destination}/messages/{key}` takes plain JSON text or one coloured Components V2 release card. The card contains text, dividers and up to four files, 8 MiB together. Use the publisher's multipart layout with a JSON part named `payload_json` (64 KiB) followed by the files as `files[0]`, `files[1]` and so on, in the order the card shows them. Mention parsing is always disabled. General embeds and arbitrary interactive components are outside this API.
 * Add `?dry_run=true` to check a post and receive the normalized payload and digest without claiming a key. Clients with `allow_send: false` can only run preflight checks.
 * `GET` on the same message path reads the receipt and current message. Check the content as well as `verified_at` because messages can change.
 

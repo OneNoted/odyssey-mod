@@ -178,14 +178,20 @@ class Release(unittest.TestCase):
                 mod.main(["publish"])
 
     def test_hall_uses_public_origin_and_stable_key(self):
+        answers = [io.BytesIO(b'{"value":""}'), io.BytesIO(b"new\r\n--jar"), io.BytesIO(b"old"), io.BytesIO()]
         with patch.dict(os.environ, ACTIONS_ID_TOKEN_REQUEST_URL="https://example.test/?x=1", ACTIONS_ID_TOKEN_REQUEST_TOKEN=""), \
-                patch.object(mod.urllib.request, "urlopen", side_effect=[io.BytesIO(b'{"value":""}'), io.BytesIO()]) as send:
+                patch.object(mod.urllib.request, "urlopen", side_effect=answers) as send:
             mod.main(["announce"])
         audience = mod.brand["server"].rstrip("/") + "/api/v1/automations"
-        oidc, post = (call.args[0] for call in send.call_args_list)
+        oidc, *jars, post = (call.args[0] for call in send.call_args_list)
+        names = [jar.rsplit("/", 1)[1] for jar in jars]
+        self.assertEqual(names, [f"{mod.slug}-26.4.1.jar", f"{mod.slug}-1.21.11.jar"])
         self.assertIn(mod.urllib.parse.urlencode(dict(audience=audience)), oidc.full_url)
         self.assertEqual(post.full_url, f"{audience}/releases/messages/{mod.slug}:{mod.tag}")
-        self.assertEqual(json.loads(post.data), dict(content=mod.message))
+        first, payload, *files, last = post.data.split(f"--{mod.boundary}".encode())
+        self.assertEqual((first, last), (b"", b"--\r\n"))
+        self.assertEqual([part.split(b"\r\n\r\n", 1)[1] for part in files], [b"new\r\n--jar\r\n", b"old\r\n"])
+        self.assertEqual(json.loads(payload.split(b"\r\n\r\n", 1)[1]), mod.card(names))
         self.assertEqual(post.get_header("User-agent"), mod.slug + "-release")
 
 

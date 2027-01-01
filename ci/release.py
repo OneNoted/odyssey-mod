@@ -24,7 +24,7 @@ version = re.search(r"^version=(.+)$", Path(properties).read_text(), re.M)[1]
 tag = f"v{version}"
 notes = Path("mod/RELEASE.md").read_text().strip()
 title = f"{brand['name']} {tag}"
-message = f"**{title}**\n{notes}\n{base}/tag/{tag}"
+message = f"## {title}\n{notes}"
 
 
 def api(path, *args):
@@ -88,11 +88,15 @@ def digest(data):
     return hashlib.sha256(data).hexdigest()
 
 
-def assets(out, read, key):
-    targets = re.findall(r'"(mc\w+)" to Target\("([0-9.]+)", "([^"]+)"', Path("mod/build.gradle.kts").read_text())
-    if len(targets) != len(list(Path("mod/src").glob("mc*"))) or not targets:
+def targets():
+    found = re.findall(r'"(mc\w+)" to Target\("([0-9.]+)", "([^"]+)"', Path("mod/build.gradle.kts").read_text())
+    if len(found) != len(list(Path("mod/src").glob("mc*"))) or not found:
         raise ValueError("Check Minecraft targets")
-    for project, game, accepts in targets:
+    return sorted(found, key=lambda target: [int(n) for n in target[1].split(".")], reverse=True)
+
+
+def assets(out, read, key):
+    for project, game, accepts in targets():
         jar = out / f"{slug}-{game}.jar"
         data = read(f"{project}/libs/{jar.stem}-{version}.jar")
         with ZipFile(io.BytesIO(data)) as archive:
@@ -144,13 +148,37 @@ def publish(out):
     api(f"releases/{release['id']}", "-X", "PATCH", "-F", "draft=false", "-f", "make_latest=true")
 
 
+boundary = f"{slug}-{version}-card"
+
+
+def card(names):
+    text = [dict(type=10, content=message), dict(type=14, spacing=1, divider=True)]
+    jars = [dict(type=13, file=dict(url=f"attachment://{name}")) for name in names]
+    link = [dict(type=10, content=f"-# [All files on GitHub]({base}/tag/{tag})")]
+    return dict(flags=32768, components=[dict(type=17, accent_color=int(brand["theme"]["main"][1:], 16), components=text + jars + link)],
+                attachments=[dict(id=i, filename=name) for i, name in enumerate(names)])
+
+
+def form(payload, files):
+    parts = [('name="payload_json"', json.dumps(payload).encode())]
+    parts += [(f'name="files[{i}]"; filename="{name}"', data) for i, (name, data) in enumerate(files)]
+    body = b"".join(f"--{boundary}\r\nContent-Disposition: form-data; {head}\r\n\r\n".encode() + data + b"\r\n" for head, data in parts)
+    return body + f"--{boundary}--\r\n".encode()
+
+
 def announce():
     audience = brand["server"].rstrip("/") + "/api/v1/automations"
     url = os.environ["ACTIONS_ID_TOKEN_REQUEST_URL"] + "&" + urllib.parse.urlencode({"audience": audience})
     auth = {"Authorization": "Bearer " + os.environ["ACTIONS_ID_TOKEN_REQUEST_TOKEN"]}
     token = json.load(urllib.request.urlopen(urllib.request.Request(url, headers=auth), timeout=15))["value"]
-    post = urllib.request.Request(f"{audience}/releases/messages/{slug}:{tag}", json.dumps({"content": message}).encode(),
-                                  {"Authorization": "Bearer " + token, "Content-Type": "application/json", "User-Agent": slug + "-release"})
+    files = []
+    for _, game, _ in targets():
+        name = f"{slug}-{game}.jar"
+        with urllib.request.urlopen(f"{base}/download/{tag}/{name}", timeout=30) as jar:
+            files.append((name, jar.read()))
+    post = urllib.request.Request(f"{audience}/releases/messages/{slug}:{tag}", form(card([name for name, _ in files]), files),
+                                  {"Authorization": "Bearer " + token, "Content-Type": "multipart/form-data; boundary=" + boundary,
+                                   "User-Agent": slug + "-release"})
     urllib.request.urlopen(post, timeout=100).close()
 
 
