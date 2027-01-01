@@ -27,6 +27,7 @@ public final class Hud {
         if (keeper != null) keeper.read(start, loaded::set);
         Goals.listen(this::save);
         Tracked.listen(this::pin);
+        Tracked.shown(false);
     }
 
     private static Layout first(boolean war) {
@@ -52,10 +53,10 @@ public final class Hud {
         List<Goals.Goal> mine = Goals.all();
         Goals.load(saved.goals());
         for (Goals.Goal goal : mine) if (!Goals.has(goal.name())) Goals.toggle(goal);
-        boolean pinned = !Tracked.kept().isEmpty();
-        if (!pinned) Tracked.load(saved.quest());
-        changed = read = true;
-        if (pinned) pin(true);
+        read = true;
+        if (Tracked.shown()) pin(true);
+        else Tracked.load(saved.quests());
+        layoutChanged();
         if (unsaved) save();
     }
 
@@ -66,7 +67,6 @@ public final class Hud {
 
     public void tick(Around now) {
         load();
-        Tracked.shown(layout().get(Pinned.CODE).shown());
         changed |= !back.equals(back = Settings.HUD_BACK.get());
         for (Element element : elements) if (layout().get(element.code).shown() || editing()) changed |= element.look(now);
     }
@@ -108,25 +108,29 @@ public final class Hud {
     public Layout layout() { return history.now().layout(); }
     boolean can(int way) { return history.can(way); }
 
+    private void layoutChanged() {
+        Tracked.shown(layout().get(Pinned.CODE).shown());
+        changed = true;
+    }
+
     void set(Layout next) {
         history.add(history.now().with(next));
-        changed = true;
+        layoutChanged();
     }
 
     private void pin(boolean on) {
         if (keeper != null && !read) return;
         Place place = layout().get(Pinned.CODE);
         if (place.shown() != on) set(layout().with(Pinned.CODE, place.shown(on)));
-        Tracked.shown(on);
         save();
     }
 
-    void step(int way) { changed |= history.step(way); }
+    void step(int way) { if (history.step(way)) layoutChanged(); }
 
     public void slot(int slot) {
         chose = true;
         history.slot(Math.clamp(slot, 0, SLOTS - 1));
-        changed = true;
+        layoutChanged();
         save();
     }
 
