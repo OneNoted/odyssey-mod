@@ -220,6 +220,45 @@ test "relay needs a current grant, same guild and roster author, and requests on
         assert scalar(mut db,"SELECT count(*) FROM bridge_events")?=="1"
     }
 }
+priv fn share_sword(mut db: pg.Conn, mut svc: Service, i: u64, name: str) -> std.json.Value
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, tls.Tls } fails { pg.Error, std.json.Bad, NotFound, Malformed } {
+    let _ = v3_out(mut svc.hall.peers[i])?
+    let input = Request3.Line { id: "sword$i", grant: svc.hall.peers[i].epoch, author: "Quartz", text: "[Sword]",
+        items: [Shared { kind: "wynncraft", name: name.clone(), encoded: "[Sword]", color: 77 }] }
+    room_frame(mut db,mut svc,i,std.json.encode(input))?
+    v3_out(mut svc.hall.peers[i])?.find({ f => string(f,"type")=="ack" }) ?? fail NotFound {}
+}
+
+@tag("postgres")
+test "the newest mod names and draws a shared item even when an older one is faster" {
+    provide { crypto.Unaudited, std.sys.Host, tls.Disabled } {
+        let (db, svc) = test_database(open_room)?
+        defer { db.close() }
+        for (i,version) in [(0u64,"1.0.0"),(1,"1.0.10"),(2,"1.0.9")] {
+            svc.hall.peers[i].v3 = true
+            svc.hall.peers[i].active = false
+            room_frame(mut db,mut svc,i,HI3.replace("\"mod\":\"1.0.0\"","\"mod\":\"$version\""))?
+        }
+        let id = string(share_sword(mut db,mut svc,0,"Stone")?,"image")
+        assert valid_id(id)
+        assert string(share_sword(mut db,mut svc,1,"Sword of Dawn")?,"image")==id
+        assert field(share_sword(mut db,mut svc,2,"Older")?,"image").is_null()
+        svc.hall.peers[2].v3 = false
+        svc.hall.peers[2].version = "0.3.21"
+        svc.hall.recent[0].witnesses.retain { w => w.uuid != THIRD }
+        let inline = Item { kind: "wynncraft", name: "Sword of Dawn", encoded: "[Sword]", color: 77, png: .Some(PNG) }
+        observe(mut db,mut svc.hall,2,preview(THIRD,"[Sword]",inline))?
+        assert scalar(mut db,"SELECT item_shares->0->>'png' FROM bridge_events")?.is_empty()
+        let bytes = std.enc.base64_decode_vec(PNG,.Standard)?
+        assert picture(mut db,svc,id,hash("1"),FIRST,bytes)?.status==401
+        assert picture(mut db,svc,id,hash("2"),SECOND,bytes)?.status==200
+        assert rows(mut db,"SELECT item_shares->0->>'name',item_image_sources->0->>'client_version' FROM bridge_events")?==[["Sword of Dawn","1.0.10"]]
+        assert scalar(mut db,"SELECT data#>>'{chat,items,0,name}' FROM room_messages")?=="Sword of Dawn"
+        let post = claim(mut db,svc.hall)? ?? fail NotFound {}
+        assert payload(post.message,"item:").0.contains("Sword of Dawn")
+    }
+}
+
 @tag("postgres")
 test "v3 handshake uses the branding slug, session, frame limits and private emoji validators" {
     provide { crypto.Unaudited, std.sys.Host, tls.Disabled } {
