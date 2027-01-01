@@ -17,7 +17,6 @@ public final class Hud {
     private List<Box> covered = List.of(), dark = List.of();
     private Over over = Over.WORLD;
     private boolean changed, touched, read, unsaved, chose;
-    private Boolean pendingPin;
     private final History.State start;
     private String back = Settings.HUD_BACK.get();
 
@@ -55,8 +54,8 @@ public final class Hud {
         Goals.load(saved.goals());
         for (Goals.Goal goal : mine) if (!Goals.has(goal.name())) Goals.toggle(goal);
         read = true;
-        if (pendingPin == null) Tracked.load(saved.quests());
-        else pin(pendingPin);
+        if (Tracked.shown()) pin(true);
+        else Tracked.load(saved.quests());
         layoutChanged();
         if (unsaved) save();
     }
@@ -120,11 +119,7 @@ public final class Hud {
     }
 
     private void pin(boolean on) {
-        if (keeper != null && !read) {
-            pendingPin = on;
-            return;
-        }
-        pendingPin = null;
+        if (keeper != null && !read) return;
         Place place = layout().get(Pinned.CODE);
         if (place.shown() != on) set(layout().with(Pinned.CODE, place.shown(on)));
         save();

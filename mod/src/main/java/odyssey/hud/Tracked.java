@@ -40,6 +40,7 @@ public final class Tracked {
 
     private static boolean valid(String id) { return id != null && !id.isEmpty() && id.chars().noneMatch(Character::isISOControl); }
     static List<String> kept() { return kept; }
+    static boolean shown() { return shown; }
     static void shown(boolean on) { shown = on; }
     static void load(List<String> quests) { kept = quests.stream().filter(Tracked::valid).distinct().toList(); }
     static void listen(Consumer<Boolean> then) { show = then; }
