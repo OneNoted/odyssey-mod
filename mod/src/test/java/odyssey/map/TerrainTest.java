@@ -143,17 +143,18 @@ final class TerrainTest {
     }
 
     @Test
-    void theMapSaysWhenItsLandIsOffAndTurnsItOn() {
+    void theLandIsSwitchedInTheLayersAndTheMapSaysNothingWhenItIsOff() {
         try {
             Stage stage = Screen.stage(2, true);
             stage.map(0, 0, -99);
-            assertThrows(IllegalArgumentException.class, () -> stage.hover("Turn on"));
-            Settings.MAP_LAND.set(false);
-            stage.press("Turn on");
+            stage.press("Layers");
+            stage.press("Land");
+            assertFalse(Settings.MAP_LAND.get());
+            stage.press("Land");
             assertTrue(Settings.MAP_LAND.get());
-            assertThrows(IllegalArgumentException.class, () -> stage.hover("Turn on"));
         } finally {
             Settings.MAP_LAND.set(true);
+            Settings.MAP_LIST.write("shut,gathering");
         }
     }
 }

@@ -35,7 +35,7 @@ public final class MapView implements Ui.View {
 
     private static final int EDGE = 8, GAP = 5, PANEL = 190, CARD = 176, ROW = 16, FACT = 11, STEP = 60, ROOM = 8, STEPS = 5, KEEP = 250_000_000;
     private static final float TWICE = .3f;
-    private static final String OFF = "The land is off";
+    private static final int LAND = 0xFF6FA05A;
     private static boolean prepared;
     private final WorldMap map;
     private final Edit query = new Edit(48, text -> search());
@@ -74,7 +74,7 @@ public final class MapView implements Ui.View {
     public boolean stale() {
         if (ui == null) return true;
         if (ui.plain()) return false;
-        if (!land.equals(land())) return true;
+        if (!land.equals(Settings.MAP_LAND.get() ? Terrain.state() : "")) return true;
         Layer pointed = null;
         if (panel == Panel.LAYERS && found.isEmpty()) for (Layer layer : Layer.values()) if (layer != Layer.GUILDS && ui.on(layer.key)) pointed = layer;
         map.point(pointed);
@@ -251,20 +251,11 @@ public final class MapView implements Ui.View {
         window.with(parts.tower(closer, away, aim).at(EDGE, ui.high() - 7 - (me == null ? 41 : 61)));
         if (map.chosen() != null && query.text().isEmpty()) window.with(card(parts).at(ui.wide() - beside() - CARD, panel == Panel.SHUT ? first + 29 : first));
         Node hint = hint(parts);
-        land = land();
-        if (hint == null && land.equals(OFF)) hint = turnOn(parts);
-        else if (hint == null && !land.isEmpty()) hint = Node.row(Node.text(land, t.quiet)).pad(7, 5).under(p -> Kit.plate(p, ui.type().width(land, false) + 13, 17)).height(17);
+        land = Settings.MAP_LAND.get() ? Terrain.state() : "";
+        if (hint == null && !land.isEmpty()) hint = Node.row(Node.text(land, t.quiet)).pad(7, 5).under(p -> Kit.plate(p, ui.type().width(land, false) + 13, 17)).height(17);
         if (hint != null) window.with(hint.at(EDGE + 25, ui.high() - 7 - hint.high()));
         for (Node kid : window.kids()) if (kid != area) over.add(kid);
         return window;
-    }
-
-    private static String land() { return Settings.MAP_LAND.get() ? Terrain.state() : OFF; }
-
-    private Node turnOn(Parts parts) {
-        Node on = parts.button("Turn on", null, Parts.Kind.PLAIN, () -> Settings.MAP_LAND.set(true));
-        int wide = ui.type().width(OFF, false) + 8 + on.wide() + 14;
-        return Node.row(Node.text(OFF, t.quiet), on).gap(8).center().pad(7, 4).size(wide, 27).key("land").under(p -> Kit.plate(p, wide, 27));
     }
 
     private static Node plate(int wide, List<Node> kids) {
@@ -309,16 +300,21 @@ public final class MapView implements Ui.View {
             rows.add(row("result " + i, at, i == picked(), () -> go(at)));
         }
         else if (panel == Panel.LAYERS) {
+            List<Node> layered = new ArrayList<>();
             for (Layer layer : Layer.values()) {
                 boolean on = map.shows(layer);
                 int here = map.count(layer);
                 String end = !on ? "off" : here == 0 ? "" : Integer.toString(here);
-                rows.add(row(layer.key, "Layer", on ? "on, " + here + " in view" : "off", layer.thing, layer.label, end, on, false, () -> {
+                layered.add(row(layer.key, "Layer", on ? "on, " + here + " in view" : "off", layer.thing, layer.label, end, on, false, () -> {
                     map.show(layer, !on);
                     keep();
                 }));
             }
-            rows.add(tints(parts));
+            boolean ground = Settings.MAP_LAND.get();
+            layered.add(row("layer Land", "Layer", ground ? "on" : "off", LAND, "Land", ground ? "" : "off", ground, false, () -> Settings.MAP_LAND.set(!ground)));
+            Node tints = tints(parts);
+            rows.add(list(layered, (ui.high() - Kit.HEAD - GAP - 24 - tints.high() - Kit.MARGIN) / ROW));
+            rows.add(tints);
         } else if (panel == Panel.GUILDS) rows.add(guilds());
         return plate(PANEL, rows);
     }
@@ -348,14 +344,16 @@ public final class MapView implements Ui.View {
     private Node guilds() {
         Owners owners = map.owners();
         List<Guild> all = owners.guilds().stream().filter(guild -> owners.count(guild) > 0).sorted(Comparator.comparingInt(guild -> -owners.count(guild))).toList();
-        int shown = Math.min(all.size(), rows());
-        boolean scrolls = shown < all.size() && (map.chosen() == null || map.chosen() instanceof Guild);
-        Node rows = Node.column().fill().height(shown * ROW).key("list");
-        for (Guild guild : scrolls ? all : all.subList(0, shown)) rows.with(row("guild " + guild.prefix(), guild, guild.equals(map.chosen()), () -> {
+        boolean scrolls = map.chosen() == null || map.chosen() instanceof Guild;
+        return list((scrolls ? all : all.subList(0, Math.min(all.size(), rows()))).stream().map(guild -> row("guild " + guild.prefix(), guild, guild.equals(map.chosen()), () -> {
             if (guild.equals(map.chosen())) shut();
             else go(guild);
-        }));
-        return scrolls ? rows.scroll() : rows;
+        })).toList(), rows());
+    }
+
+    private static Node list(List<Node> all, int most) {
+        Node list = Node.column(all.toArray(Node[]::new)).fill().height(Math.min(all.size(), most) * ROW).key("list");
+        return most < all.size() ? list.scroll() : list;
     }
 
     private void keep() {
