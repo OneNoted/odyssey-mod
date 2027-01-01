@@ -1,8 +1,8 @@
 namespace hall
 
 priv fn player_problem(p: std.json.Value) -> str {
-    if field(p,"ambiguous").as_bool() ?? false { return "Several players have used this name. Ask which one is current." }
-    if field(p,"unknown").as_bool() ?? false { return "No matching player on Wynncraft. Check the spelling with the applicant." }
+    if field(p,"ambiguous").as_bool() ?? false { return "A few players have had this name, ask which one they are" }
+    if field(p,"unknown").as_bool() ?? false { return "Can't find them on Wynncraft, ask if they spelled it right" }
     ""
 }
 

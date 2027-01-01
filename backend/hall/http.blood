@@ -127,6 +127,7 @@ priv struct Service {
     api_job: Option<AutomationRequest> = .None,
     uploads: Set<u64> = Set.new(),
     sign_ins: Map<str,u64> = Map.new(),
+    patience: Patience = Patience {},
     territories: MapSnapshot = MapSnapshot {},
 }
 

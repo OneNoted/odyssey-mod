@@ -284,7 +284,7 @@ priv fn review_awards(mut db: pg.Conn, b: Book, p: Panel, note: str = "") -> str
         WHERE guild=$1 AND reverses IS NULL AND item IS NULL AND NOT EXISTS(SELECT FROM $ns.ledger WHERE reverses=l.id)
         GROUP BY version ORDER BY version DESC LIMIT 5
         """,[b.guild.clone()])?
-    let parts: Vec<discord.Component> = [discord.Component.text("## Review awards\nReview one award, an event or a rules version. Levels stay the same.")]
+    let parts: Vec<discord.Component> = [discord.Component.text("## Review awards\nTake back one award, an event or a whole rules version, levels stay the same")]
     if !note.is_empty() { parts.push(discord.Component.text(note)) }
     for v in versions {
         let confirm = p.clone()
@@ -293,7 +293,7 @@ priv fn review_awards(mut db: pg.Conn, b: Book, p: Panel, note: str = "") -> str
         parts.push(discord.Component.section([discord.Component.text(detail)],
             discord.Component.button(panel_id(confirm,"preview",v[0]),"Review rules ${v[0]}",2,false)))
     }
-    if versions.is_empty() { parts.push(discord.Component.text("No awards to undo.")) }
+    if versions.is_empty() { parts.push(discord.Component.text("No awards to undo")) }
     let events = rows(mut db,"""
         SELECT 'e'||split_part(key,'/',2),reason,day FROM $ns.ledger l
         WHERE guild=$1 AND kind='event' AND reverses IS NULL AND item IS NULL AND coins>0
@@ -321,12 +321,12 @@ priv fn confirm_awards(mut db: pg.Conn, b: Book, p: Panel, target: str) -> str
           AND NOT EXISTS(SELECT FROM $ns.ledger WHERE reverses=l.id)
         """,[b.guild.clone(),target.clone(),"${p.index}"])?
     let v = preview[0]
-    if v[0] == "0" { return review_awards(mut db,b,p,"No matching awards to undo.")? }
+    if v[0] == "0" { return review_awards(mut db,b,p,"No matching awards to undo")? }
     let confirm = p.clone()
     confirm.index = std.num.parse_u64(v[3]) ?? fail .Codec("award")
     let detail = if snowflake(target) { "" } else { "\n${v[4]}" }
     settings_body([
-        discord.Component.text("## Undo ${award_name(target)}?$detail\n**People affected**  ${v[0]}\n**XP to take back**  ${v[1]}\n**Wallet total to reverse**  ${v[2]}\nLevels stay the same. This cannot be undone."),
+        discord.Component.text("## Undo ${award_name(target)}?$detail\n**People affected**  ${v[0]}\n**XP to take back**  ${v[1]}\n**Wallet total to reverse**  ${v[2]}\nLevels stay the same, and there's no undoing this"),
         discord.Component.row([discord.Component.button(panel_id(confirm,"reverse",target),"Confirm undo",4,false),
             discord.Component.button(panel_id(p,"credits"),"Cancel",2,false)])
     ]) ?? content("Reopen /settings.")

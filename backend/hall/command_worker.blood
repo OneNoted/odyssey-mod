@@ -4,10 +4,11 @@ priv fn command_worker(bus: Bus, rest: discord.Rest, cfg: Config, connection: pg
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Stdio, std.sys.Fs, tls.Tls, crypto.Crypto } {
     if !owns(cfg,feature) { return }
     provide { http.DnsLookup, http.ClientFetch(worker_http(bus.lab)), discord.Online } {
+        let patience = Patience {}
         while !bus.stop.load(.Acquire) {
             let job = queue.recv() ?? return
             let i = job.interaction
-            let result = prune_result("That didn't work. Try again.")
+            let result = prune_result("That didn't work, try again")
             if std.sys.Clock.now().saturating_sub(i.taken) < 60000000000 && (try pg.connect(connection)) is .Ok(db) {
                 defer { db.close() }
                 if feature == .Territory && (try ffa_answer(mut db,cfg,job)) is .Ok(msg) {
@@ -23,8 +24,9 @@ priv fn command_worker(bus: Bus, rest: discord.Rest, cfg: Config, connection: pg
                 }
                 if feature == .Audit { result = audit_answer(mut db,cfg,job) ?? result.clone() }
                 if feature == .Prune { result = prune_command(mut db,rest,cfg,i) ?? result.clone() }
-                if feature == .Panel { result = content(panel_click(mut db,rest,cfg,job) ?? "That didn't work. Try again.") }
+                if feature == .Panel { result = content(panel_click(mut db,rest,cfg,job) ?? "That didn't work, try again") }
             }
+            result = annoyed(mut patience,i.user.text(),result,tick())
             if (try i.edit_original(rest,result)).is_err() { log("command_response_failed",0) }
         }
     }

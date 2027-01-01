@@ -138,7 +138,7 @@ priv fn scan_prune(mut db: pg.Conn, rest: discord.Rest, cfg: Config, scope: Mode
 priv fn preview_prune(mut db: pg.Conn, cfg: Config, scope: Moderator, plan: PrunePlan) -> str
     needs { std.sys.Net, std.sys.Poll, std.sys.Random, tls.Tls } fails { pg.Error, discord.Error } {
     let count = plan.ids.len()
-    if count == 0 { return content("No matches in ${plan.scanned} messages.") }
+    if count == 0 { return content("Nothing like that in ${plan.scanned} messages") }
     let ns = settings_space(cfg)
     let guild = cfg.room.guild
     let ids = discord.Cid.derive(std.crypto.sha256(random_token()?),"prune/$guild/${scope.user}/${scope.channel}")
@@ -151,7 +151,7 @@ priv fn preview_prune(mut db: pg.Conn, cfg: Config, scope: Moderator, plan: Prun
         ON CONFLICT(guild,actor) DO UPDATE SET channel=excluded.channel,confirm=excluded.confirm,cancel=excluded.cancel,
         expires=excluded.expires,plan=excluded.plan RETURNING actor
         """,[guild.clone(),scope.user.clone(),scope.channel.clone(),hash(yes),hash(no),std.json.encode(plan)])?
-    if saved.is_empty() { return content("Too many people are using /prune. Try again in a minute.") }
+    if saved.is_empty() { return content("Too many people pruning right now, try again in a minute") }
     let f = plan.filters
     let text = "**$count messages** in <#${scope.channel}>\n${if f.oldest { "Oldest" } else { "Newest" }} first · Pins ${if f.pins { "included" } else { "excluded" }}"
     if f.start != 0 { text.push("\nFrom <t:${f.start/1000000000}:f>") }
@@ -159,10 +159,10 @@ priv fn preview_prune(mut db: pg.Conn, cfg: Config, scope: Moderator, plan: Prun
     if f.bridge { text.push("\nBridge only ${f.player}") }
     if !f.user.is_empty() { text.push("\nUser <@${f.user}>") }
     if !f.text.is_empty() { text.push("\nContains \u{0060}${f.text.replace("\u{0060}","'")}\u{0060}") }
-    if plan.limited { text.push("\nStopped after checking ${plan.scanned} messages.") }
+    if plan.limited { text.push("\nStopped after checking ${plan.scanned} messages") }
     text.push("\nSample")
     for n in 0..std.num.min(3u64,count) { text.push("  [${n+1}](https://discord.com/channels/$guild/${scope.channel}/${plan.ids[n]})") }
-    text.push("\nConfirm within two minutes. Only this selection will be deleted.")
+    text.push("\nYou've got two minutes to confirm, and only these get deleted")
     let row = discord.components([discord.Component.row([discord.Component.button(yes,"Delete $count messages",4,false),
         discord.Component.button(no,"Cancel",2,false)])])?
     "{\"content\":${std.json.encode(text)},\"allowed_mentions\":{\"parse\":[]},\"components\":$row}"

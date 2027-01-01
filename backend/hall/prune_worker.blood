@@ -6,17 +6,17 @@ priv fn prune_result(text: str) -> str {
 
 priv fn prune_command(mut db: pg.Conn, rest: discord.Rest, config: Config, i: discord.Interaction) -> str
     needs { std.sys.Net, std.sys.Poll, discord.Transport, std.sys.Clock, std.sys.Random, tls.Tls } fails { pg.Error, discord.Error } {
-    let .Some(channel) = i.channel else { return prune_result("Use this in a channel.") }
+    let .Some(channel) = i.channel else { return prune_result("Use this in a channel") }
     let scope = Moderator { user: i.user.text(), channel: channel.text() }
     let cfg = config.clone()
     let book = load_book(mut db,cfg)?
     cfg.room.channel = one(book.doc.root,"bridge")
     cfg.eco = one(book.doc.root,"eco")
     if i.kind == 3 { return prune_result(finish_prune(mut db,rest,cfg,scope,i.custom_id)?) }
-    let options = command_options(i) ?? return prune_result("One of the options isn't valid.")
+    let options = command_options(i) ?? return prune_result("One of those options doesn't work")
     if i.name == "prune-access" { return prune_result(prune_access(mut db,rest,cfg,scope,options)?) }
-    let filters = prune_filters(options) ?? return prune_result("Give a count or a date range. Oldest first needs a start time. Pick a Discord user or a Minecraft player, not both.")
-    if !can_prune(mut db,rest,cfg,scope)? { return prune_result("You can't prune here, or the bot lacks permissions in this channel.") }
+    let filters = prune_filters(options) ?? return prune_result("I need a count or some dates, oldest first needs a start, and it's a Discord user or a player but not both")
+    if !can_prune(mut db,rest,cfg,scope)? { return prune_result("Either you can't prune here or I can't") }
     let plan = scan_prune(mut db,rest,cfg,scope,filters)?
     preview_prune(mut db,cfg,scope,plan)?
 }

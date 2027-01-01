@@ -1,0 +1,27 @@
+namespace hall
+
+test "the same mistake gets two normal answers, then it goes downhill, and ten quiet minutes reset it" {
+    let p = Patience {}
+    let no = prune_result("You need Manage Server to change the FFA list")
+    assert annoyed(mut p,"1",no,1000) == no && annoyed(mut p,"1",no,2000) == no
+    let third = annoyed(mut p,"1",no,3000)
+    assert third.contains("still no, I checked again") && third.contains("\"allowed_mentions\":{\"parse\":[]}")
+    assert annoyed(mut p,"2",no,3000) == no
+    for n in 0u64..30 { let _ = annoyed(mut p,"1",no,4000+n) }
+    assert annoyed(mut p,"1",no,5000).contains("department of no")
+    assert annoyed(mut p,"1",no,5000+CALM) == no
+}
+
+test "a normal answer is never touched and different mistakes are counted apart" {
+    let p = Patience {}
+    for n in 0u64..9 {
+        let fine = content("Sent, but you can't ping Defender")
+        assert annoyed(mut p,"1",fine,n) == fine && annoyed(mut p,"1","not json",n) == "not json"
+    }
+    for n in 0u64..2 {
+        let _ = annoyed(mut p,"1",content("That page doesn't exist, try /online page:1"),n)
+        let role = content("You already have <@&42>")
+        assert annoyed(mut p,"1",role,n) == role
+    }
+    assert annoyed(mut p,"1",content("You already have <@&43>"),5) == content("you STILL have it")
+}

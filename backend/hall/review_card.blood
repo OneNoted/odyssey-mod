@@ -64,7 +64,7 @@ priv fn review_card(a: GuildApplication, settings: std.json.Value, queue: bool, 
     } else {
         info = if a.profile is .Some(p) {
             let problem = player_problem(p)
-            if problem.is_empty() { "See the review thread for the player's stats." } else { "⚠️ $problem" }
+            if problem.is_empty() { "See the review thread for the player's stats" } else { "⚠️ $problem" }
         } else { "Checking Wynncraft…" }
         parts.push(discord.Component.text(info))
     }
@@ -106,7 +106,7 @@ priv fn review_card(a: GuildApplication, settings: std.json.Value, queue: bool, 
     let first = pages.remove(0) ?? ""
     if !first.is_empty() { parts.push(discord.Component.separator(true))
         parts.push(discord.Component.text(first)) }
-    if !pages.is_empty() { parts.push(discord.Component.text("-# Answers continue in the review thread.")) }
+    if !pages.is_empty() { parts.push(discord.Component.text("-# Answers continue in the review thread")) }
     parts.append_move(move tail)
     let body = application_card(parts,application_color(a))
     if a.player_card_filename is .Some(file) && a.player_card_attachment is .Some(id) && snowflake(id) {

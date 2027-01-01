@@ -112,7 +112,7 @@ class ChannelTest {
         channel.refused(first);
         channel.update(null);
         assertNull(channel.opened(""));
-        assertEquals("Too expensive.", Lines.refusal(first, "too_expensive"));
+        assertEquals("Too expensive", Lines.refusal(first, "too_expensive"));
     }
 
     @Test void aKickAndRejoinNeverChangeTheDestination() {

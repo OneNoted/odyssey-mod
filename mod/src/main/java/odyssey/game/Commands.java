@@ -67,7 +67,7 @@ final class Commands {
         Minecraft.getInstance().schedule(() -> {
             Supplier<Ui.View> view = tabs().get(name);
             if (view != null) Stage.main().open(view.get());
-            else Note.SYSTEM.say(!name.equals("Shop") || !Settings.SHOP.get() ? name + " is turned off in Settings." : Looks.now() == null ? "The shop hasn't loaded yet." : "The shop is still empty.");
+            else Note.SYSTEM.say(!name.equals("Shop") || !Settings.SHOP.get() ? name + " is turned off in Settings" : Looks.now() == null ? "The shop's still loading" : "Nothing in the shop yet");
         });
         return 1;
     }
@@ -128,10 +128,10 @@ final class Commands {
             try {
                 setting.write(getString(context, "value"));
             } catch (IllegalArgumentException wrong) {
-                Note.TROUBLE.say(wrong.getMessage());
+                Note.TROUBLE.say(Chat.PATIENCE.remind("value", wrong.getMessage()));
                 return 0;
             }
-            if (setting.locked() != null) Note.TROUBLE.say(setting.locked() + ".");
+            if (setting.locked() != null) Note.TROUBLE.say(setting.locked());
             else Note.SYSTEM.say("%s: %s".formatted(setting.label, setting.shown()));
             return 1;
         }));

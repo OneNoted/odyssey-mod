@@ -24,41 +24,41 @@ priv fn choices_for(d: Directory, doc: Document) -> Vec<discord.Choice> {
 }
 
 priv fn role_problem(d: Directory, guild: str, id: str) -> str {
-    let .Some(role) = d.info.get_view(id) else { return "That role no longer exists. Pick another one." }
-    if !snowflake(id) || id == guild || role.managed { return "Pick a role that isn't everyone or managed by a bot." }
+    let .Some(role) = d.info.get_view(id) else { return "That role's gone, pick another one" }
+    if !snowflake(id) || id == guild || role.managed { return "Pick a normal role, not everyone or a bot's" }
     ""
 }
 
 priv fn validate_field(s: Setting, v: Values, doc: Document, d: Directory, guild: str) -> str {
     let list = values(v,s.key)
-    if s.kind is .Pings { return if doc.pings.len() > s.max { "Remove a ping before adding another." } else { "" } }
+    if s.kind is .Pings { return if doc.pings.len() > s.max { "That's the max, remove one first" } else { "" } }
     let item = one(v,s.key)
     if s.kind is .Number {
-        let n = std.num.parse_u64(item) ?? return "${s.label} needs a whole number."
-        if s.key == "stay" && !(n is 1 | 7 | 30) { return "Choose 1, 7 or 30 days." }
-        if n < s.min || n > s.max { return "${s.label} must be ${s.min} to ${s.max}." }
+        let n = std.num.parse_u64(item) ?? return "${s.label} has to be a whole number"
+        if s.key == "stay" && !(n is 1 | 7 | 30) { return "It's 1, 7 or 30 days" }
+        if n < s.min || n > s.max { return "${s.label} has to be ${s.min} to ${s.max}" }
         return ""
     }
     if s.kind is .Name {
-        if !safe_text(item,s.max) || item.trim().is_empty() { return "Enter a name of up to ${s.max} characters." }
+        if !safe_text(item,s.max) || item.trim().is_empty() { return "The name can be up to ${s.max} characters" }
         for c in item.chars() {
-            if !std.text.is_alphanumeric(c) && !" -_".contains(std.text.from_scalar(c)) { return "Use letters, numbers, spaces, - or _ in the name." }
+            if !std.text.is_alphanumeric(c) && !" -_".contains(std.text.from_scalar(c)) { return "Just letters, numbers, spaces, - and _ in the name" }
         }
         return ""
     }
     if list.is_empty() && s.min > 0 && !s.placeholder.is_empty() { return "${s.placeholder}." }
     if list.len() < s.min || list.len() > s.max {
-        if s.kind is .Aliases { return "Enter ${s.min} to ${s.max} shortcuts, separated by commas." }
-        if s.max == 1 { return "Choose one option." }
-        return "Choose ${s.min} to ${s.max} options."
+        if s.kind is .Aliases { return "Give it ${s.min} to ${s.max} shortcuts with commas between them" }
+        if s.max == 1 { return "Pick one" }
+        return "Pick ${s.min} to ${s.max}"
     }
     let seen: Set<str> = Set.new()
     for value in list {
-        if !seen.insert(value.clone()) { return "Something is in the list twice." }
+        if !seen.insert(value.clone()) { return "You've got the same thing in there twice" }
         match s.kind {
-            .Categories => { if category_name(value).is_empty() { return "Pick a category from the list." } },
-            .Ignored => { if !snowflake(value) { return "Choose a Discord channel." } },
-            .Switch => { if value != "on" && value != "off" { return "Choose on or off." } },
+            .Categories => { if category_name(value).is_empty() { return "Pick one from the list" } },
+            .Ignored => { if !snowflake(value) { return "Pick a channel" } },
+            .Switch => { if value != "on" && value != "off" { return "It's either on or off" } },
             .Role | .Roles => {
                 let error = role_problem(d,guild,value)
                 if !error.is_empty() { return error }
@@ -66,17 +66,17 @@ priv fn validate_field(s: Setting, v: Values, doc: Document, d: Directory, guild
             .Channel => {
                 let logs = s.key == "reports"
                 let others: Vec<str> = if logs { [one(doc.root,"bridge"),one(doc.root,"eco")] } else { [one(doc.root,"reports"),""] }
-                if others.contains(value) { return "Logs don't belong in guild chat. Pick another channel." }
+                if others.contains(value) { return "That's where guild chat goes, logs need their own channel" }
                 if logs { return channel_problem(d,guild,value,true) }
-                if one(doc.root,"bridge") == one(doc.root,"eco") { return "Choose different channels for guild chat and the guild log." }
+                if one(doc.root,"bridge") == one(doc.root,"eco") { return "Guild chat and the guild log can't share a channel" }
                 return channel_problem(d,guild,value)
             },
             .Choice => {
-                if choices_for(d,doc).find_index({ c => c.value == value }).is_none() { return "Pick a guild rank, a Discord rank role or everyone." }
+                if choices_for(d,doc).find_index({ c => c.value == value }).is_none() { return "Pick a guild rank, a rank role or everyone" }
             },
             .Aliases => {
                 if !valid_ign(value) || value.len() > 12 || std.text.ascii_lower_str(value) != value
-                    || value == "here" || value == "everyone" { return "Use up to 12 letters, digits or _ for a shortcut. You can't use everyone or here." }
+                    || value == "here" || value == "everyone" { return "Shortcuts are up to 12 letters, numbers or _, and not everyone or here" }
             },
             _ => (),
         }
@@ -108,7 +108,7 @@ priv fn validate_ping(h: Hall, doc: Document, index: u64) -> str {
     for i in 0..doc.pings.len() {
         if i == index { continue }
         let other = doc.pings[i]
-        if one(other,"role") == role { return "This role already has a ping. Edit its shortcuts." }
+        if one(other,"role") == role { return "That role already has a ping, just edit that one" }
         for alias in values(other,"aliases") {
             if aliases.contains(alias) { return "@$alias already belongs to ${one(other,"name")}." }
         }

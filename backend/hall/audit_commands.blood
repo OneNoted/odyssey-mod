@@ -6,19 +6,19 @@ priv fn audit_command() -> Command {
     let choices = "[${std.text.join(labels,",")}]"
     Command { name: "audit-log", action: .Feature(.Audit), description: "Search and set up the audit log", manager: true,
             options: """
-            [{"type":1,"name":"status","description":"Show the log channel, filters, missing permissions and backlog"},
-            {"type":1,"name":"toggle","description":"Start or stop logging a category of events","options":[{"type":3,"name":"category","description":"The category to change","required":true,"choices":$choices},
+            [{"type":1,"name":"status","description":"See if the log is working and what it skips"},
+            {"type":1,"name":"toggle","description":"Turn a category on or off","options":[{"type":3,"name":"category","description":"The category to change","required":true,"choices":$choices},
             {"type":5,"name":"enabled","description":"Whether to log this category","required":true}]},
-            {"type":1,"name":"ignore-channel","description":"Stop or resume logging activity in a channel","options":[{"type":7,"name":"channel","description":"The channel (its threads follow it)","required":true},
+            {"type":1,"name":"ignore-channel","description":"Stop or start logging a channel","options":[{"type":7,"name":"channel","description":"The channel (its threads follow it)","required":true},
             {"type":5,"name":"ignored","description":"True to stop logging this channel","required":true}]},
-            {"type":1,"name":"query","description":"Search logged events of the last 90 days","options":[{"type":6,"name":"user","description":"Events this user did or was the target of"},
-            {"type":6,"name":"actor","description":"Who took the action, including likely matches"},
+            {"type":1,"name":"query","description":"Search the last 90 days","options":[{"type":6,"name":"user","description":"Events this user did or was the target of"},
+            {"type":6,"name":"actor","description":"Who did it, including likely matches"},
             {"type":6,"name":"target","description":"Who was affected"},
             {"type":7,"name":"channel","description":"Events in this channel, including moves in or out"},
             {"type":3,"name":"category","description":"Events of this category","choices":$choices},
             {"type":4,"name":"event","description":"Event number from a log card","min_value":1},
             {"type":4,"name":"before","description":"Show older results, starting before this event number","min_value":1},
-            {"type":4,"name":"limit","description":"How many results to show, 1 to 20. Shows 10 otherwise","min_value":1,"max_value":20}]}]
+            {"type":4,"name":"limit","description":"How many to show, 1 to 20, 10 if you leave it out","min_value":1,"max_value":20}]}]
             """ }
 }
 
@@ -56,10 +56,10 @@ priv fn audit_answer(mut db: pg.Conn, cfg: Config, job: ResponseJob) -> str
 
 priv fn audit_action(mut db: pg.Conn, mut svc: Service, i: discord.Interaction, raw: std.json.Value) -> str
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { pg.Error } {
-    if !server_manager(raw) { return content("You need the Manage Server permission to use the audit log.") }
+    if !server_manager(raw) { return content("You need Manage Server to look at the audit log") }
     let cid = settings_cid(svc,i.user.text()) ?? return content("Reopen /audit-log.")
     let p = Panel { cid, manager: true, revision: svc.hall.book.revision }
-    let sub = field(field(raw,"data"),"options").at(0) ?? return content("Choose an audit command.")
+    let sub = field(field(raw,"data"),"options").at(0) ?? return content("Pick a command")
     let name = string(sub,"name")
     let opts = field(sub,"options")
     let doc = svc.hall.book.doc.clone()
@@ -67,15 +67,15 @@ priv fn audit_action(mut db: pg.Conn, mut svc: Service, i: discord.Interaction, 
     let list = values(doc.root,key)
     if name == "toggle" {
         let category = audit_option(opts,"category").as_str() ?? ""
-        if category_name(category).is_empty() { return screen(svc,p,"audit","Pick a category from the list.") }
-        let enabled = audit_option(opts,"enabled").as_bool() ?? return screen(svc,p,"audit","Choose on or off.")
+        if category_name(category).is_empty() { return screen(svc,p,"audit","Pick one from the list") }
+        let enabled = audit_option(opts,"enabled").as_bool() ?? return screen(svc,p,"audit","It's either on or off")
         filter_item(mut list,category,!enabled)
     } else if name == "ignore-channel" {
         let channel = audit_option(opts,"channel").as_str() ?? ""
-        let ignored = audit_option(opts,"ignored").as_bool() ?? return screen(svc,p,"audit","Choose on or off.")
-        if !snowflake(channel) { return screen(svc,p,"audit","Choose a channel.") }
+        let ignored = audit_option(opts,"ignored").as_bool() ?? return screen(svc,p,"audit","It's either on or off")
+        if !snowflake(channel) { return screen(svc,p,"audit","Pick a channel") }
         filter_item(mut list,channel,ignored)
-    } else { return content("Choose an audit command.") }
+    } else { return content("Pick a command") }
     doc.root.fields.insert(key.clone(),list)
     save_settings(mut db,mut svc,p,i,doc,key)?
 }
@@ -86,7 +86,7 @@ priv fn audit_query(mut db: pg.Conn, cfg: Config, opts: std.json.Value) -> str
     for key in ["user","actor","target","channel","category"] { args.push(audit_option(opts,key).as_str() ?? "") }
     for key in ["event","before"] {
         let n = audit_option(opts,key).as_u64() ?? 0
-        if n > 9007199254740991 { return content("Choose a valid event number.") }
+        if n > 9007199254740991 { return content("That's not an event number") }
         args.push("$n")
     }
     let limit = std.num.max(1,std.num.min(20,audit_option(opts,"limit").as_u64() ?? 10))
@@ -110,7 +110,7 @@ priv fn audit_query(mut db: pg.Conn, cfg: Config, opts: std.json.Value) -> str
         let summary = audit_quote(audit_clip(row[3].replace("\n"," "),120))
         let line = "$link  ·  <t:${row[1]}:R>  ·  **${category_name(row[2])}**  $summary\n"
         if snowflake(row[5]) { line.push(if row[7] == "t" { "Likely <@${row[5]}>" } else { "By <@${row[5]}>" }) }
-        else { line.push("By someone unknown") }
+        else { line.push("No clue who did it") }
         if snowflake(row[6]) { line.push("  ·  Target <@${row[6]}>") }
         if snowflake(row[9]) { line.push("  ·  From <#${row[9]}>") }
         if snowflake(row[8]) { line.push("  ·  <#${row[8]}>") }
@@ -118,7 +118,7 @@ priv fn audit_query(mut db: pg.Conn, cfg: Config, opts: std.json.Value) -> str
         text.push("$line\n\n")
         shown += 1
     }
-    if shown == 0 { text = "Nothing matched in the last 90 days." }
-    else if shown < found.len() { text.push("Older results  ·  Repeat with `before:${found[shown-1][0]}`.") }
+    if shown == 0 { text = "Nothing like that in the last 90 days" }
+    else if shown < found.len() { text.push("Older results  ·  Use `before:${found[shown-1][0]}`.") }
     "{\"allowed_mentions\":{\"parse\":[]},\"embeds\":[{\"title\":\"Audit log  ·  $shown results\",\"description\":${std.json.encode(text)},\"color\":4573636}]}"
 }

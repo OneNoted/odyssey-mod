@@ -116,11 +116,11 @@ priv fn dispatch(mut db: pg.Conn, mut svc: Service, bus: Bus, event: discord.Eve
             SELECT mirror FROM $ns.event WHERE guild=$1 AND state='posted' AND starts>now() AND mirror IS NOT NULL
               AND NOT EXISTS(SELECT FROM jsonb_array_elements($2::jsonb) item WHERE item->>'id'=mirror)
             """,[svc.hall.book.guild.clone(),field(value,"guild_scheduled_events").encode()])?
-        for e in absent { let _ = cancel_event(mut db,mut svc,e[0],"Cancelled in Discord.",true)? }
+        for e in absent { let _ = cancel_event(mut db,mut svc,e[0],"Cancelled in Discord",true)? }
     }
     if svc.hall.book.progression && string(value,"guild_id")==svc.hall.book.guild &&
         (kind=="GUILD_SCHEDULED_EVENT_DELETE" || (kind=="GUILD_SCHEDULED_EVENT_UPDATE" && number(value,"status")==4)) {
-        let _ = cancel_event(mut db,mut svc,string(value,"id"),"Cancelled in Discord.",true)?
+        let _ = cancel_event(mut db,mut svc,string(value,"id"),"Cancelled in Discord",true)?
         return
     }
     if kind == "INTERACTION_CREATE" {
@@ -131,7 +131,7 @@ priv fn dispatch(mut db: pg.Conn, mut svc: Service, bus: Bus, event: discord.Eve
             let message = string(field(value,"message"),"id")
             let roster = if i.custom_id.starts_with("odyssey_review:") { svc.hall.roster.clone() } else { Roster {} }
             if bus.applications.try_send(ApplicationJob { interaction: i.clone(), message, roster, permissions }).is_err() {
-                let _ = bus.responses.try_send(ResponseJob { interaction: i.clone(), body: content("The bot is busy. Try again in a minute.") })
+                let _ = bus.responses.try_send(ResponseJob { interaction: i.clone(), body: content("Bit busy right now, try again in a minute") })
             }
             return
         }
@@ -140,7 +140,14 @@ priv fn dispatch(mut db: pg.Conn, mut svc: Service, bus: Bus, event: discord.Eve
             pg.Error.Server(e) if request_error(e.code) => return,
             e => fail e,
         }
-        if response is .Some(job) { let _ = bus.responses.try_send(job.clone()) }
+        if response is .Some(job) {
+            let answer = job.clone()
+            let person = i.user.text()
+            if answer.reply is .Some(.Message { body, ephemeral }) {
+                answer.reply = .Some(.Message { body: annoyed(mut svc.patience,person,body,tick()), ephemeral })
+            } else if answer.reply.is_none() && answer.attachment.is_empty() { answer.body = annoyed(mut svc.patience,person,answer.body,tick()) }
+            let _ = bus.responses.try_send(move answer)
+        }
         if i.custom_id.starts_with("v1.forget.") {
             arm_audit(bus.audit.posts,0)
             if owns(svc.config,.Applications) { let _ = bus.updates.try_send(.Applications(0)) }

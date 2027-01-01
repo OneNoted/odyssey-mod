@@ -16,7 +16,7 @@ test "A manager lists a hidden item, sets limits and reorders its section" {
         let save = string(form,"custom_id")
         let details = popup_text([("label","Dawn"),("price","90"),("style","#ffaa88 #ff7766")])
         assert press(mut db,mut svc,save,[],details)?.contains("Hidden")
-        assert press(mut db,mut svc,save,[],details)?.contains("settings changed since")
+        assert press(mut db,mut svc,save,[],details)?.contains("while you had them open")
         let id = scalar(mut db,"SELECT item FROM shop_item")?
         let b = svc.hall.book.clone()
         assert !progression_list(mut db,b,"11","/api/v3/shop","")?.contains("Dawn")
@@ -76,7 +76,7 @@ test "A signed shop form accepts only its own attachment and rechecks the settin
             """)?
         let open = signed(svc,"shopedit","sample")
         let form = std.json.Value.parse(press(mut db,mut svc,open)?)?
-        assert form.encode().contains("32 KiB") && form.encode().contains("inner 8 × 8")
+        assert form.encode().contains("32 KB") && form.encode().contains("inner 8 × 8")
         let save = string(form,"custom_id")
         let shop = field(field(v3_examples()?,"https"),"GET /api/v3/shop")
         let ring = array(field(shop,"items")).find({ item => string(item,"id")=="frame-ring" }) ?? fail NotFound {}
@@ -113,7 +113,7 @@ test "A signed shop form accepts only its own attachment and rechecks the settin
         assert number(std.json.Value.parse(data)?,"type")==6 && !data.contains("discordapp")
         http.ClientStubCtrl.on_bytes(.Get,.Url { url: upload.url.clone() },200,png.clone())
         let refused = finish_picture(mut db,mut svc,i,32,"")?
-        assert refused.body.contains("12 × 12 or 24 × 24 pixels")
+        assert refused.body.contains("12 × 12 or 24 × 24")
         assert scalar(mut db,"SELECT style FROM shop_item")?=="{}"
         let (poll, bus) = test_bus()?
         defer close_test_bus(mut poll,move bus)?
@@ -132,7 +132,7 @@ test "A signed shop form accepts only its own attachment and rechecks the settin
         let edit = signed(svc,"shopsave",first)
         assert press(mut db,mut svc,edit,[],popup_text([("label","Dawn"),("price","90")]))?.contains("12 × 12")
         let stale = finish_picture(mut db,mut svc,actor,mask,style)?
-        assert stale.body.contains("settings changed since")
+        assert stale.body.contains("while you had them open")
         assert scalar(mut db,"SELECT count(*) FROM shop_item")?=="1"
         assert scalar(mut db,"SELECT style=$1::jsonb AND label='Dawn' FROM shop_item",[style.clone()])?=="t"
         let show = signed(svc,"shopshow",first)

@@ -75,7 +75,7 @@ public final class HomeRun extends Script {
     }
 
     private void report() {
-        check("a crash is offered once, in chat", () -> LocalChat.contains("The game crashed last time."));
+        check("a crash is offered once, in chat", () -> LocalChat.contains("The game crashed last time"));
         game.runOnClient(mc -> LocalChat.said("our private plan"));
         slash(" report The map is black");
         game.waitTicks(20);

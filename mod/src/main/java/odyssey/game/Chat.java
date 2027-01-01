@@ -34,6 +34,7 @@ import odyssey.net.Wire;
 import odyssey.platform.Client;
 import odyssey.platform.mixin.ChatComponentMixin;
 import odyssey.settings.Settings;
+import odyssey.ui.Patience;
 
 public final class Chat {
     private static final Redactions<MutableComponent> redactions = new Redactions<>((text, quote) -> {
@@ -261,7 +262,7 @@ public final class Chat {
 
     static int reply(String id, String text) {
         if (Lines.reply(id) != null && send(text, id)) return 1;
-        Note.TROUBLE.say("Your reply wasn't sent.");
+        Note.TROUBLE.say("That reply didn't send");
         return 0;
     }
 
@@ -275,6 +276,7 @@ public final class Chat {
         failed = true;
     }
 
+    static final Patience PATIENCE = new Patience();
     static final ClickEvent LINK = new ClickEvent.Custom(net.minecraft.resources.Identifier.fromNamespaceAndPath(Brand.ID, "link"), java.util.Optional.empty());
 
     public static boolean link(Style style) {
@@ -299,13 +301,13 @@ public final class Chat {
         ChatBar.update(frame);
         if (!delivery.drafts().isEmpty()) {
             delivery.drafts().forEach(ChatBar::refused);
-            Note.TROUBLE.say("Your message may not have arrived. Your text is saved.");
+            Note.TROUBLE.say("Not sure that got through, your text is saved");
         }
         if (frame instanceof Model.Access) Reports.offer();
-        if (frame instanceof Model.Access access && Lines.discord(access) != null) Note.LINK.say("Run /link in Discord.", "Open Discord", LINK);
+        if (frame instanceof Model.Access access && Lines.discord(access) != null) Note.LINK.say("Run /link in Discord", "Open Discord", LINK);
         if (frame instanceof Wire.Ack ack && !ack.ok() && !Home.answered(ack)) {
             String message = Lines.refusal(request, ack.reason());
-            if (message != null) Note.TROUBLE.say(message);
+            if (message != null) Note.TROUBLE.say(PATIENCE.answer(ack.reason(), message));
             if (request instanceof Wire.Say say) ChatBar.refused(say);
         }
         if (frame instanceof Wire.Notice notice) Note.of(notice).say(Lines.clean(notice.text()));

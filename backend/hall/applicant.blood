@@ -1,7 +1,7 @@
 namespace hall
 
-priv const FORM_CHANGED: str = "Your application changed. Reopen it to see the latest answers."
-priv const FORM_CLOSED: str = "Applications just closed. Your answers are saved."
+priv const FORM_CHANGED: str = "Your application changed, open it again to see the latest answers"
+priv const FORM_CLOSED: str = "Applications just closed but your answers are saved"
 
 priv fn save_pick(mut db: pg.Conn, a: GuildApplication, i: discord.Interaction, index: u64) -> discord.Reply
     needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
@@ -16,10 +16,10 @@ priv fn save_pick(mut db: pg.Conn, a: GuildApplication, i: discord.Interaction, 
             if last >= (std.num.parse_u64(i.id.text()) ?? 0) { return choice_card(a,answers,true) }
             let value = pick_answer(q,i.values)
             if value is .Some(answer) {
-                if !accepts(q,answer) { return applicant_note("Choose an option from the list.") }
+                if !accepts(q,answer) { return applicant_note("Pick one from the list") }
                 answers.insert(q.key.clone(),answer.clone())
             } else if !q.required { let _ = answers.remove(q.key) }
-            else { return applicant_note("Choose an option.") }
+            else { return applicant_note("Pick one") }
             picks.insert(q.key.clone(),i.id.text())
             let _ = check_answers(a.form,mut answers)
             save_choices(mut db,a,answers,picks)?
@@ -33,7 +33,7 @@ priv fn save_pick(mut db: pg.Conn, a: GuildApplication, i: discord.Interaction, 
 
 priv fn open_application(mut db: pg.Conn, a: GuildApplication, op: str, interaction: str) -> discord.Reply
     needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
-    if !single_popup(a.form) { return applicant_note("Ask a manager to update this form in /settings.") }
+    if !single_popup(a.form) { return applicant_note("Ask a manager to update this form in /settings") }
     let answers = a.input_answers.clone() ?? a.answers.clone()
     let write = op == "write" || op == "rewrite"
     for p in a.form.pages {
@@ -70,7 +70,7 @@ priv fn save_popup(mut db: pg.Conn, a: GuildApplication, i: discord.Interaction,
                 if stale || !visible(q,answers) { continue }
                 return applicant_note(FORM_CHANGED)
             }
-            let answer = read_field(q,input) ?? return applicant_note("Check your answer to \"${q.label}\".")
+            let answer = read_field(q,input) ?? return applicant_note("Have another look at \"${q.label}\"")
             if answer is .Some(v) {
                 answers.insert(q.key.clone(),v.clone())
             } else { let _ = answers.remove(q.key) }
@@ -87,7 +87,7 @@ priv fn save_popup(mut db: pg.Conn, a: GuildApplication, i: discord.Interaction,
         SELECT $1::uuid,'question_answered',$2,jsonb_build_object('key',key,'editing',$3::bool,'answered',true)
         FROM jsonb_array_elements_text($4::jsonb) key
         """,[a.id.clone(),a.discord_user_id.clone(),"$edit",std.json.encode(keys)])?
-    if stale && edit { problem = "Your choices changed. Check them before saving." }
+    if stale && edit { problem = "Your choices changed, have a look before you save" }
     if !open && !edit { problem = FORM_CLOSED }
     if !problem.is_empty() {
         save_choices(mut db,a,answers,a.input_picks)?
@@ -113,14 +113,14 @@ priv fn apply_control(mut db: pg.Conn, i: discord.Interaction, guild: str, track
     let id = parts[2].clone()
     if op == "start" {
         if i.kind != 3 || !tracks.contains(id) || channel.text() != string(field(settings,"channels"),"apply_channel")
-            || !accepting(settings,id) { return applicant_note("Applications are closed here right now.") }
+            || !accepting(settings,id) { return applicant_note("Applications are closed here right now") }
         id = start_application(mut db,id,actor,settings)?
     }
     let a = application(mut db,id,tracks)? ?? return applicant_note(FORM_CHANGED)
     if i.kind == 3 && (op == "answers" || op == "read") && (a.discord_user_id == actor || a.staff_channel_id == .Some(channel.text())) {
         return read_answers(a,index,op == "read")
     }
-    if a.discord_user_id != actor { return applicant_note("Only the applicant can do that.") }
+    if a.discord_user_id != actor { return applicant_note("Only the applicant can do that") }
     let open = accepting(settings,a.track)
     if i.kind == 5 {
         let seen = scalar(mut db,"SELECT 1 FROM application_events WHERE application_id=$1::uuid AND data->>'interaction'=$2 LIMIT 1",
@@ -131,7 +131,7 @@ priv fn apply_control(mut db: pg.Conn, i: discord.Interaction, guild: str, track
     let draft = a.state == "draft"
     let editing = a.state == "submitted"
     if op == "thread" || (op == "start" && !draft) { return application_progress(a,guild,op == "thread") }
-    if op == "cancel" { return applicant_note("Your application is still open.",true) }
+    if op == "cancel" { return applicant_note("Your application is still open",true) }
     if (draft || editing || a.state == "queued") && op == "withdraw" {
         return applicant_prompt(a,"Withdraw your **${a.route.name}** application?",
             [applicant_button(a,"confirm","Withdraw",4),applicant_button(a,"cancel","Keep it")])

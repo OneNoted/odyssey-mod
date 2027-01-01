@@ -20,7 +20,7 @@ priv fn shop_home(mut db: pg.Conn,svc: Service,p: Panel) -> discord.Reply needs 
         WHERE guild=$1 ORDER BY position,item LIMIT 11 OFFSET $2
         """,[b.guild.clone(),"${p.index}"])?
     let unit = svc.config.progression.currency.get("icon") ?? ""
-    let parts: Vec<discord.Component> = [discord.Component.text("## Shop\n-# New items stay hidden until you show them. Owners keep hidden items.")]
+    let parts: Vec<discord.Component> = [discord.Component.text("## Shop\n-# New items are hidden until you show them, and hiding one doesn't take it from anyone")]
     let choices: Vec<discord.Choice> = []
     let nav = settings_page(mut items,p,"shop",panel_id(p,"view","progression"),("Previous","Next"))
     for item in items {
@@ -72,17 +72,17 @@ priv fn shop_detail(svc: Service,p: Panel,s: Stock) -> discord.Reply {
 priv fn shop_modal(p: Panel,s: Stock,sale: bool) -> discord.Reply {
     let parts: Vec<discord.Component> = []
     if sale {
-        parts.push(quest_input("position","Order","${s.position}","Lower numbers appear first."))
-        parts.push(quest_input("ends","Sale ends in UTC",s.ends,"Use 2027-01-03 20:00 or leave empty.",false))
-        parts.push(quest_input("copies","Total copies",if s.copies==0 { "" } else { "${s.copies}" },"${s.sold} sold. Leave empty for no limit.",false))
+        parts.push(quest_input("position","Order","${s.position}","Lower numbers go first"))
+        parts.push(quest_input("ends","Sale ends in UTC",s.ends,"Like 2027-01-03 20:00, or leave it empty",false))
+        parts.push(quest_input("copies","Total copies",if s.copies==0 { "" } else { "${s.copies}" },"${s.sold} sold, leave it empty for no limit",false))
     } else {
         parts.push(quest_input("label","Item name",s.label))
         parts.push(quest_input("price","Price",if s.price==0 { "" } else { "${s.price}" },"Choose 1 to 1,000,000."))
         if s.slot=="title" { parts.push(quest_input("style","Title",style_text(s.style))) }
         else if s.slot is "frame" | "badge" {
             let label = if s.item.is_empty() { "Picture" } else { "Picture (leave blank to keep)" }
-            let hint = if s.slot=="frame" { "At 12 × 12 the face fills the inner 8 × 8." } else { "Use 24 × 24 for finer dots." }
-            parts.push(discord.Component.label(label,discord.Component.upload("file",s.item.is_empty()),"$SHOP_PICTURE $hint"))
+            let hint = if s.slot=="frame" { "At 12 × 12 the face is the inner 8 × 8" } else { "Use 24 × 24 for finer dots" }
+            parts.push(discord.Component.label(label,discord.Component.upload("file",s.item.is_empty()),"$SHOP_PICTURE. $hint"))
         } else { parts.push(quest_input("style","One or two colours",style_text(s.style),"Use #ffaa88 or #ffaa88 #ff7766.")) }
     }
     let key = if s.item.is_empty() { "+${s.slot}" } else { s.item.clone() }
@@ -140,7 +140,7 @@ priv fn save_stock(mut db: pg.Conn,mut svc: Service,p: Panel,i: discord.Interact
         }
         true
     })?
-    if !saved { return applicant_note("Someone changed the shop. Open /settings again.") }
+    if !saved { return applicant_note("Someone else just changed the shop, open /settings again") }
     svc.hall.book.revision += 1
     let next = p.clone()
     next.revision += 1
@@ -150,7 +150,7 @@ priv fn save_stock(mut db: pg.Conn,mut svc: Service,p: Panel,i: discord.Interact
 
 priv fn shop_setting(mut db: pg.Conn,mut svc: Service,p: Panel,i: discord.Interaction,action: str,arg: str,art: Option<str>) -> discord.Reply
     needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
-    let bad = applicant_note("Reopen the shop in /settings.")
+    let bad = applicant_note("Reopen the shop in /settings")
     let b = svc.hall.book.clone()
     let ns = b.space
     if (i.kind==5)!=(action is "shopsave" | "shoplimit" | "shoprename") { return bad }
@@ -188,31 +188,31 @@ priv fn shop_setting(mut db: pg.Conn,mut svc: Service,p: Panel,i: discord.Intera
     let fields = popup_fields(i.components) ?? return bad
     if action!="shoplimit" {
         s.label = quest_value(fields,"label")
-        if !safe_text(s.label,if action=="shoprename" { 40 } else { 80 }) { return applicant_note("Use a short name.") }
+        if !safe_text(s.label,if action=="shoprename" { 40 } else { 80 }) { return applicant_note("That name doesn't work, try something short") }
     }
     if action=="shopsave" {
         s.price = std.num.parse_u64(quest_value(fields,"price")) ?? 0
-        if s.price==0 || s.price>1000000 { return applicant_note("Choose a price from 1 to 1,000,000.") }
+        if s.price==0 || s.price>1000000 { return applicant_note("The price has to be 1 to 1,000,000") }
         if s.slot is "frame" | "badge" {
             if fields.get_view("file") is .Some(input) && !array(field(input,"values")).is_empty() {
                 let data = art ?? return .DeferUpdate
-                s.style = std.json.Value.parse(data) ?? return applicant_note("$SHOP_PICTURE Reopen /settings.")
-            } else if number(s.style,"width")==0 { return applicant_note("Choose a picture.") }
+                s.style = std.json.Value.parse(data) ?? return applicant_note("$SHOP_PICTURE. Open /settings again.")
+            } else if number(s.style,"width")==0 { return applicant_note("Choose a picture") }
         } else {
-            s.style = shop_style(s.slot,quest_value(fields,"style")) ?? return applicant_note("Check the colours and the title.")
+            s.style = shop_style(s.slot,quest_value(fields,"style")) ?? return applicant_note("Those colours or that title don't work")
         }
     } else {
         s.position = std.num.parse_u64(quest_value(fields,"position")) ?? 0
-        if s.position==0 || s.position>1000000 { return applicant_note("Choose an order from 1 to 1,000,000.") }
+        if s.position==0 || s.position>1000000 { return applicant_note("The order has to be 1 to 1,000,000") }
         if action=="shoplimit" {
             let copies = quest_value(fields,"copies")
             s.copies = if copies.is_empty() { 0u64 } else { std.num.parse_u64(copies) ?? return bad }
-            if !copies.is_empty() && (s.copies==0 || s.copies>1000000 || s.copies<s.sold) { return applicant_note("Check the copy limit and how many have sold.") }
+            if !copies.is_empty() && (s.copies==0 || s.copies>1000000 || s.copies<s.sold) { return applicant_note("The limit can't be lower than what's already sold") }
             let ends = quest_value(fields,"ends")
             if ends.is_empty() { s.ends = "" }
             else if ends!=s.ends {
                 let stamp = event_when(mut db,ends,"UTC")?
-                if stamp.is_empty() { return applicant_note("Choose a future time in the next year.") }
+                if stamp.is_empty() { return applicant_note("That has to be in the future, within a year") }
                 s.ends = scalar(mut db,"SELECT to_char($1::timestamptz AT TIME ZONE 'UTC','YYYY-MM-DD HH24:MI')",[stamp])?
             }
         }
@@ -221,7 +221,7 @@ priv fn shop_setting(mut db: pg.Conn,mut svc: Service,p: Panel,i: discord.Intera
 }
 
 priv const SHOP_PNG: u64 = 32768
-priv const SHOP_PICTURE: str = "Use a still PNG, 12 × 12 or 24 × 24 pixels, up to 32 KiB."
+priv const SHOP_PICTURE: str = "Has to be a still PNG, 12 × 12 or 24 × 24, max 32 KB"
 
 priv fn shop_file(i: discord.Interaction,raw: std.json.Value) -> Option<AuditFile> {
     let inputs = popup_fields(i.components) ?? return .None

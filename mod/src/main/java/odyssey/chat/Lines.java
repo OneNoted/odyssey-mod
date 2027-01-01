@@ -108,14 +108,14 @@ public final class Lines {
     public static String refusal(Wire.Request request, String reason) {
         if (request == null || request instanceof Wire.Observed || request instanceof Wire.Action action && action.report()) return null;
         return switch (reason) {
-            case "too_long" -> "That message is too long.";
-            case "unavailable", "unknown_message" -> "That isn't available anymore.";
-            case "not_owned" -> "You don't own that look.";
-            case "already_owned" -> "You already own that look.";
-            case "no_access" -> "You don't have access to this chat.";
-            case "slow_down" -> "You're sending too fast. Wait a few seconds.";
-            case "too_expensive" -> "Too expensive.";
-            case null, default -> request instanceof Wire.Say ? "Your message wasn't sent." : "That didn't work. Try again.";
+            case "too_long" -> "That's too long";
+            case "unavailable", "unknown_message" -> "That's not available anymore";
+            case "not_owned" -> "You don't own that look";
+            case "already_owned" -> "You already own that look";
+            case "no_access" -> "You can't use this chat right now";
+            case "slow_down" -> "Slow down, give it a few seconds";
+            case "too_expensive" -> "Too expensive";
+            case null, default -> request instanceof Wire.Say ? "That didn't send" : "That didn't work, try again";
         };
     }
 

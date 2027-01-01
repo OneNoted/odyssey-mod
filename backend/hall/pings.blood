@@ -42,7 +42,7 @@ priv fn grant_pings(mut db: pg.Conn, h: Hall, r: Round, event: str) -> str
         let role = one(ping,"role")
         if !requested.roles.contains(role) { continue }
         if !ping_allowed(h,player,person,ping) {
-            reason = "Message sent, but you can't ping ${one(ping,"name")}."
+            reason = "Sent, but you can't ping ${one(ping,"name")}."
             continue
         }
         let granted = scalar(mut db,"""
@@ -54,7 +54,7 @@ priv fn grant_pings(mut db: pg.Conn, h: Hall, r: Round, event: str) -> str
               )
             ) ON CONFLICT DO NOTHING RETURNING role_id
             """,[event.clone(),role,h.book.guild.clone(),person.clone(),r.author.clone(),one(ping,"person"),one(ping,"pause")])?
-        if granted.is_empty() { reason = "Message sent, but it's too soon to ping ${one(ping,"name")} again." }
+        if granted.is_empty() { reason = "Sent, but ${one(ping,"name")} got pinged too recently" }
     }
     reason
 }

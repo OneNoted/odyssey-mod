@@ -141,11 +141,11 @@ public final class LocalChat {
     public static void notes() {
         Note.SYSTEM.say("Role colors: On");
         Note.UPDATE.say(Brand.NAME + " updated to 1.0.5.");
-        Note.UPDATE.say(Brand.NAME + " 1.0.6 is available.", "Install on quit", Chat.LINK);
+        Note.UPDATE.say(Brand.NAME + " 1.0.6 is out", "Install on quit", Chat.LINK);
         Note.EVENT.say("Boat race is cancelled: The server is down, so we try again tomorrow at the same time with everybody who signed up.");
         Note.GUEST.say("Your visit ends tomorrow.");
-        Note.LINK.say("Run /link in Discord.", "Open Discord", Chat.LINK);
-        Note.TROUBLE.say("Your message may not have arrived. Your text is saved.");
+        Note.LINK.say("Run /link in Discord", "Open Discord", Chat.LINK);
+        Note.TROUBLE.say("Not sure that got through, your text is saved");
     }
 
     public static void system(String text) { Minecraft.getInstance().getConnection().handleSystemChat(new ClientboundSystemChatPacket(Component.literal(text), false)); }

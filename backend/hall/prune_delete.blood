@@ -54,13 +54,13 @@ priv fn finish_prune(mut db: pg.Conn, rest: discord.Rest, cfg: Config, scope: Mo
         DELETE FROM $ns.prune_previews WHERE guild=$1 AND actor=$2 AND channel=$3 AND ($4=confirm OR $4=cancel)
           AND expires>now() RETURNING plan,confirm=$4
         """,[cfg.room.guild.clone(),scope.user.clone(),scope.channel.clone(),hash(control)])?
-    if result.is_empty() { return "This preview has expired. Run /prune again." }
-    if result[0][1] != "t" { return "Cancelled. Nothing was deleted." }
+    if result.is_empty() { return "That expired, run /prune again" }
+    if result[0][1] != "t" { return "Cancelled, everyone lives" }
     let plan = std.json.decode<PrunePlan>(result[0][0]) ?? fail .Codec("prune plan")
     let report = Progress {}
     let done: Option<()> = try clear_prune(mut db,rest,cfg,scope,plan,mut report)
     let left = plan.ids.len()-report.cleared-report.skipped-report.missing
     let text = "Deleted ${report.cleared} · Skipped ${report.skipped} · Already gone ${report.missing}"
-    if done.is_none() || left > 0 { text.push("\nIt stopped early. $left may still be there. Check your access and run /prune again.") }
+    if done.is_none() || left > 0 { text.push("\nHad to stop early, $left might still be there. Check your access and run /prune again.") }
     text
 }

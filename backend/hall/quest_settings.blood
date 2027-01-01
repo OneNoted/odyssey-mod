@@ -21,8 +21,8 @@ priv fn quest_hub(svc: Service,p: Panel,r: Rates,notice: str = "") -> discord.Re
     }
     choices.push(discord.Choice { value: "outside_raid", label: "Raids outside the guild" })
     choices.push(discord.Choice { value: "mixed_raid", label: "Raids inside or outside the guild" })
-    let guild = r.cards.get("together") ?? return applicant_note("Guild quests aren't set up.")
-    let parts: Vec<discord.Component> = [discord.Component.text("## Quests\n-# Changes start at midnight UTC. Current quests stay as they are.")]
+    let guild = r.cards.get("together") ?? return applicant_note("Guild quests aren't set up")
+    let parts: Vec<discord.Component> = [discord.Component.text("## Quests\n-# Changes kick in at midnight UTC, current quests stay as they are")]
     if !notice.is_empty() { parts.push(discord.Component.text(notice)) }
     for (key,label,detail) in [("daily","Daily","$unit ${r.daily} each\n-# ${std.text.join(active," · ")}"),
         ("weekly","Weekly","$unit ${r.weekly}\n-# ${r.weekly_factor} × the daily goal or ${r.weekly_days} active days"),
@@ -42,7 +42,7 @@ priv fn quest_input(id: str,label: str,value: str,hint: str = "",required: bool 
 
 priv fn quest_modal(p: Panel,r: Rates,key: str) -> discord.Reply {
     let fields: Vec<discord.Component> = []
-    let bad = applicant_note("Choose an activity.")
+    let bad = applicant_note("Pick an activity")
     if key=="daily" {
         fields.push(quest_input("pay","Reward for each quest","${r.daily}"))
         let options: Vec<discord.Choice> = []
@@ -51,25 +51,25 @@ priv fn quest_modal(p: Panel,r: Rates,key: str) -> discord.Reply {
         }
         let count = options.len()
         fields.push(discord.Component.label("Activities",discord.Component.select("active",.Checkboxes(options),"",1,count,[],.Some(true)),
-            "Weekly quests use these too. Players only get what they have done before."))
+            "Weekly quests use these too, and nobody gets something they've never done"))
     } else if key=="weekly" {
         fields.push(quest_input("pay","Reward","${r.weekly}"))
         fields.push(quest_input("factor","Multiply the daily goal by","${r.weekly_factor}","Choose 1 to 100."))
         fields.push(quest_input("days","Or play on this many days","${r.weekly_days}","Choose 1 to 7."))
         let words = r.cards.get("presence") ?? return bad
-        fields.push(quest_input("one","Active days wording",words.one.replace("${r.weekly_days}","{goal}"),"Include {goal} for the number of days."))
+        fields.push(quest_input("one","Active days wording",words.one.replace("${r.weekly_days}","{goal}"),"Put {goal} where the number of days goes"))
     } else if key=="guild" {
         fields.push(quest_input("pay","Reward for each active member","${r.guild}"))
         fields.push(quest_input("goal","Guild raids","${r.guild_goal}"))
-        fields.push(quest_input("one","Wording",(r.cards.get("together") ?? return bad).one,"Include {goal} for the number of raids."))
+        fields.push(quest_input("one","Wording",(r.cards.get("together") ?? return bad).one,"Put {goal} where the number of raids goes"))
     } else {
         let words = r.cards.get(key) ?? return bad
         if key!="chat" && !key.ends_with("_raid") {
-            fields.push(quest_input("goal","Daily goal",if words.goal>0 { "${words.goal}" } else { "" },"Leave empty for the usual amount.",false))
+            fields.push(quest_input("goal","Daily goal",if words.goal>0 { "${words.goal}" } else { "" },"Leave it empty for the usual amount",false))
         }
         fields.push(quest_input("one","Wording for one",words.one))
         if key!="chat" {
-            fields.push(quest_input("many","Wording for several",words.many,"Include {goal}. Leave empty to use the first wording.",false))
+            fields.push(quest_input("many","Wording for several",words.many,"Put {goal} where the number goes, or leave it empty to use the first one",false))
             fields.push(quest_input("note","Note",words.note,"",false))
         }
     }
@@ -81,26 +81,26 @@ priv fn quest_value(fields: Map<str,std.json.Value>,key: str) -> str {
 }
 
 priv fn change_quests(mut r: Rates,key: str,form: str) -> str {
-    let bad = "Check the fields and try again."
+    let bad = "Something in there's off, try again"
     let fields = popup_fields(form) ?? return bad
     let pay = std.num.parse_u64(quest_value(fields,"pay")) ?? 0
     if key is "daily" | "weekly" | "guild" {
-        if pay==0 || pay>1000000 { return "Choose a reward from 1 to 1,000,000." }
+        if pay==0 || pay>1000000 { return "The reward has to be 1 to 1,000,000" }
     }
     if key=="daily" {
         let selected = std.json.decode<Vec<str>>(field(fields.get_view("active") ?? return bad,"values").encode()) ?? return bad
         r.disabled.clear()
         for (kind,_) in activities() { if !selected.contains(kind) { r.disabled.push(kind.clone()) } }
-        if r.disabled.len()==activities().len() { return "Choose at least one activity." }
+        if r.disabled.len()==activities().len() { return "Pick at least one activity" }
         r.daily = pay
         return ""
     }
     let one = quest_value(fields,"one")
-    if !safe_text(one,120) { return "Give the quest a short name." }
+    if !safe_text(one,120) { return "Give it a short name" }
     let goal = quest_value(fields,"goal")
     let target = std.num.parse_u64(goal) ?? 0
     if key=="weekly" || key=="guild" {
-        if !one.contains("{goal}") { return "Include {goal} in the wording." }
+        if !one.contains("{goal}") { return "It needs {goal} where the number goes" }
         if key=="weekly" {
             r.weekly_factor = std.num.parse_u64(quest_value(fields,"factor")) ?? 0
             r.weekly_days = std.num.parse_u64(quest_value(fields,"days")) ?? 0
@@ -116,12 +116,12 @@ priv fn change_quests(mut r: Rates,key: str,form: str) -> str {
         return ""
     }
     if !r.cards.contains(key) { return bad }
-    if !goal.is_empty() && (target==0 || target>1000000000000) { return "The goal needs a whole number above 0." }
+    if !goal.is_empty() && (target==0 || target>1000000000000) { return "The goal has to be a whole number above 0" }
     let many = quest_value(fields,"many")
     let note = quest_value(fields,"note")
     if (!many.is_empty() && !safe_text(many,120)) || (!note.is_empty() && !safe_text(note,120)) { return bad }
     if key!="chat" && !(if many.is_empty() { one.clone() } else { many.clone() }).contains("{goal}") {
-        return "Include {goal} in the wording for several."
+        return "The one for several needs {goal} where the number goes"
     }
     r.cards.insert(key.clone(),QuestText { one, many, note, goal: target })
     ""
@@ -155,5 +155,5 @@ priv fn quest_setting(mut db: pg.Conn,mut svc: Service,p: Panel,i: discord.Inter
     svc.hall.book.revision += 1
     let next = p.clone()
     next.revision += 1
-    quest_hub(svc,next,r,"Saved for the next UTC day.")
+    quest_hub(svc,next,r,"Saved, kicks in at midnight UTC")
 }

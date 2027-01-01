@@ -125,7 +125,7 @@ public final class ReleaseRun {
             policy.start(true);
             game.waitFor(mc -> {
                 Updates.tick();
-                return last.getString().contains("9.8.7 is available.");
+                return last.getString().contains("9.8.7 is out");
             }, 200);
             var current = last.getSiblings().getLast().getStyle();
             shot.accept("update-offer");
@@ -136,7 +136,7 @@ public final class ReleaseRun {
             game.runOnClient(mc -> click(current));
             worker.join(6000);
             game.runOnClient(mc -> Updates.tick());
-            if (worker.isAlive() || downloads.get() != 1 || !last.getString().contains("9.8.7 installs when you quit."))
+            if (worker.isAlive() || downloads.get() != 1 || !last.getString().contains("9.8.7 installs when you quit"))
                 throw new AssertionError("No confirmation");
             shot.accept("update-confirmed");
             System.out.println("[play] good: Off made no requests, stale and current buttons, one signed download after consent, confirmation and zero custom packets");

@@ -16,7 +16,7 @@ priv fn rule_groups(svc: Service, s: std.json.Value, page: str) -> Vec<Applicati
             let fields: Vec<Setting> = [
                 app_field("on","Send reminders",.Switch,literal("${field(rule,"enabled").as_bool() ?? true}")),
                 app_field("ping","Notify",.Choice,literal(who),"",1,app_choices([("voters","Voters"),("managers","Managers"),("inviters","Inviters"),("roles","Specific roles")])),
-                app_field("roles","Specific roles",.Roles,field(ping,"roles"),"Only used for specific roles.",25),
+                app_field("roles","Specific roles",.Roles,field(ping,"roles"),"Only used for specific roles",25),
                 app_field("first","First reminder",.Choice,literal("$first"),"",1,app_choices([("0","Right away"),("1","After 1 hour"),("6","After 6 hours"),("24","After a day")])),
             ]
             if key!="accepted_online" {
@@ -41,15 +41,15 @@ priv fn rule_groups(svc: Service, s: std.json.Value, page: str) -> Vec<Applicati
             approval.push(discord.Choice { value: "current", label: "${pair[0]} of ${pair[1]}" })
         }
         groups.push(ApplicationGroup { id: "rule:$key:${decision_key(op)}", title: "${track.name} · ${decision_name(op)}", fields: [
-            app_field("wait","Wait in hours",.Number,if r.wait is .Some(w) { .from_u64(w[0]/3600) } else { .Null },"Leave blank for no wait.",4294967295),
+            app_field("wait","Wait in hours",.Number,if r.wait is .Some(w) { .from_u64(w[0]/3600) } else { .Null },"Leave blank for no wait",4294967295),
             app_field("votes","Votes needed",.Number,.from_u64(r.min_votes),"",4294967295),
             app_field("approval","Approval",.Choice,literal(ratio),"",1,approval),
-            app_field("up","Fast-track upvotes",.Number,if r.fast_track is .Some(f) { .from_u64(f.min_up) } else { .Null },"Leave blank to turn off fast tracking.",4294967295),
+            app_field("up","Fast-track upvotes",.Number,if r.fast_track is .Some(f) { .from_u64(f.min_up) } else { .Null },"Leave blank to turn off fast tracking",4294967295),
             app_field("down","Maximum downvotes for fast track",.Number,.from_u64(if r.fast_track is .Some(f) { f.max_down } else { 0 }),"",4294967295)] })
     }
     groups.push(ApplicationGroup { id: "emoji:$key", title: "Vote emoji for all tracks", fields: [
-        app_field("up","In favour",.Name,literal(vote_glyph(s,"up")),"A standard emoji, or one from this server like <:name:id>.",64),
-        app_field("down","Against",.Name,literal(vote_glyph(s,"down")),"A standard emoji, or one from this server like <:name:id>.",64)] })
+        app_field("up","In favour",.Name,literal(vote_glyph(s,"up")),"Any normal emoji, or one from here like <:name:id>",64),
+        app_field("down","Against",.Name,literal(vote_glyph(s,"down")),"Any normal emoji, or one from here like <:name:id>",64)] })
     groups
 }
 
@@ -110,7 +110,7 @@ priv fn preview_rule(mut db: pg.Conn, mut svc: Service, p: Panel, actor: str, gr
     let inputs = v.clone()
     inputs.fields.insert("group",[group.id.clone()])
     svc.drafts.insert(actor.clone(),Draft { revision: p.revision, index: p.index, key: key.clone(), inputs, expires: tick()+900000 })
-    let details = "## ${group.title}\nThis change applies to **$count** open application${if count=="1" { "" } else { "s" }}. Staff still make the decision."
+    let details = "## ${group.title}\nThis change applies to **$count** open application${if count=="1" { "" } else { "s" }}, staff still decide"
     for f in group.fields {
         let old = f.initial.get_cloned(0) ?? ""
         let item = one(v,f.key)

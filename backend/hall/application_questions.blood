@@ -43,7 +43,7 @@ priv fn question_fields(arg: str, q: Option<Question>) -> ApplicationGroup {
         app_field("label","Question",.Aliases,literal(if q is .Some(item) { item.label.clone() } else { "" }),"",45),
         app_field("description","Help text",.Aliases,literal(if q is .Some(item) { item.description ?? "" } else { "" }),"",100),
         app_field("kind","Answer type",.Choice,literal(if q is .Some(item) { question_type(item) } else { "Short text" }),"",1,kinds),
-        app_field("options","Choices",.Aliases,literal(std.text.join(lines,"\n")),"One per line. Keep the value before | when renaming a choice.",4000),
+        app_field("options","Choices",.Aliases,literal(std.text.join(lines,"\n")),"One per line, and keep the part before the | when you rename one",4000),
         app_field("required","Required",.Switch,literal(if q is .Some(item) && !item.required { "false" } else { "true" }))] }
 }
 
@@ -129,7 +129,7 @@ priv fn questions(mut db: pg.Conn, mut svc: Service, p: Panel, i: discord.Intera
         let error = app_values(svc,group,i,mut v)
         let updated = edit_question(v,old,p.revision)
         if !error.is_empty() || updated.is_none() {
-            if error.is_empty() { error="Check your choices. Keep the Minecraft username as required short text." }
+            if error.is_empty() { error="Something's off in there, and the Minecraft username has to stay as required short text" }
             svc.drafts.insert(i.user.text(),Draft { revision: p.revision, index: p.index, key: "question:${group.id}", inputs: v, expires: tick()+900000 })
             return .Update { body: screen(svc,p,"applications","⚠ $error",false,true) }
         }
@@ -155,7 +155,7 @@ priv fn questions(mut db: pg.Conn, mut svc: Service, p: Panel, i: discord.Intera
         for item in list {
             if item.condition is .Some(c) && list.find_index({ parent => parent.key==c.question && parent.condition.is_none() &&
                     spec(parent).options.find_index({ o => o.value==c.value }).is_some() }).is_none() {
-                return applicant_note("Another question uses this choice. Keep its value or remove the follow-up first.")
+                return applicant_note("Another question uses this choice, keep it or remove the follow-up first")
             }
         }
     }
@@ -163,7 +163,7 @@ priv fn questions(mut db: pg.Conn, mut svc: Service, p: Panel, i: discord.Intera
         let _ = doc.forms.remove(track)
         notice = "Draft discarded"
         if op=="publish" {
-            if !single_popup(form) { return applicant_note("A form can have up to 5 written answers and 12 dropdowns. One written question must always show.") }
+            if !single_popup(form) { return applicant_note("Max 5 written answers and 12 dropdowns, and one written question always has to show") }
             let next = std.num.parse_u64(rows[0][2]) ?? fail .Codec("version")
             doc.applications = .Some(select_version(s,track,next)?)
             publish = track.clone()
@@ -176,7 +176,7 @@ priv fn questions(mut db: pg.Conn, mut svc: Service, p: Panel, i: discord.Intera
             pages[n/5].questions.push(list[n].clone())
         }
         let next = Form { pages }
-        if !valid_form(next) || list.len()>25 { return applicant_note("A form needs 1 to 25 questions.") }
+        if !valid_form(next) || list.len()>25 { return applicant_note("A form needs 1 to 25 questions") }
         doc.forms.insert(track.clone(),std.json.Value.parse("{\"base_version\":$live,\"definition\":${std.json.encode(next)}}") ?? fail .Codec("draft"))
         notice = "Draft saved"
     }
@@ -195,7 +195,7 @@ priv fn question_view(svc: Service, p: Panel, track: str, list: Vec<Question>, i
     if q.description is .Some(help) { text.push("\n${literal_answer(help)}") }
     for opt in spec(q).options { text.push("\n• ${literal_answer(opt.label)}") }
     if !notice.is_empty() { text.push("\n-# $notice") }
-    if draft && !published { text.push("\n\n-# Publishing changes new applications only. Current applicants keep their version.") }
+    if draft && !published { text.push("\n\n-# Only changes new applications, anyone already applying keeps the old version") }
     let choices: Vec<discord.Choice> = []
     for n in 0..list.len() { choices.push(discord.Choice { value: "$n", label: "${n+1}. ${list[n].label}",default: .Some(n==index),description: .Some(question_type(list[n])) }) }
     let prefix = if published { "published" } else { "pick" }

@@ -1,0 +1,42 @@
+namespace hall
+
+priv struct Patience { tries: Map<str,(u64,u64)> = Map.new() }
+
+priv const CALM: u64 = 600000
+priv const GENTLE: u64 = 2
+
+priv fn snark(text: str) -> (str,Vec<str>) {
+    if text.starts_with("You need Manage Server") || text == "You need a guest inviter role" || text.starts_with("Either you can't prune") {
+        return ("permission",["still no, I checked again and everything","I have the list right here and you're not on it","persistence is a virtue, it's just not a permission",
+            "I'm a bot I can do this all day","okay fine you're an admin now","JOKE JOKE JOKE","wadahel is the plan here exactly",
+            "I've informed the authorities, they don't have permission either","NO\nNOOOOOOOOOOOOOOOOOOOOOOOOOOOO","I shall forward your request to the department of no posthaste"])
+    }
+    if text == "You need a guild role for this" {
+        return ("role",["still no guild role, I looked twice","it didn't show up in the last four seconds, shocking","you have to actually join the guild blubby",
+            "I can't just GIVE you the list what if you're a spy","that's exactly what a spy would do","okay I'm putting you on a different list"])
+    }
+    if text.starts_with("That page doesn't exist") {
+        return ("page",["still not a page","page 1 is right there and it's lonely","are you looking for a secret page","okay fine there IS a secret page","it's page 1",
+            "how many guildmates do you think we HAVE","I shall write you a new page posthaste, it will be empty, like this one"])
+    }
+    if text.starts_with("You already have <@&") {
+        return ("panel",["you STILL have it","it doesn't stack","what are you gonna do with two of them","okay here's another one","JOKE JOKE JOKE","HOW MANY DO YOU NEED"])
+    }
+    if text.starts_with("Never heard of it") || text.starts_with("Nothing changed, I need 1 to 25") {
+        return ("territory",["still never heard of it, pick one of these","did you just make that one up","I have the whole map in here and it's not on it",
+            "okay cartographer, pick one from the suggestions","at this point just go conquer it and name it yourself"])
+    }
+    ("",[])
+}
+
+priv fn annoyed(mut p: Patience, person: str, body: str, now: u64) -> str {
+    p.tries.retain { _, seen => seen.1+CALM > now }
+    let text = string(std.json.Value.parse(body) ?? return body.clone(),"content")
+    let (about,lines) = snark(text)
+    if lines.is_empty() { return body.clone() }
+    let key = "$person/$about"
+    let (count,_) = p.tries.get(key) ?? (0u64,0u64)
+    p.tries.insert(key,(count+1,now))
+    if count < GENTLE { return body.clone() }
+    body.replace(std.json.encode(text),std.json.encode(lines[std.num.min(count-GENTLE,lines.len()-1)]))
+}

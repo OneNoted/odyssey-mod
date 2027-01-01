@@ -14,7 +14,7 @@ priv fn manager_dialog(mut db: pg.Conn, a: GuildApplication, actor: str, cycle: 
     let title = match op {
         "reject" => "Reject application", "override" => "Decide anyway", "joined" => "Mark joined",
         "reopen" => "Reopen application", "close" => "Close unclaimed invite",
-        _ => return applicant_note("Open the latest review card."),
+        _ => return applicant_note("Open the latest review card"),
     }
     let fields: Vec<discord.Component> = []
     let decline = op == "reject"
@@ -31,7 +31,7 @@ priv fn manager_dialog(mut db: pg.Conn, a: GuildApplication, actor: str, cycle: 
     fields.push(discord.Component.label(if required { "Reason" } else { "Note" },
         discord.Component.input("note",.Paragraph,required,input.note,"",if required { 1 } else { 0 },500)))
     if decline { fields.push(discord.Component.label("Tell the applicant why",discord.Component.checkbox("share",input.share))) }
-    .Modal { custom_id: review_id(a,op), title, components: discord.components(fields) ?? return applicant_note("Reopen the review card.") }
+    .Modal { custom_id: review_id(a,op), title, components: discord.components(fields) ?? return applicant_note("Reopen the review card") }
 }
 
 priv fn save_review_input(mut db: pg.Conn, a: GuildApplication, i: discord.Interaction, cycle: str, op: str) -> Option<ReviewInput>
@@ -60,18 +60,18 @@ priv fn save_review_input(mut db: pg.Conn, a: GuildApplication, i: discord.Inter
 priv fn retry_review(i: discord.Interaction, text: str) -> discord.Reply {
     if i.kind != 5 { return applicant_note(text) }
     let id = i.custom_id.replace("odyssey_review:","odyssey_review:retry-")
-    applicant_reply(application_card([discord.Component.text("$text Your note is saved."),
+    applicant_reply(application_card([discord.Component.text("$text, your note is saved"),
         discord.Component.row([discord.Component.button(id,"Try again",1,false)])],0xf0ac2f))
 }
 
 priv fn role_list(ids: Vec<str>) -> str {
     let names = ids.map { id => "<@&$id>" }
-    if names.is_empty() { "Set a role in /settings" } else { std.text.join(names," ") }
+    if names.is_empty() { "Nobody's set one in /settings yet" } else { std.text.join(names," ") }
 }
 
 priv fn review_help(a: GuildApplication, settings: std.json.Value, roles: ReviewRoles, options: Vec<str>) -> discord.Reply {
     let text = "## Reviewing ${a.route.name}\n**Vote**  ${role_list(roles.voters)}\n**Decide**  ${role_list(roles.managers)}\n**Invite**  ${role_list(roles.inviters)}"
-    text.push("\n\nTap your vote again to take it back. Managers make the final decision.")
+    text.push("\n\nTap your vote again to take it back, managers decide in the end")
     for op in options {
         let rule = decision_rule(settings,a,op) ?? continue
         let needs: Vec<str> = []

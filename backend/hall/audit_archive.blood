@@ -116,5 +116,5 @@ priv fn finish_archive(mut db: pg.Conn, log: AuditLog, mut e: AuditFact) needs {
             e.image = "attachment://$name"
         }
     }
-    if saved.len() < e.files.len() { fact_field(mut e,"Saved files","${saved.len()} of ${e.files.len()}. Other files are listed by name only.") }
+    if saved.len() < e.files.len() { fact_field(mut e,"Saved files","${saved.len()} of ${e.files.len()}, the rest are just listed by name") }
 }

@@ -69,8 +69,8 @@ final class ReportTest implements ReportView.Desk {
     void aRefusalKeepsTheWordsAndASecondTryWorks() throws Exception {
         open("The map is black");
         stage.press("Send");
-        answer.accept("The report wasn't sent. Try again.");
-        assertTrue(look().containsAll(List.of("The map is black", "The report wasn't sent. Try again.")));
+        answer.accept("That didn't send, try again");
+        assertTrue(look().containsAll(List.of("The map is black", "That didn't send, try again")));
         stage.press("Send");
         answer.accept(null);
         assertTrue(look().contains("Report sent") && !look().contains("The map is black"));

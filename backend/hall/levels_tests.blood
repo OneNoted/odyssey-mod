@@ -186,7 +186,7 @@ test "A manager can preview and undo one history award or one event without touc
         let form = std.json.Value.parse(press(mut db,mut svc,signed(svc,"lookup"))?)?
         let find = string(form,"custom_id")
         assert press(mut db,mut svc,find,[],popup_text([("id","h5")]))?.contains("No matching awards")
-        assert press(mut db,mut svc,find,[],popup_text([("id","1")]))?.contains("history ID")
+        assert press(mut db,mut svc,find,[],popup_text([("id","1")]))?.contains("h82 for history")
         let card = press(mut db,mut svc,find,[],popup_text([("id","h3")]))?
         assert card.contains("One cave") && card.contains("Wallet total to reverse**  20")
         let event = press(mut db,mut svc,signed(svc,"payout"),["e9"])?
@@ -195,9 +195,9 @@ test "A manager can preview and undo one history award or one event without touc
         assert event.contains(reverse) && scalar(mut db,"SELECT count(*) FROM ledger")?=="5"
         let _ = db.simple_query("INSERT INTO ledger(guild,person,day,key,kind,reason,version,coins) VALUES('60','13',current_date,'event/9','event','Raid night',1,25)")?
         assert press(mut db,mut svc,reverse,[],"","1","0")?.contains("Manage Server")
-        assert press(mut db,mut svc,reverse)?.contains("Reversed 2")
-        assert press(mut db,mut svc,reverse)?.contains("Reversed 0")
-        assert press(mut db,mut svc,signed(svc,"reverse","h3","1",3))?.contains("Reversed 1")
+        assert press(mut db,mut svc,reverse)?.contains("Took back 2")
+        assert press(mut db,mut svc,reverse)?.contains("Took back 0")
+        assert press(mut db,mut svc,signed(svc,"reverse","h3","1",3))?.contains("Took back 1")
         assert rows(mut db,"SELECT reverses,coins,actor FROM ledger WHERE reverses IS NOT NULL ORDER BY reverses")?==
             [["1","-40","1"],["2","-25","1"],["3","-20","1"]]
         assert scalar(mut db,"SELECT item FROM owned")?=="name-dawn"

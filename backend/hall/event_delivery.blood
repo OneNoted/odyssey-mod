@@ -42,8 +42,8 @@ priv layer EventQueue(ns: str, guild: str, accent: u32): BotQueue needs { std.sy
             let mode = if field(info,"individual").as_bool() ?? false { "Each" } else { "Together" }
             body.push("\n**$mode**  ${number(info,"goal")} · ${activity_name(string(info,"kind"))}")
         }
-        if string(info,"kind")=="joined" { body.push("\nEveryone who joins earns the reward at the end.") }
-        else if field(info,"must_join").as_bool() ?? false { body.push("\nJoin before you start.") }
+        if string(info,"kind")=="joined" { body.push("\nEveryone who joins gets the reward at the end") }
+        else if field(info,"must_join").as_bool() ?? false { body.push("\nJoin before you start") }
         if invite {
             body.push("\n${string(plan,"detail")}")
             if number(info,"pay")>0 {

@@ -23,7 +23,7 @@ priv fn move_notices(mut db: pg.Conn, rest: discord.Rest, ns: str, alarm: AuditA
         SELECT id,old_owner,name FROM $ns.account_moves WHERE retry<=now() AND moved>now()-interval '15 minutes' ORDER BY id LIMIT 4
         """)?
     for row in moves {
-        let body = content("Someone signed in to Wynncraft as ${row[2]} and linked it to another Discord account. It's no longer linked to yours.")
+        let body = content("Someone signed in to Wynncraft as ${row[2]} and linked it to another Discord account, so it's not linked to yours anymore")
         let sent = direct_message(rest,row[1],"move${row[0]}",body)
         let _ = rows(mut db,"""
             UPDATE $ns.account_moves SET attempts=attempts+1,retry=CASE WHEN NOT $2::boolean AND attempts<3

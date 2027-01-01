@@ -97,7 +97,7 @@ priv fn interaction(mut db: pg.Conn, mut svc: Service, i: discord.Interaction, r
     } else if i.kind == 3 {
         if i.custom_id.starts_with(svc.config.wire.item_prefix) { return item_reply(mut db,svc,i,raw)? }
         if i.custom_id.starts_with("odyssey_unlink:") {
-            return .Some(ResponseJob { interaction: i.clone(), body: content("That confirmation expired. Run /unlink again.") })
+            return .Some(ResponseJob { interaction: i.clone(), body: content("That expired, run /unlink again") })
         }
         let cid = private_controls(svc.config,i.user.text()) ?? return .None
         let .Some((1,kind,value)) = cid.open(i.custom_id) else { return .None }

@@ -119,7 +119,7 @@ priv fn audit_payload(e: AuditFact, guild: str) -> AuditPayload {
     }
     let result = AuditPayload { card, archived_files: e.files.clone() }
     if !transcript.is_empty() {
-        result.card.fields.push(AuditField { name: "Full record", value: "See the attached transcript." })
+        result.card.fields.push(AuditField { name: "Full record", value: "It's all in the attached file" })
         result.text_file = .Some(AuditText { filename: "transcript.txt", content: audit_clip(transcript,8388608) })
     }
     result

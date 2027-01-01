@@ -41,7 +41,7 @@ test "old application buttons open the shared hub, with manager checks, original
         let saved = press(mut db,mut svc,id,[],data,"1","8")?
         assert saved.contains("Undo") && saved.contains("<@&45>")
         assert scalar(mut db,"SELECT document#>>'{staff_roles,voters,0}' FROM application_settings")? == "45"
-        assert press(mut db,mut svc,id,[],data,"1","8")?.contains("settings changed since")
+        assert press(mut db,mut svc,id,[],data,"1","8")?.contains("while you had them open")
         let history = signed(svc,"view","history")
         assert press(mut db,mut svc,history)?.contains("Staff roles updated")
         let undo = signed(svc,"undo")
@@ -80,7 +80,7 @@ test "only admins or role managers above the changed grants can assign, revoke o
     provide { crypto.Unaudited, std.sys.Host, tls.Disabled } {
         let (db, svc) = test_database(application_admin)?
         defer { db.close() }
-        let deny = "You can only pick roles below your own."
+        let deny = "You can only pick roles below your own"
         let form = r#"[{"component":{"custom_id":"add","values":["42"]}},{"component":{"custom_id":"remove","values":[]}}]"#
         let high = form.replace("42","45")
         let i = apply_click("settings",31,[],form,"1")?
