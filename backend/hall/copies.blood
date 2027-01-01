@@ -108,7 +108,7 @@ priv fn copy_next(mut db: pg.Conn, rest: discord.Rest, ns: str, guild: str, sour
                 if files.find_index({ f => f.name == name }).is_none() { body = body.replace("attachment://$name",links.get(name) ?? "") }
             }
             let job = BotJob { key: id.clone(), channel: to.clone(), nonce: "c$id", attempt: tries+1, since_ms: 0, once: true }
-            let result = bot_write(rest,job,body,files,pause)
+            let result = if files.len() < links.len() && tries < 3 { BotResult.Retry(pause) } else { bot_write(rest,job,body,files,pause) }
             if result is .Rejected && (!files.is_empty() || body != plain) {
                 for name in links.keys() { plain = plain.replace("attachment://$name",links.get(name) ?? "") }
                 result = bot_write(rest,job,plain,[],pause)
@@ -126,4 +126,26 @@ priv fn copy_next(mut db: pg.Conn, rest: discord.Rest, ns: str, guild: str, sour
     let _ = rows(mut db,"UPDATE $ns.copies SET sent=nullif($3,''),tries=tries+1,due=now()+make_interval(secs=>$4::int) WHERE source=$1 AND message=$2",
         [source.clone(),id,sent,"$delay"])?
     .Some(1000)
+}
+
+priv fn copy_worker(bus: Bus, rest: discord.Rest, cfg: Config, connection: pg.Config)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Stdio, tls.Tls, crypto.Crypto } {
+    let jobs: Vec<(str,str,str)> = []
+    if owns(cfg,.Audit) && !cfg.audit_copy.is_empty() { jobs.push(("audit",cfg.audit_channel.clone(),cfg.audit_copy.clone())) }
+    if owns(cfg,.Territory) && !cfg.territory_copy.is_empty() { jobs.push(("territory",cfg.territory_channel.clone(),cfg.territory_copy.clone())) }
+    if jobs.is_empty() { return }
+    provide { http.DnsLookup, http.ClientFetch(worker_http(bus.lab)), discord.Online } {
+        while !bus.stop.load(.Acquire) {
+            let _ = bus.copies.wake.recv() ?? return
+            let db = pg.connect(connection) ?? { log("copies_db_failed",0); arm_audit(bus.copies,tick()+5000); continue }
+            defer { db.close() }
+            for (source,from,to) in jobs {
+                match try copy_next(mut db,rest,settings_space(cfg),cfg.room.guild,source,from,to) {
+                    .Ok(.Some(wait)) => arm_audit(bus.copies,tick()+std.num.max(wait,1000u64)),
+                    .Ok(.None) => {},
+                    .Err(_) => { log("copies_failed",0); arm_audit(bus.copies,tick()+5000) },
+                }
+            }
+        }
+    }
 }
