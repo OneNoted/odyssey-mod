@@ -36,6 +36,7 @@ public final class Screens {
             open(stage, () -> new SettingsView(() -> {}));
             stage.ui.type("o");
         });
+        PAGES.put("report", stage -> open(stage, () -> new odyssey.report.ReportView(Errands.desk(true), "The map stays black")));
         PAGES.put("lookup", stage -> open(stage, () -> new LookupView("")));
         PAGES.put("lookup item", stage -> open(stage, () -> new LookupView("mythic bow")));
         PAGES.put("lookup long name", stage -> open(stage, () -> new LookupView("seventeen")));

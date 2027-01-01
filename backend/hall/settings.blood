@@ -33,6 +33,7 @@ priv fn catalog() -> Vec<Setting> {
         Setting { key: "applications", topic: "applications", kind: .Applications, label: "Applications", help: "Tracks, channels and review settings" },
         Setting { key: "bridge", placeholder: "Pick a channel", topic: "channels", kind: .Channel, label: "Guild chat", help: "Players and Discord talk here. Joins and rank changes too." },
         Setting { key: "eco", placeholder: "Pick a channel", topic: "channels", kind: .Channel, label: "Guild log", help: "Bank, rewards, alliances and territory changes." },
+        Setting { key: "reports", placeholder: "Pick a staff channel", topic: "channels", kind: .Channel, min: 0, label: "Bug reports", help: "Reports from the game with their logs. Keep it staff only." },
         Setting { key: "speakers", placeholder: "Pick speaker roles", topic: "roles", kind: .Roles, max: 25, label: "Bridge speakers", help: "Members with one of these roles can send chat to the game." },
         Setting { key: "ranks", placeholder: "Pick rank roles", topic: "roles", kind: .Roles, max: 10, label: "Rank roles", help: "Unlock /link and /online. The highest coloured rank sets the badge." },
         Setting { key: "hosts", placeholder: "Pick inviter roles", topic: "guests", kind: .Roles, min: 0, max: 10, label: "Who can invite", help: "These roles can issue, extend and end passes. Guests can use /link without a rank." },

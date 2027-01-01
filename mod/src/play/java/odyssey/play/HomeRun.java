@@ -74,9 +74,29 @@ public final class HomeRun extends Script {
         shut();
     }
 
+    private void report() {
+        check("a crash is offered once, in chat", () -> LocalChat.contains("The game crashed last time."));
+        game.runOnClient(mc -> LocalChat.said("our private plan"));
+        slash(" report The map is black");
+        game.waitTicks(20);
+        still("report");
+        press("Send");
+        game.waitFor(mc -> told().contains("Report sent"), 200);
+        String got = tell("/report");
+        check("the report has the words, the log and the crash", () -> got.contains("The map is black") && got.contains("Loading Minecraft") && got.contains("made up crash"));
+        check("chat and the folder's name stay here", () -> !got.contains("our private plan") && !got.contains(System.getProperty("user.home")));
+        press("Done");
+        check("Done goes back to the game", () -> Client.shown() == null);
+    }
+
     void play() {
+        try {
+            var folder = java.nio.file.Files.createDirectories(net.fabricmc.loader.api.FabricLoader.getInstance().getGameDir().resolve("crash-reports"));
+            java.nio.file.Files.writeString(folder.resolve("crash-test-client.txt"), "made up crash");
+        } catch (java.io.IOException failed) { throw new AssertionError(failed); }
         wynncraft();
         join();
+        report();
         for (int size : new int[] {1, 12, 150}) {
             crowd(size);
             open("home");

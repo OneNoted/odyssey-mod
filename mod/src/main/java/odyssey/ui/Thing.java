@@ -53,6 +53,7 @@ public enum Thing {
     EVERYTHING(".####..####.|#rrrs##mnno#|#rrrs##nnno#|#rrrs##nnno#|#ssss##oooo#|.####..####.|.####..####.|#tuuv##ABBC#|#uuuv##BBBC#|#uuuv##BBBC#|#vvvv##CCCC#|.####..####.", Icon.GRID),
     HERB("........##..|......##tt#.|....##ttuuu#|...#ttuuuuv#|..#tuuuutuv#|.#tuuuutuuv#|.#tuuutuuv#.|.#uuutuuvv#.|.#uutuuvv#..|.#vtuvv##...|#vv####.....|.##.........", Icon.LEAF),
     BOOK(".#########.|#GEFFFFFFG#|#GFFFFFFFG#|#GFFFmnFFG#|#GFFFnoFFG#|#GFFFFFFFG#|#GFFFFFFFG#|#GGGGGGGGG#|#GiiiiiikG#|#GGGGGGGGG#|.#########.", Icon.BOOK),
+    BUG("..##....##..|.#g#....#g#.|..#g####g#..|...#ffgg#...|.##rrrsss##.|#g#rr##ss#g#|.##r#rs#s##.|#g#rr##ss#g#|.##r#rs#s##.|#g#rrrsss#g#|.#.#rrss#.#.|....####....", Icon.FLAME),
     ARROW_EAST(ARROW, 1, Icon.TO_EAST),
     ARROW_SOUTHEAST(ARROW_NORTHEAST, 1, Icon.TO_SOUTH_EAST),
     ARROW_SOUTH(ARROW, 2, Icon.TO_SOUTH),

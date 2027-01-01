@@ -89,6 +89,18 @@ public final class Bridge implements AutoCloseable {
         });
     }
 
+    public boolean signed() { return server.signed() && active && !closed; }
+
+    public void report(java.util.Map<String, String> about, java.util.concurrent.Callable<java.util.Map<String, byte[]>> files, Consumer<String> done) {
+        Thread.startVirtualThread(() -> {
+            String code;
+            try { code = server.report(about, files.call()); }
+            catch (Exception failed) { code = "failed"; }
+            String result = code;
+            replies.add(() -> done.accept(result));
+        });
+    }
+
     public boolean connected() { return connected && active && !closed; }
     public boolean online() { return online && active && !closed; }
     public Model.Relay grant() { return online() ? out.grant() : null; }

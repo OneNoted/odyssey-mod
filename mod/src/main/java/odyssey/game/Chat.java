@@ -279,6 +279,10 @@ public final class Chat {
 
     public static boolean link(Style style) {
         if (style == null) return false;
+        if (style.getClickEvent() == Reports.OPEN) {
+            Reports.open("");
+            return true;
+        }
         if (style.getClickEvent() != LINK) return Updates.click(style.getClickEvent());
         discord(Client.shown());
         return true;
@@ -297,6 +301,7 @@ public final class Chat {
             delivery.drafts().forEach(ChatBar::refused);
             Note.TROUBLE.say("Couldn’t confirm delivery. Your text is saved.");
         }
+        if (frame instanceof Model.Access) Reports.offer();
         if (frame instanceof Model.Access access && Lines.discord(access) != null) Note.LINK.say("Run /link in Discord.", "Open Discord", LINK);
         if (frame instanceof Wire.Ack ack && !ack.ok() && !Home.answered(ack)) {
             String message = Lines.refusal(request, ack.reason());

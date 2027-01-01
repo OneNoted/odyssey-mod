@@ -64,6 +64,10 @@ priv fn validate_field(s: Setting, v: Values, doc: Document, d: Directory, guild
                 if !error.is_empty() { return error }
             },
             .Channel => {
+                if s.key == "reports" {
+                    if value == one(doc.root,"bridge") || value == one(doc.root,"eco") { return "Logs don’t belong in guild chat. Pick another channel." }
+                    return channel_problem(d,guild,value,true)
+                }
                 if one(doc.root,"bridge") == one(doc.root,"eco") { return "Choose different channels for guild chat and the guild log." }
                 return channel_problem(d,guild,value)
             },

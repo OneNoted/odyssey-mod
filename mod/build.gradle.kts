@@ -144,7 +144,7 @@ dependencies {
     testRuntimeOnly("org.junit.platform:junit-platform-launcher")
 }
 
-sourceSets.main { java.include("odyssey/ui/**", "odyssey/settings/**", "odyssey/lookup/**", "odyssey/home/**", "odyssey/hud/**", "odyssey/level/**", "odyssey/map/**", "odyssey/net/**", "odyssey/chat/**", "odyssey/shop/**", "odyssey/sidebar/**", "odyssey/Brand.java")
+sourceSets.main { java.include("odyssey/ui/**", "odyssey/settings/**", "odyssey/lookup/**", "odyssey/home/**", "odyssey/hud/**", "odyssey/level/**", "odyssey/map/**", "odyssey/net/**", "odyssey/chat/**", "odyssey/shop/**", "odyssey/report/**", "odyssey/sidebar/**", "odyssey/Brand.java")
     java.srcDir(testBrand.flatMap { it.sources }) }
 sourceSets.main { resources.setSrcDirs(listOf("src/main/resources")) }
 preview.compileClasspath += sourceSets.main.get().output + sourceSets.main.get().compileClasspath

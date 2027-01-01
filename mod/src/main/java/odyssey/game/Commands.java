@@ -41,6 +41,8 @@ final class Commands {
                             .executes(context -> Chat.reply(getString(context, "id"), getString(context, "text"))))))
                 .then(tab("home", "Home")).then(tab("level", "Level")).then(tab("shop", "Shop"))
                 .then(LiteralArgumentBuilder.<FabricClientCommandSource>literal("settings").executes(context -> open())).then(set).then(hud())
+                .then(LiteralArgumentBuilder.<FabricClientCommandSource>literal("report").executes(context -> report(""))
+                    .then(RequiredArgumentBuilder.<FabricClientCommandSource, String>argument("what", greedyString()).executes(context -> report(getString(context, "what")))))
                 .then(LiteralArgumentBuilder.<FabricClientCommandSource>literal("map").executes(context -> map()))
                 .then(LiteralArgumentBuilder.<FabricClientCommandSource>literal("find").requires(source -> Settings.LOOKUP.get()).executes(context -> find(""))
                     .then(RequiredArgumentBuilder.<FabricClientCommandSource, String>argument("what", greedyString()).executes(context -> find(getString(context, "what"))))));
@@ -49,6 +51,11 @@ final class Commands {
 
     private static LiteralArgumentBuilder<FabricClientCommandSource> tab(String word, String name) {
         return LiteralArgumentBuilder.<FabricClientCommandSource>literal(word).executes(context -> show(name));
+    }
+
+    private static int report(String text) {
+        Reports.open(text);
+        return 1;
     }
 
     private static int first() {
@@ -74,7 +81,7 @@ final class Commands {
         return tabs;
     }
 
-    static Ui.View settings() { return new SettingsView(Sounds::ping, Overhead::arrange, ""); }
+    static Ui.View settings() { return new SettingsView(Sounds::ping, Overhead::arrange, () -> Reports.open(""), ""); }
 
     static void explain(Screen back, String item, boolean uses) {
         int id = Library.find(item);

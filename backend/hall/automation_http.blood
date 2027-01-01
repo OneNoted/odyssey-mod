@@ -1,7 +1,7 @@
 namespace hall
 
 priv struct AutomationRequest {
-    metrics: Option<Scrape> = .None,
+    metrics: Option<Scrape> = .None, report: Option<BugReport> = .None,
     number: u64, deadline: u64, token: std.Redacted<str>, destination: str = "", key: str = "",
     post: bool = false, dry: bool = false, mime: str = "", body: Vec<u8> = [],
 }
@@ -71,6 +71,10 @@ priv fn automation_worker(bus: Bus, rest: discord.Rest, cfg: Config, connection:
         while !bus.stop.load(.Acquire) {
             let job = bus.automation.recv() ?? return
             if job.deadline <= tick() { continue }
+            if job.report is .Some(report) {
+                report_back(bus,.Automation { number: job.number, result: post_report(rest,report) ?? api_error(503) })
+                continue
+            }
             let result = api_error(401)
             if cfg.automation is .Some(api) && authenticate(mut keys,api,job.token.expose(),cfg.origin) is .Some(caller) {
                 if limited(mut limits,caller.id,tick(),30,60000) { result = api_error(429) }

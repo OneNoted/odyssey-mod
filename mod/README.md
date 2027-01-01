@@ -22,6 +22,7 @@ A Fabric mod for Minecraft 26.4 and 1.21.11: one source tree, two jars. It needs
 | `src/main/java/odyssey/sidebar` | The items beside every inventory and chest: the grid at the wall, bookmarks and the view. No Minecraft here either |
 | `src/main/java/odyssey/net` | Session proof, v3 socket, ordered requests, snapshots, HTTPS lists and signed updates |
 | `src/main/java/odyssey/chat` | Guild packet shapes, replies, role shortcuts, item cards, picture cache and the channel overlay |
+| `src/main/java/odyssey/report` | Bug reports: the page, and finding and cleaning the log and the last crash |
 | `src/main/java/odyssey/home`, `src/main/java/odyssey/shop` | Who is online and where, a picture from chat, and the looks. Neither knows anything about Minecraft |
 | `src/main/java/odyssey/game` | Everything that uses names both versions share |
 | `src/mc26`, `src/mc1_21_11` | What differs: buffers, passes, the screen class and our hooks |

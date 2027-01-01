@@ -125,6 +125,7 @@ Examples are under `https` in frames.json.
 | `GET /api/v3/emoji` | The Discord server's emoji, for completion and for typing `:name:` |
 | `GET /api/v1/guilds/pings` | Role shortcuts, unchanged from [pings.md](../pings.md). Members only |
 | `PUT /api/v3/images/<id>` | An item picture as PNG, at most 512 × 512 and 64 KiB, only after an `ack` with `image` |
+| `POST /api/v3/reports` | A bug report as `multipart/form-data`: first `payload_json` with `text` (1,500 characters), `name`, `mod`, `minecraft`, `system` and `mods`, then up to four files as `files[0]`, `files[1]` and so on, 8 MiB together. Any valid session can send one, also without a link. Hall answers 201 once Discord has it, 503 `reports_off` without a channel for reports and 429 after five in an hour. The mod removes chat, folder names and tokens first |
 
 While the map is open, fetch `/api/v3/territories` every 10 seconds. Send the previous `ETag` in `If-None-Match`. A 304 keeps the list. A 404 means the feature is off. A 503 means Hall has no fresh scan. Use neutral outlines when no current list is available.
 

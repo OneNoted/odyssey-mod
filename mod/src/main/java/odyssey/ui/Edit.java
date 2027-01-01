@@ -11,11 +11,22 @@ public final class Edit {
     private final Consumer<String> changed;
     private String text = "", draft = "";
     private int caret, anchor, draftCaret;
+    private boolean lines;
+    private int[] rows = {0};
     private Function<String, List<Span>> known = text -> List.of();
 
     public Edit(int limit, Consumer<String> changed) {
         this.limit = limit;
         this.changed = changed;
+    }
+
+    public Edit lines() { lines = true; return this; }
+    void rows(int[] starts) { rows = starts; }
+
+    int row(int at) {
+        int row = 0;
+        while (row + 1 < rows.length && rows[row + 1] <= at) row++;
+        return row;
     }
 
     public Edit known(Function<String, List<Span>> known) { this.known = known; return this; }
@@ -40,7 +51,7 @@ public final class Edit {
 
     void insert(String typed) {
         draft = "";
-        String clean = typed.codePoints().filter(c -> c >= ' ' && c != 127 && c != 167).collect(StringBuilder::new, StringBuilder::appendCodePoint, StringBuilder::append).toString();
+        String clean = typed.replace("\r\n", "\n").replace('\t', ' ').codePoints().filter(c -> c >= ' ' && c != 127 && c != 167 || lines && c == '\n').collect(StringBuilder::new, StringBuilder::appendCodePoint, StringBuilder::append).toString();
         int room = limit - text.length() + to() - from();
         if (clean.length() > room) clean = clean.substring(0, room > 0 && Character.isHighSurrogate(clean.charAt(room - 1)) ? room - 1 : Math.max(0, room));
         String next = text.substring(0, from()) + clean + text.substring(to());
@@ -53,8 +64,17 @@ public final class Edit {
         switch (key) {
             case LEFT -> move(!shift && caret != anchor ? from() : step(-1, word), shift);
             case RIGHT -> move(!shift && caret != anchor ? to() : step(1, word), shift);
-            case HOME -> move(0, shift);
-            case END -> move(text.length(), shift);
+            case HOME -> move(rows[row(caret)], shift);
+            case END -> move(end(row(caret)), shift);
+            case ENTER -> {
+                if (!lines) return false;
+                insert("\n");
+            }
+            case UP, DOWN -> {
+                if (!lines) return false;
+                int row = row(caret), next = row + (key == Key.UP ? -1 : 1);
+                move(next < 0 ? 0 : next >= rows.length ? text.length() : Math.min(rows[next] + caret - rows[row], end(next)), shift);
+            }
             case ALL -> {
                 anchor = 0;
                 caret = text.length();
@@ -75,6 +95,8 @@ public final class Edit {
         }
         return true;
     }
+
+    private int end(int row) { return row + 1 < rows.length ? rows[row + 1] - 1 : text.length(); }
 
     private void move(int to, boolean select) {
         caret = to;

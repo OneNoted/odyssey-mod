@@ -27,14 +27,14 @@ final class UiTest {
     void tabVisitsEveryControlOnceInReadingOrderAndComesBack() {
         Stage stage = stage(true);
         List<String> visited = new ArrayList<>();
-        for (int i = 0; i < 16; i++) {
+        for (int i = 0; i < 17; i++) {
             stage.keys(Key.TAB);
             visited.add(stage.ui.spoken()[0]);
         }
-        assertEquals(List.of("Settings, selected", "Search", "Chat", "Pings, open", "My name, on", "Roles, on", "Play", "Sound, Two bells", "Volume, 60%", "Quiet hours, off", "HUD", "World", "Items", "Looks", "Updates", "Settings, selected"), visited);
+        assertEquals(List.of("Settings, selected", "Search", "Report a bug", "Chat", "Pings, open", "My name, on", "Roles, on", "Play", "Sound, Two bells", "Volume, 60%", "Quiet hours, off", "HUD", "World", "Items", "Looks", "Updates", "Settings, selected"), visited);
         stage.ui.key(Key.TAB, true, false);
         stage.frame(.5f);
-        assertArrayEquals(new String[] {"Updates", "Group", "15 of 15", ""}, stage.ui.spoken());
+        assertArrayEquals(new String[] {"Updates", "Group", "16 of 16", ""}, stage.ui.spoken());
     }
 
     @Test

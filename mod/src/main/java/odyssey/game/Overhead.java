@@ -160,7 +160,7 @@ public final class Overhead implements HudView.Outside {
     }
 
     @Override
-    public void settings(String about) { MC.schedule(() -> Stage.main().open(new SettingsView(Sounds::ping, Overhead::arrange, about), Client.shown())); }
+    public void settings(String about) { MC.schedule(() -> Stage.main().open(new SettingsView(Sounds::ping, Overhead::arrange, () -> Reports.open(""), about), Client.shown())); }
 
     private List<Box> talking() {
         int line = (ChatBar.selected() ? 29 : 14) * scale(), w = MC.getWindow().getWidth(), h = MC.getWindow().getHeight();

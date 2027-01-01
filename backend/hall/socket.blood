@@ -180,7 +180,7 @@ priv fn advance_socket(mut db: pg.Conn, mut svc: Service, mut socket: Socket, fd
             let limits = http.ConnLimits { max_body: API_MAX }
             if http.next_head(socket.rx.view_of(),mut scan,limits) is .Whole { head, .. }
                 && ((owns(svc.config,.Automation) && automation_path(http.path(socket.rx.view_of(),head)))
-                    || http.path(socket.rx.view_of(),head).starts_with("/api/v3/images/")) {
+                    || http.path(socket.rx.view_of(),head) == REPORTS || http.path(socket.rx.view_of(),head).starts_with("/api/v3/images/")) {
                 if svc.uploads.len() >= 8 { finish_request(mut socket,api_error(429)); return true }
                 let _ = svc.uploads.insert(socket.number)
                 socket.picture = http.path(socket.rx.view_of(),head).starts_with("/api/v3/images/")

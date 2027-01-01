@@ -1,0 +1,59 @@
+namespace hall
+
+priv fn report_body(text: str, files: Vec<str> = ["latest.log","crash-report.txt"]) -> str {
+    let out = "--bug\r\nContent-Disposition: form-data; name=\"payload_json\"\r\n\r\n{\"text\":${std.json.encode(text)},\"name\":\"Visitor\",\"mod\":\"1.0.6\",\"minecraft\":\"26.4.1\",\"system\":\"Linux 7, Java 25, 4096 MB\",\"mods\":\"Sodium, Wynntils\"}\r\n"
+    for i in 0..files.len() { out.push("--bug\r\nContent-Disposition: form-data; name=\"files[$i]\"; filename=\"${files[i]}\"\r\n\r\nline $i\r\n") }
+    "$out--bug--\r\n"
+}
+
+priv fn send_report(mut db: pg.Conn, mut svc: Service, token: str, body: str) -> Response
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } fails { pg.Error, NotFound } {
+    let raw = "POST $REPORTS HTTP/1.1\r\nHost: ridge.example\r\nAuthorization: Bearer $token\r\nContent-Type: multipart/form-data; boundary=bug\r\nContent-Length: ${body.len()}\r\n\r\n$body"
+    let scan: u64 = 0
+    let .Whole { req } = http.next_request(raw,mut scan,65536) else { fail NotFound {} }
+    route(mut db,mut svc,req,raw,"127.0.0.1",7)?
+}
+
+@tag("postgres")
+test "a bug report reaches the chosen channel with its files, also from someone who isn't linked" {
+    provide { crypto.Unaudited, std.sys.Host, tls.Disabled, discord.Offline } {
+        let (db, svc) = test_database(open_room)?
+        defer { db.close() }
+        svc.leading = true
+        let rest = test_bot()?
+        defer rest.close()
+        let _ = db.simple_query("INSERT INTO room_tokens(token_hash,minecraft_uuid) VALUES(decode('${hash("member")}','hex'),'$FIRST'),(decode('${hash("stranger")}','hex'),'99999999-0000-4000-8000-000000000001')")?
+        assert send_report(mut db,mut svc,"nobody",report_body("Broken"))?.status == 401
+        assert send_report(mut db,mut svc,"member",report_body("Broken"))?.body.contains("reports_off")
+        svc.hall.book.doc.root.fields.insert("reports",["81"])
+        for bad in [report_body("  "),report_body("a".repeat(1501)),report_body("Broken",["../latest.log"])] {
+            assert send_report(mut db,mut svc,"member",bad)?.status == 400
+        }
+        assert send_report(mut db,mut svc,"member",report_body("The map is @everyone black\nsince today"))?.status == 0
+        let .Some(job) = std.mem.take(mut svc.api_job) else { fail NotFound {} }
+        let .Some(report) = job.report else { fail NotFound {} }
+        assert report.channel == "81" && report.files.len() == 2 && report.body.contains("attachment://crash-report.txt")
+        assert report.body.contains("**Quartz**") && report.body.contains("Sodium, Wynntils") && report.body.contains(NO_PINGS)
+        discord.Fake.push(.Accept)
+        assert post_report(rest,report)?.status == 201
+        discord.Fake.reply(403,r#"{"code":50001}"#)
+        assert post_report(rest,report)?.status == 502
+        for n in 0..6 {
+            let result = send_report(mut db,mut svc,"stranger",report_body("Can't link",[]))?
+            assert result.status == (if n < 5 { 0u16 } else { 429u16 })
+        }
+        let .Some(last) = std.mem.take(mut svc.api_job) else { fail NotFound {} }
+        assert last.report is .Some(r) && r.files.is_empty() && r.body.contains("**Visitor**  ·  not linked")
+    }
+}
+
+test "the channel for reports is never guild chat and needs Attach Files" {
+    let s = setting("reports") ?? fail NotFound {}
+    let doc = Document {}
+    doc.root.fields.insert("bridge",["80"])
+    doc.root.fields.insert("eco",["82"])
+    let v = Values {}
+    assert validate_field(s,v,doc,Directory {},"60").is_empty()
+    v.fields.insert("reports",["80"])
+    assert validate_field(s,v,doc,Directory {},"60").contains("guild chat")
+}

@@ -39,6 +39,7 @@ public final class Terrain {
     // https://github.com/Wynntils/Static-Storage/blob/8845235674b130b099f336b2c28bd423e05bfe2e/Reference/maps.json
     private static final String COMMIT = "8845235674b130b099f336b2c28bd423e05bfe2e", NAME = "land-" + COMMIT.substring(0, 8) + ".bin";
     private static final String FROM = "https://raw.githubusercontent.com/Wynntils/Static-Storage/" + COMMIT + "/Reference/maps/map-";
+    private static final String MIRROR = "https://cdn.jsdelivr.net/gh/Wynntils/Static-Storage@" + COMMIT + "/Reference/maps/map-";
     private static final String[] MAIN = {
         "7a95ae2adc362a2de2ab87c9e0b42fe3", "eeb9d40d384a9b9c484c68812e64dae7", "e4916b87ff5a876121cb18e4fe71f833",
         "4f82fdf7d236847a364fd4dcb255ca0f", "b87e757f54aca695e7c4a34a61bea779", "3587c0e3efda0416e508dedffca2d86e",
@@ -53,6 +54,7 @@ public final class Terrain {
     private static final long SIZE = HEAD + (long) ALL * PIECE + (long) (tiles(LEVELS) - ALL) * BYTES, SOON = 60_000, LATE = 30 * 60_000;
     private static final AtomicBoolean STARTED = new AtomicBoolean();
     private static volatile Terrain only;
+    private static volatile String state = "";
     private final FileChannel file;
 
     private Terrain(FileChannel file) { this.file = file; }
@@ -74,6 +76,7 @@ public final class Terrain {
     }
 
     public static Terrain now() { return only; }
+    public static String state() { return only == null ? state : ""; }
 
     public static synchronized Terrain open(Path folder) {
         Path path = folder.resolve(NAME);
@@ -94,20 +97,32 @@ public final class Terrain {
     public static void start(Path folder, Path theirs, String agent, BooleanSupplier wanted, Consumer<String> problems) {
         if (STARTED.getAndSet(true)) return;
         Thread.ofPlatform().daemon().name("land").priority(Thread.MIN_PRIORITY).start(() -> {
+            int round = 0;
             for (long pause = SOON; wanted.getAsBoolean(); pause = Math.min(pause * 2, LATE)) try {
-                if (open(folder) == null) build(folder, PICTURES, theirs, picture -> fetch(picture, agent), wanted);
+                boolean second = round++ % 2 == 1;
+                if (open(folder) == null) {
+                    state = "Loading the land…";
+                    build(folder, PICTURES, theirs, picture -> either(picture, agent, second), wanted);
+                }
                 if (open(folder) != null) return;
             } catch (IOException | RuntimeException cut) {
                 if (!wanted.getAsBoolean()) break;
+                state = "Couldn’t load the land";
                 problems.accept("The map's pictures are not complete yet, trying again in " + pause / 60_000 + " min: " + cut);
                 LockSupport.parkNanos(pause * 1_000_000);
             }
+            state = "";
             STARTED.set(false);
         });
     }
 
-    private static InputStream fetch(Picture picture, String agent) throws IOException {
-        var connection = (HttpURLConnection) URI.create(FROM + picture.name + ".png").toURL().openConnection();
+    private static InputStream either(Picture picture, String agent, boolean second) throws IOException {
+        try { return fetch(picture, agent, second ? MIRROR : FROM); }
+        catch (IOException blocked) { return fetch(picture, agent, second ? FROM : MIRROR); }
+    }
+
+    private static InputStream fetch(Picture picture, String agent, String from) throws IOException {
+        var connection = (HttpURLConnection) URI.create(from + picture.name + ".png").toURL().openConnection();
         connection.setConnectTimeout(5000);
         connection.setReadTimeout(15000);
         connection.setInstanceFollowRedirects(false);

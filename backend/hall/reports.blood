@@ -1,0 +1,44 @@
+namespace hall
+
+priv const REPORTS: str = "/api/v3/reports"
+
+priv struct BugReport { channel: str, body: str, files: Vec<discord.File> }
+
+priv fn fact(payload: std.json.Value, key: str, most: u64) -> str { bounded(string(payload,key),most,1) }
+
+priv fn bug_card(name: str, who: str, payload: std.json.Value, files: Vec<discord.File>, color: u32) -> str fails { Malformed } {
+    let text = string(payload,"text").trim()
+    if message_length(text)? > 1500 { fail Malformed { at: 0 } }
+    let about = "-# **$name**  ·  $who  ·  Mod ${fact(payload,"mod",32)}  ·  Minecraft ${fact(payload,"minecraft",32)}\n-# ${fact(payload,"system",160)}"
+    if !string(payload,"mods").is_empty() { about.push("\n-# ${fact(payload,"mods",900)}") }
+    let rows: Vec<discord.Component> = [discord.Component.text("## Bug report\n$text"),discord.Component.separator(true),discord.Component.text(about)]
+    for file in files { rows.push(discord.Component.file(file.name)) }
+    let parts = discord.components([discord.Component.container(rows,.Some(color))]) ?? fail Malformed { at: 0 }
+    "{\"flags\":32768,\"components\":$parts,\"allowed_mentions\":$NO_PINGS}"
+}
+
+priv fn file_report(mut db: pg.Conn, mut svc: Service, req: http.WireRequest, raw: [u8], number: u64) -> Response
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { pg.Error } {
+    let bearer = http.request_header(req,raw,"authorization") ?? ""
+    if !bearer.starts_with("Bearer ") || bearer.len() <= 7 || bearer.len() > 135 { return denied() }
+    let .Some(account) = v3_session(mut db,hash(bearer[7..]))? else { return denied() }
+    let channel = one(svc.hall.book.doc.root,"reports")
+    if !snowflake(channel) { return problem(503,"reports_off","No channel for bug reports") }
+    let input = upload(http.request_header(req,raw,"content-type") ?? "",raw[req.body.off.to_u64()..req.wire_len()]) ?? return invalid()
+    let name = if svc.hall.roster.players.get_view(account.uuid) is .Some(player) { player.username.clone() } else { string(input.payload,"name") }
+    if !valid_ign(name) { name = "Unknown" }
+    let who = if account.person.is_empty() { "not linked, `${account.uuid}`" } else { "<@${account.person}>" }
+    let body = bug_card(name,who,input.payload,input.files,0xE5533D) ?? return invalid()
+    if limited(mut svc.hall.limits,"report/${account.uuid}",tick(),5,3600000) { return problem(429,"rate_limited","Too many reports") }
+    svc.api_job = .Some(AutomationRequest { number, deadline: tick()+90000, token: std.Redacted.new(""),
+        report: .Some(BugReport { channel, body, files: input.files.clone() }) })
+    Response { status: 0, body: "" }
+}
+
+priv fn post_report(rest: discord.Rest, report: BugReport) -> Response
+    needs { discord.Transport, std.sys.Clock, std.sys.Random } fails { pg.Error } {
+    let nonce = random_token()?[0..25].clone()
+    let job = BotJob { key: nonce.clone(), channel: report.channel.clone(), nonce, attempt: 1, since_ms: 0, once: true }
+    if bot_write(rest,job,report.body,report.files,5) is .Delivered(_) { Response { status: 201, body: "{}" } }
+    else { problem(502,"upstream_error","Discord refused the report") }
+}
