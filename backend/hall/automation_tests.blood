@@ -58,10 +58,22 @@ priv fn build_upload(card: str = RELEASE_CARD, content: str = "artifact") -> str
     "--example\r\nContent-Disposition: form-data; name=\"payload_json\"\r\nContent-Type: application/json\r\n\r\n$card\r\n--example\r\nContent-Disposition: form-data; name=\"files[0]\"; filename=\"ridge.jar\"\r\nContent-Type: application/java-archive\r\n\r\n$content\r\n--example--\r\n"
 }
 
+priv fn two_cards() -> str {
+    RELEASE_CARD.replace("]}],\"attach",",{\"type\":13,\"file\":{\"url\":\"attachment://ridge-old.jar\"}}]}],\"attach")
+        .replace("\"ridge.jar\"}]}","\"ridge.jar\"},{\"id\":1,\"filename\":\"ridge-old.jar\"}]}")
+}
+
+priv fn two_builds(content: str = "artifact") -> str {
+    build_upload(two_cards(),content).replace("\r\n--example--",
+        "\r\n--example\r\nContent-Disposition: form-data; name=\"files[1]\"; filename=\"ridge-old.jar\"\r\n\r\nolder\r\n--example--")
+}
+
 priv fn delivered_build() -> str {
-    let source = RELEASE_CARD.replace("attachment://ridge.jar","https://cdn.discordapp.com/attachments/80/77/ridge.jar")
-    source = source.replace("\"file\":","\"name\":\"ridge.jar\",\"file\":")
-    source = source.replace("[{\"id\":0,\"filename\":\"ridge.jar\"}]","[]")
+    let source = two_cards()
+    for name in ["ridge.jar","ridge-old.jar"] {
+        source = source.replace("\"file\":{\"url\":\"attachment://$name\"","\"name\":\"$name\",\"file\":{\"url\":\"https://cdn.discordapp.com/attachments/80/77/$name\"")
+    }
+    source = source.replace("[{\"id\":0,\"filename\":\"ridge.jar\"},{\"id\":1,\"filename\":\"ridge-old.jar\"}]","[]")
     let meta = r#"{"id":"77","author":{"id":"90","bot":true},"channel_id":"80","embeds":[],"mentions":[],"mention_roles":[],"mention_everyone":false,"#
     "$meta${source[1..]}"
 }
@@ -81,6 +93,12 @@ test "release cards have the original digest and never pass through controls or 
         RELEASE_CARD.replace("\"type\":10","\"custom_id\":\"go\",\"type\":10"),RELEASE_CARD.replace("\"id\":0","\"id\":1")] {
         assert (try release(upload(RELEASE_MIME,build_upload(input))?)).is_err()
     }
+    let both = release(upload(RELEASE_MIME,two_builds())?)?
+    assert both.files.len() == 2 && both.body.contains("\"id\":1,\"filename\":\"ridge-old.jar\"")
+    assert (try release(upload(RELEASE_MIME,build_upload(two_cards()))?)).is_err()
+    for bad in [two_builds().replace("files[1]","files[2]"),two_builds().replace("ridge-old.jar","ridge.jar")] {
+        assert (try upload(RELEASE_MIME,bad)).is_err()
+    }
     let body = build_upload()
     for bad in [body.replace("files[0]","files[1]"),body.replace("ridge.jar","../ridge.jar"),body.replace("artifact",""),body.replace("--example--","--bad--")] {
         assert (try upload(RELEASE_MIME,bad)).is_err()
@@ -95,7 +113,7 @@ test "dry run, upload, readback and repeat share one release receipt" {
         let rest = test_bot()?
         defer rest.close()
         let cfg = sandbox_service()?.config
-        let post = release(upload(RELEASE_MIME,build_upload())?)?
+        let post = release(upload(RELEASE_MIME,two_builds())?)?
         let key: Vec<str> = ["build","releases","miner:v1"]
         grant_release("68608")
         assert receipt(mut db,rest,cfg,key,"80",.Some(post.clone()),false)?.status == 403
@@ -103,6 +121,7 @@ test "dry run, upload, readback and repeat share one release receipt" {
         assert receipt(mut db,rest,cfg,key,"80",.Some(post.clone()),true)?.status == 200
         assert scalar(mut db,"SELECT count(*) FROM automation_messages")? == "0"
         http.ClientStubCtrl.on_get("/attachments/80/77/ridge.jar",200,"artifact")
+        http.ClientStubCtrl.on_get("/attachments/80/77/ridge-old.jar",200,"older")
         for code in [201u16,200u16] {
             grant_release()
             if code == 201 { discord.Fake.reply(200,r#"{"id":"77"}"#) }
@@ -111,11 +130,11 @@ test "dry run, upload, readback and repeat share one release receipt" {
             assert reply.status == code && reply.body.contains(post.digest)
         }
         assert scalar(mut db,"SELECT message_id FROM automation_messages WHERE verified_at IS NOT NULL")? == "77"
-        assert http.ClientStubCtrl.request_count() == 2
+        assert http.ClientStubCtrl.request_count() == 4
         discord.Fake.reply(200,delivered_build())
         assert receipt(mut db,rest,cfg,key,"80",.None,false)?.body.contains("verified_at")
         grant_release()
-        let other = release(upload(RELEASE_MIME,build_upload(RELEASE_CARD,"changed"))?)?
+        let other = release(upload(RELEASE_MIME,two_builds("changed"))?)?
         assert receipt(mut db,rest,cfg,key,"80",.Some(other),false)?.status == 409
         let sends: u64 = 0
         for req in discord.Fake.requests() { if req.method is .Post { sends += 1 } }
