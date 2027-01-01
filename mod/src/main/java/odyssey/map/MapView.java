@@ -344,16 +344,17 @@ public final class MapView implements Ui.View {
     private Node guilds() {
         Owners owners = map.owners();
         List<Guild> all = owners.guilds().stream().filter(guild -> owners.count(guild) > 0).sorted(Comparator.comparingInt(guild -> -owners.count(guild))).toList();
-        boolean scrolls = map.chosen() == null || map.chosen() instanceof Guild;
-        return list((scrolls ? all : all.subList(0, Math.min(all.size(), rows()))).stream().map(guild -> row("guild " + guild.prefix(), guild, guild.equals(map.chosen()), () -> {
+        return list(all.stream().map(guild -> row("guild " + guild.prefix(), guild, guild.equals(map.chosen()), () -> {
             if (guild.equals(map.chosen())) shut();
             else go(guild);
         })).toList(), rows());
     }
 
-    private static Node list(List<Node> all, int most) {
-        Node list = Node.column(all.toArray(Node[]::new)).fill().height(Math.min(all.size(), most) * ROW).key("list");
-        return most < all.size() ? list.scroll() : list;
+    private Node list(List<Node> all, int most) {
+        int shown = Math.min(all.size(), most);
+        boolean scrolls = shown < all.size() && (map.chosen() == null || map.chosen() instanceof Guild);
+        Node list = Node.column((scrolls ? all : all.subList(0, shown)).toArray(Node[]::new)).fill().height(shown * ROW).key("list");
+        return scrolls ? list.scroll() : list;
     }
 
     private void keep() {
