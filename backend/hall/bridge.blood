@@ -397,6 +397,7 @@ priv fn observe(mut db: pg.Conn, mut hall: Hall, index: u64, frame: Client, requ
         r.drawn = w.version.clone()
         r.drawer = w.id.clone()
     }
+    if newer(r.drawn,w.version) { for item in mut items { item.png = .None } }
     enrich(mut r.previews,items,w.uuid,w.version)
     r.witnesses.push(w)
     let keep = settle(mut db,mut hall,mut r,now,true)?

@@ -243,6 +243,12 @@ test "the newest mod names and draws a shared item even when an older one is fas
         assert valid_id(id)
         assert string(share_sword(mut db,mut svc,1,"Sword of Dawn")?,"image")==id
         assert field(share_sword(mut db,mut svc,2,"Older")?,"image").is_null()
+        svc.hall.peers[2].v3 = false
+        svc.hall.peers[2].version = "0.3.21"
+        svc.hall.recent[0].witnesses.retain { w => w.uuid != THIRD }
+        let inline = Item { kind: "wynncraft", name: "Sword of Dawn", encoded: "[Sword]", color: 77, png: .Some(PNG) }
+        observe(mut db,mut svc.hall,2,preview(THIRD,"[Sword]",inline))?
+        assert scalar(mut db,"SELECT item_shares->0->>'png' FROM bridge_events")?.is_empty()
         let bytes = std.enc.base64_decode_vec(PNG,.Standard)?
         assert picture(mut db,svc,id,hash("1"),FIRST,bytes)?.status==401
         assert picture(mut db,svc,id,hash("2"),SECOND,bytes)?.status==200
