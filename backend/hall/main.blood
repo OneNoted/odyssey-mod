@@ -481,7 +481,8 @@ priv fn run(lab: Option<u16>) needs { std.sys.Net, std.os.Libc, std.sys.Poll, st
     let guild = discord.Id.from_str(cfg.room.guild) ?? fail Malformed { at: 0 }
     let application = discord.Id.from_str(cfg.application) ?? fail Malformed { at: 0 }
     let rest = if lab is .Some(port) { discord.Rest.loopback(guild,application,port) } else {
-        discord.Rest.new(discord.Config { token, guild, application, intents: discord.Intents.for_bot(false) })
+        discord.Rest.new(discord.Config { token, guild, application, intents: discord.Intents.for_bot(false),
+            second: if staff_journal(cfg).is_some() { (try discord.Id.from_str(cfg.staff_guild)).ok() } else { .None } })
     }
     defer rest.close()
     if std.sys.Env.arg(0) == .Some("publish-role-panel") {
