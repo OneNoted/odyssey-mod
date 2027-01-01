@@ -49,7 +49,7 @@ def quests():
         dict(id="d41", kind="daily", icon="raid", text="Complete 2 guild raids", done=1, goal=2, coins=10, note="Counts within two minutes"),
         dict(id="d42", kind="daily", icon="guild", text="Earn 950M guild XP", done=310000000, goal=950000000, coins=10, note="Counts within two minutes"),
         dict(id="d43", kind="daily", icon="cave", text="Explore a cave", done=1, goal=1, coins=10, state="paid"),
-        dict(id="w12", kind="weekly", icon="world", text="Finish 8 world events", done=5, goal=8, coins=80, other=dict(text="Be around on 4 days", done=1, goal=4)),
+        dict(id="w12", kind="weekly", icon="world", text="Finish 8 world events", done=5 + wallet["world"], goal=8, coins=80, other=dict(text="Be around on 4 days", done=1, goal=4)),
         dict(id="g12", kind="guild", icon="war", text="Fight 100 wars together", done=78, goal=100, coins=40, people=12, note="Everyone who was active this week gets it")]
     out = []
     for row in rows:
@@ -79,6 +79,8 @@ def act(row):
         if wallet["swapped"]:
             return "swap_already_used"
         wallet["swapped"] = row["card"]
+    if row["action"] == "finish":
+        wallet[row["kind"]] += 1
     if row["action"] == "join":
         wallet["joined"].append(row["event"])
     if row["action"] == "wear":
@@ -148,7 +150,7 @@ async def serve(req):
     await ws.prepare(req)
     await ws.receive_json()
     live["ws"] = ws
-    wallet.update(coins=540, owned=["name-dawn", "name-pine"], look={"name": "name-dawn"}, swapped=None, joined=[], tries=0)
+    wallet.update(coins=540, owned=["name-dawn", "name-pine"], look={"name": "name-dawn"}, swapped=None, joined=[], tries=0, world=0)
     await ws.send_json(bridge.server[0])
     await ws.send_json(dict(type="people", full=True, set=[myself(), kestrel()] + [person(i, 80) for i in range(80)]))
     await ws.send_json(me())

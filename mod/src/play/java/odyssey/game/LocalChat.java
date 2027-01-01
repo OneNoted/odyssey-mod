@@ -138,6 +138,8 @@ public final class LocalChat {
 
     public static void said(String text) { guild(Component.literal(" " + text)); }
 
+    public static void system(String text) { Minecraft.getInstance().getConnection().handleSystemChat(new ClientboundSystemChatPacket(Component.literal(text), false)); }
+
     static void guild(Component body) {
         var line = Component.empty().withColor(0x55ffff).append(Events.BADGE).append(" ").append(Component.literal(RANK[0]).append(Component.literal(RANK[1]).withColor(0))).append(" ")
             .append(Component.literal("Brannoc:").withColor(0x00aaaa)).append(body);

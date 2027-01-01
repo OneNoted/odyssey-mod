@@ -95,6 +95,7 @@ public final class HomeRun extends Script {
         shut();
         look(true);
         shop();
+        finish();
         picture();
         tell("/visit");
         tell("/crowd/12");
@@ -184,6 +185,12 @@ public final class HomeRun extends Script {
             if (to == 1) shot("shop-more");
         }
         shut();
+    }
+
+    private void finish() {
+        game.runOnClient(mc -> LocalChat.system("Event Completed"));
+        game.waitTicks(40);
+        check("a finished world event reaches the server once", () -> Model.current().me().quests().stream().anyMatch(quest -> quest.id().equals("w12") && quest.done() == 6));
     }
 
     private void picture() {

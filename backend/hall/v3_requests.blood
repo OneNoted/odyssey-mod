@@ -15,7 +15,7 @@ priv fn relay_event(raw: std.json.Value) -> Option<Event> {
 }
 
 priv fn room_frame(mut db: pg.Conn, mut svc: Service, i: u64, raw: str)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { pg.Error } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, tls.Tls } fails { pg.Error } {
     if !json_input(raw) { return }
     let value = std.json.Value.parse(raw) ?? return
     let kind = string(value,"type")
@@ -53,6 +53,7 @@ priv fn room_frame(mut db: pg.Conn, mut svc: Service, i: u64, raw: str)
     }
     if kind == "do" {
         let action = string(value,"action")
+        if action=="finish" { return finish_play(mut db,mut svc.hall,i,key,id,string(value,"kind"))? }
         if action=="join" || action=="leave" {
             let current = room_access(mut db,svc,p.account.uuid)?
             if !event_access(current) || current.person!=p.account.person {

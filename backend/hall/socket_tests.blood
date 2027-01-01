@@ -1,7 +1,7 @@
 namespace hall;
 
 priv fn step(mut db: pg.Conn, mut svc: Service, mut socket: Socket, fd: std.os.Fd) -> bool
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } fails { pg.Error } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls, std.sys.Stdio } fails { pg.Error } {
     let checked = false
     drive(mut db,mut svc,mut socket,fd,mut checked,true)?
 }

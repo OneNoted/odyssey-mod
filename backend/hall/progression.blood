@@ -114,18 +114,66 @@ priv fn progress_roster(mut db: pg.Conn, mut h: Hall, fresh: Roster)
     }
     if changed.is_empty() && !(quests && h.retry_quests) && one(h.book.doc.root,"guild_quest")!="on" { return push_progress(mut db,mut h,before)? }
     if !quests { before = private_progress(mut db,h,changed)? }
+    let awards = settle_play(mut db,mut h,gains,fresh.refreshed_at,accounts,fresh.players.keys())?
+    announce_gains(mut db,mut h,before,if gains { fresh.refreshed_at.clone() } else { "" },awards)?
+}
+
+priv fn settle_play(mut db: pg.Conn, mut h: Hall, gains: bool, at: str, accounts: Vec<str> = [], homes: Vec<str> = [], deal: bool = true) -> Vec<Vec<str>>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Stdio, tls.Tls } fails { pg.Error } {
     if gains { settle_levels(mut db,h.book)? }
     h.retry_quests = false
-    let awards = cards_on_roster(mut db,h.book,fresh.refreshed_at,accounts,fresh.players.keys()) catch {
+    cards_on_roster(mut db,h.book,at,accounts,homes,deal) catch {
         pg.Error.Server(e) if request_error(e.code) => { h.retry_quests = true; log("card_deal_failed",h.peers.len()); [] },
         _ => ?,
     }
-    if gains && !before.is_empty() && one(h.book.doc.root,"events") == "on" {
-        event_steps(mut db,mut h,fresh.refreshed_at)?
-    }
-    push_progress(mut db,mut h,before,if gains { fresh.refreshed_at.clone() } else { "" })?
+}
+
+priv fn announce_gains(mut db: pg.Conn, mut h: Hall, before: Map<str,str>, seen: str, awards: Vec<Vec<str>>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { pg.Error } {
+    if !seen.is_empty() && !before.is_empty() && one(h.book.doc.root,"events") == "on" { event_steps(mut db,mut h,seen)? }
+    push_progress(mut db,mut h,before,seen)?
     cheer(mut db,mut h)?
     queue_awards(mut h,awards)
+}
+
+priv const UNCONFIRMED: u64 = 50
+
+priv fn finish_play(mut db: pg.Conn, mut h: Hall, i: u64, key: str, id: str, kind: str)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, tls.Tls } fails { pg.Error } {
+    let p = h.peers[i]
+    let uuid = p.account.uuid.clone()
+    let person = p.access.person.clone()
+    let admitted = p.admitted
+    let invited = event_access(p.access)
+    let ns = h.book.space
+    let played: Vec<str> = ["raid","war","world","lootrun"]
+    if !h.book.progression || !played.contains(kind) { return reject_request(mut db,mut h,i,key,id,"unavailable")? }
+    if limited(mut h.limits,"finish/$uuid",tick(),5,60000) { return reject_request(mut db,mut h,i,key,id,"slow_down")? }
+    let (home,joined) = if h.roster.players.lookup(uuid) is .Some(player) { (player.guild.uuid.clone(),player.joined) } else { (OUTSIDE,1i64) }
+    let outside = home==OUTSIDE
+    let high = scalar(mut db,"""
+        SELECT high+1 FROM $ns.counter JOIN linked_accounts ON minecraft_uuid=account
+        WHERE guild=$1 AND account=$2::uuid AND discord_user_id=$3 AND kind=$4 AND home=$5::uuid AND joined=$6::bigint
+          AND linked_at<=now()-interval '10 seconds' AND (NOT $7::bool OR seen>=to_timestamp($8::bigint/1e9))
+          AND high-coalesce(told,high)<$UNCONFIRMED
+        """,[h.book.guild.clone(),uuid.clone(),person.clone(),kind.clone(),home.clone(),"$joined","$outside","$admitted"])?
+    let next = std.num.parse_i64(high) ?? return reject_request(mut db,mut h,i,key,id,"unavailable")?
+    let r = Reading { account: uuid.clone(), home, joined, hidden: false, admitted: if outside { admitted } else { 0 }, invited: outside && invited }
+    r.stats.insert(kind.clone(),next)
+    let at = std.time.format_rfc3339(std.sys.Clock.wall())
+    let fresh = Roster { refreshed_at: at.clone(), readings: [r], players: h.roster.players.clone() }
+    let changed: Set<str> = Set.new()
+    let _ = changed.insert(person.clone())
+    let before = private_progress(mut db,h,changed)?
+    let book = h.book.clone()
+    let answer = db.tx<str>({ mut tx: pg.Conn =>
+        if record_roster(mut tx,book,fresh,false)?.is_empty() { return "" }
+        remember_ack(mut tx,ns,key,Ack { id: id.clone(), ok: true },person)?
+    })?
+    if answer.is_empty() { return reject_request(mut db,mut h,i,key,id,"unavailable")? }
+    send(mut h.peers[i],answer)
+    let awards = settle_play(mut db,mut h,true,at,[],[],false)?
+    announce_gains(mut db,mut h,before,at,awards)?
 }
 
 priv fn chat_credit(h: Hall, person: str, day: i64) -> bool {

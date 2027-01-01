@@ -14,7 +14,7 @@ priv fn v3_out(mut p: Peer) -> Vec<std.json.Value> fails { Malformed, std.json.B
 }
 
 priv fn v3_welcome(mut db: pg.Conn, mut svc: Service, i: u64) -> Vec<std.json.Value>
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { pg.Error, Malformed, std.json.Bad } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, tls.Tls } fails { pg.Error, Malformed, std.json.Bad } {
     room_frame(mut db,mut svc,i,HI3)?
     v3_out(mut svc.hall.peers[i])?
 }
@@ -257,7 +257,7 @@ test "v3 handshake uses the branding slug, session, frame limits and private emo
 }
 
 priv fn refuses_reports(mut db: pg.Conn, mut svc: Service, i: u64)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { pg.Error, Malformed, std.json.Bad } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, tls.Tls } fails { pg.Error, Malformed, std.json.Bad } {
     let _ = v3_out(mut svc.hall.peers[i])?
     for id in ["hello","new"] {
         room_frame(mut db,mut svc,i,"{\"type\":\"line\",\"id\":\"$id\",\"grant\":0,\"author\":\"Quartz\",\"text\":\"private\"}")?

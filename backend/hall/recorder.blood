@@ -39,6 +39,7 @@ priv fn install_progression(mut db: pg.Conn, ns: str) needs { std.sys.Net, std.s
             guild text, account uuid, home uuid, joined bigint, kind text,
             high bigint NOT NULL, seen timestamptz NOT NULL,
             PRIMARY KEY(guild,account,home,joined,kind));
+        ALTER TABLE $ns.counter ADD COLUMN IF NOT EXISTS told bigint;
         CREATE TABLE IF NOT EXISTS $ns.gain(
             id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
             guild text NOT NULL, account uuid NOT NULL, home uuid NOT NULL, joined bigint NOT NULL,
@@ -50,7 +51,7 @@ priv fn install_progression(mut db: pg.Conn, ns: str) needs { std.sys.Net, std.s
         """)?
 }
 
-priv fn record_roster(mut db: pg.Conn, b: Book, roster: Roster) -> Set<str>
+priv fn record_roster(mut db: pg.Conn, b: Book, roster: Roster, published: bool = true) -> Set<str>
     needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
     let ns = b.space
     let enabled = one(b.doc.root,"record") == "on"
@@ -87,13 +88,14 @@ priv fn record_roster(mut db: pg.Conn, b: Book, roster: Roster) -> Set<str>
             DELETE FROM $ns.gain g USING sample s WHERE s.hidden AND g.guild=$2
               AND g.account=s.account AND g.kind!='guild_xp' AND g.seen<$3::timestamptz
         ), changed AS (
-            INSERT INTO $ns.counter AS c(guild,account,home,joined,kind,high,seen)
-            SELECT $2,account,home,joined,key,value::bigint,$3::timestamptz
+            INSERT INTO $ns.counter AS c(guild,account,home,joined,kind,high,seen,told)
+            SELECT $2,account,home,joined,key,value::bigint,$3::timestamptz,CASE WHEN $10::bool THEN value::bigint END
               FROM sample, jsonb_each_text(stats) ORDER BY account,key
             ON CONFLICT(guild,account,home,joined,kind) DO UPDATE
-              SET high=greatest(c.high,excluded.high), seen=excluded.seen
+              SET high=greatest(c.high,excluded.high), seen=excluded.seen, told=coalesce(excluded.told,c.told)
               WHERE c.seen<excluded.seen
-            RETURNING new.*, old.high AS previous, old.seen AS since
+            RETURNING new.*, old.high AS previous,
+              CASE WHEN $10::bool THEN old.seen ELSE greatest(old.seen,$3::timestamptz-interval '10 seconds') END AS since
         )
         INSERT INTO $ns.gain(guild,account,home,joined,person,kind,amount,since,seen,version,pending,for_cards,for_events,for_weekly,for_guild,covered)
         SELECT guild,account,home,joined,discord_user_id,kind,high-previous,since,seen,
@@ -119,7 +121,7 @@ priv fn record_roster(mut db: pg.Conn, b: Book, roster: Roster) -> Set<str>
         RETURNING person
         """,[std.json.encode(batch),b.guild.clone(),roster.refreshed_at.clone(),"$levels","${one(b.doc.root,"cards") == "on"}",
             "${one(b.doc.root,"events") == "on"}","${one(b.doc.root,"weekly") == "on"}","${one(b.doc.root,"guild_quest")=="on"}",
-            if enabled { std.json.encode(roster.raids) } else { "{}" }])?
+            if enabled { std.json.encode(roster.raids) } else { "{}" },"$published"])?
     let changed: Set<str> = Set.new()
     for row in gains { let _ = changed.insert(row[0].clone()) }
     changed

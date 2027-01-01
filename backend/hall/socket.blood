@@ -93,7 +93,7 @@ priv fn read_frame(mut socket: Socket, limit: u64 = 327680) -> Option<str> needs
 }
 
 priv fn process_frame(mut db: pg.Conn, mut svc: Service, mut socket: Socket, i: u64, text: str)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { pg.Error } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, tls.Tls } fails { pg.Error } {
     if svc.hall.peers[i].v3 { return room_frame(mut db,mut svc,i,text)? }
     if !json_input(text) { return close_frame(mut socket,4406,"protocol_invalid") }
     let frame = std.json.decode<Client>(text) ?? return close_frame(mut socket,4406,"protocol_invalid")
@@ -154,7 +154,7 @@ priv fn read_request(mut db: pg.Conn, mut svc: Service, mut s: Socket, limit: u6
 }
 
 priv fn drive(mut db: pg.Conn, mut svc: Service, mut socket: Socket, fd: std.os.Fd, mut checked: bool, readable: bool) -> bool
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } fails { pg.Error } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls, std.sys.Stdio } fails { pg.Error } {
     advance_socket(mut db,mut svc,mut socket,fd,mut checked,readable) catch {
         pg.Error.Server(e) if request_error(e.code) => false,
         e => fail e,
@@ -162,7 +162,7 @@ priv fn drive(mut db: pg.Conn, mut svc: Service, mut socket: Socket, fd: std.os.
 }
 
 priv fn advance_socket(mut db: pg.Conn, mut svc: Service, mut socket: Socket, fd: std.os.Fd, mut checked: bool, readable: bool) -> bool
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } fails { pg.Error } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls, std.sys.Stdio } fails { pg.Error } {
     let now = tick()
     if socket.waiting {
         if now >= socket.wait_until && socket.login { count_sign_in(mut svc,"timeout") }

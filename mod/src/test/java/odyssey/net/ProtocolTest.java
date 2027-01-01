@@ -19,6 +19,17 @@ class ProtocolTest {
         assertNull(guest.grant());
     }
 
+    @Test void finishedPlayIsNotReportedAgainOnANewConnection() {
+        var out = new Outbox();
+        out.access(new Model.Access("member", "q", List.of(), true, null, null, null));
+        var wear = Asks.wear("name", "name-dawn");
+        assertTrue(out.add(wear) && out.add(Asks.finish("war")));
+        assertSame(wear, out.next());
+        out.replay();
+        assertSame(wear, out.next());
+        assertNull(out.next());
+    }
+
     @Test void noPersonWhileTheGuildListIsStaleIsNotAnAccountChange() throws Exception {
         var frames = JsonParser.parseString(Files.readString(Path.of(System.getProperty("frames")))).getAsJsonObject();
         var access = new java.util.ArrayList<Model.Access>();

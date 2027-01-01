@@ -52,6 +52,7 @@ class ReplyTest {
     @Test void neverShowRelayErrorsOrRawCodesAndRestoreTheDestination() {
         assertNull(Lines.refusal(new Wire.Line("a", 1, "Wren", "hello", null), "unknown_author"));
         assertNull(Lines.refusal(new Wire.Event("a", 1, java.util.Map.of(), "Wren"), "no_relay"));
+        assertNull(Lines.refusal(odyssey.net.Asks.finish("war"), "unavailable"));
         var say = new Wire.Say("a", "private", null);
         assertEquals("private", Lines.draft(say));
         assertEquals("That message is too long.", Lines.refusal(say, "too_long"));

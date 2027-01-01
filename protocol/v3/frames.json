@@ -14,7 +14,8 @@
     {"type": "do", "id": "c9", "action": "gift", "item": "frame-ring", "to": "900000000000000102"},
     {"type": "do", "id": "c10", "action": "swap", "card": "d42"},
     {"type": "do", "id": "c11", "action": "join", "event": "e9"},
-    {"type": "do", "id": "c12", "action": "leave", "event": "e9"}
+    {"type": "do", "id": "c12", "action": "leave", "event": "e9"},
+    {"type": "do", "id": "c15", "action": "finish", "kind": "world"}
   ],
   "server": [
     {"type": "access", "state": "member", "person": "900000000000000101", "accounts": [{"uuid": "b7a22000-0000-4000-8000-00000000000b", "name": "Brannoc", "main": true}, {"uuid": "b7a22000-0000-4000-8000-0000000000a1", "name": "Brannoc_Alt", "main": false}], "guild_chat": true, "guild": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", "relay": {"grant": 7, "guild": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", "roster": ["Brannoc", "Ysolde", "Thessaly"]}},

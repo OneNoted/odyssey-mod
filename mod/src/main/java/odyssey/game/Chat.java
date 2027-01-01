@@ -25,7 +25,7 @@ import odyssey.chat.Guild;
 import odyssey.chat.Lines;
 import odyssey.chat.Redactions;
 import odyssey.level.Feats;
-import odyssey.net.Ahead;
+import odyssey.net.Asks;
 import odyssey.net.Bridge;
 import odyssey.net.Model;
 import odyssey.net.Server;
@@ -169,7 +169,7 @@ public final class Chat {
             StringBuilder names = new StringBuilder();
             for (Component part : Client.flat(line)) if (part.getStyle().getInsertion() != null) names.append(part.getStyle().getInsertion()).append(' ');
             String what = FEATS.chat(line.getString(), names.toString(), Minecraft.getInstance().getUser().getName(), System.nanoTime());
-            if (what != null) Ahead.did(what);
+            if (what != null && Model.current().me() != null) bridge.submit(Asks.finish(what));
         } catch (RuntimeException problem) { warn(); }
     }
 
