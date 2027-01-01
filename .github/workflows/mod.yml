@@ -19,7 +19,6 @@ jobs:
     outputs:
       artifact: ${{ steps.source.outputs.artifact }}
       tree: ${{ steps.source.outputs.tree }}
-      cached: ${{ steps.lookup.outputs.cache-hit }}
     steps:
       - &checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -29,73 +28,102 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           BEFORE: ${{ github.event.before }}
         run: python3 ci/release.py select >> "$GITHUB_OUTPUT"
-      - id: lookup
-        if: ${{ !steps.source.outputs.release }}
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
-        with: &lookup
-          path: mod/.gradle/loom-cache
-          key: &loom-key loom-${{ hashFiles('mod/*.gradle.kts', 'mod/buildSrc/*.gradle.kts', 'mod/gradle/wrapper/*') }}
-          lookup-only: true
 
   mod:
     needs: select
     if: >-
       !cancelled() && (github.event_name == 'pull_request' ||
-      (needs.select.result == 'success' && needs.select.outputs.cached != 'true'))
-    runs-on: ubuntu-24.04
+      (needs.select.result == 'success' && needs.select.outputs.tree))
+    runs-on: *runner
     timeout-minutes: 20
     permissions: {contents: read}
     outputs: {artifact: "${{ steps.archive.outputs.artifact-id }}"}
-    env: {MAIN: "${{ github.event_name == 'push' }}"}
     steps:
       - *checkout
-      - id: lookup
-        if: needs.select.outputs.artifact
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
-        with: *lookup
-      - id: source
-        if: steps.lookup.outputs.cache-hit != 'true'
+      - &source
+        id: source
         run: |
-          if [[ $MAIN == true ]] || ! git diff --quiet HEAD^1 HEAD -- mod protocol branding.toml LICENSE .github/workflows/mod.yml ci/*release.py; then
+          if [[ $GITHUB_EVENT_NAME == push ]] || ! git diff --quiet HEAD^1 HEAD -- mod protocol branding.toml LICENSE .github/workflows/mod.yml ci/*release.py; then
             echo "tree=$(git rev-parse 'HEAD^{tree}')" >> "$GITHUB_OUTPUT"
           fi
-      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880
+      - &java
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880
         if: steps.source.outputs.tree
         with: {distribution: temurin, java-version: "25"}
       - uses: gradle/actions/setup-gradle@3f5f9adaf7d9fecd50b5935e54106014257a94e6
         if: steps.source.outputs.tree
-        with:
-          cache-read-only: ${{ env.MAIN != 'true' }}
+        with: {cache-read-only: true}
       - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
-        id: loom
         if: steps.source.outputs.tree
-        with: {path: mod/.gradle/loom-cache, key: *loom-key, restore-keys: loom-}
-      - name: Install the software renderer
+        with: &loom
+          path: mod/.gradle/loom-cache
+          key: loom-${{ hashFiles('mod/*.gradle.kts', 'mod/buildSrc/*.gradle.kts', 'mod/gradle/wrapper/*') }}
+          restore-keys: loom-
+      - &restore
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         if: steps.source.outputs.tree
+        with: &state
+          path: |
+            mod/build
+            mod/buildSrc/.gradle
+            mod/buildSrc/build
+            mod/.gradle/*
+            !mod/.gradle/loom-cache
+            ~/.gradle/caches/build-cache-1
+            .build/egl
+          key: state-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: state-
+      - &build
+        name: Build and test what changed
+        if: steps.source.outputs.tree
+        env: {GRADLE_KEY: "${{ secrets.GRADLE_KEY }}"}
         run: |
-          [[ -f /usr/share/glvnd/egl_vendor.d/50_mesa.json ]] ||
-            { sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends libegl1 libegl-mesa0 libgl1-mesa-dri; }
-      - name: Build both versions and test them
-        if: steps.source.outputs.tree
-        run: |
+          [[ -z $GRADLE_KEY ]] || export GRADLE_ENCRYPTION_KEY=$GRADLE_KEY
+          egl=.build/egl/$ImageOS-$ImageVersion
+          if [[ ! -d $egl ]]; then
+            rm -rf .build/egl && mkdir -p "$egl"
+            sudo apt-get update -qq && (cd "$egl" && apt-get download -qq libegl1 libegl-mesa0)
+          fi
+          for part in "$egl"/*.deb; do sudo dpkg-deb -x "$part" /; done
+          rm -rf mod/build/mc*/libs
           (cd mod && ./gradlew build)
           python3 -B ci/test_release.py
-      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
-        if: env.MAIN == 'true' && steps.source.outputs.tree && steps.loom.outputs.cache-hit != 'true'
-        with:
-          path: mod/.gradle/loom-cache
-          key: ${{ steps.loom.outputs.cache-primary-key }}
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
-        if: failure() && steps.source.outputs.tree
-        with: {name: pictures, path: mod/build/goldens, retention-days: 7}
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         id: archive
-        if: steps.source.outputs.tree && (env.MAIN != 'true' || needs.select.outputs.tree)
+        if: steps.source.outputs.tree
         with:
           name: mod-${{ steps.source.outputs.tree }}-${{ github.run_attempt }}
           path: mod/build/mc*/libs/*.jar
           if-no-files-found: error
           retention-days: 30
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: failure() && steps.source.outputs.tree
+        with: {name: pictures, path: mod/build/goldens, retention-days: 7}
+      - &save
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        if: always() && steps.source.outputs.tree
+        with: *state
+
+  warm:
+    needs: select
+    if: needs.select.result == 'success' && !needs.select.outputs.tree
+    runs-on: *runner
+    timeout-minutes: 20
+    permissions: {contents: read}
+    steps:
+      - *checkout
+      - id: source
+        run: |
+          git diff --quiet HEAD^1 HEAD -- mod protocol branding.toml .github/workflows/mod.yml || echo tree=changed >> "$GITHUB_OUTPUT"
+      - *java
+      - uses: gradle/actions/setup-gradle@3f5f9adaf7d9fecd50b5935e54106014257a94e6
+        if: steps.source.outputs.tree
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        if: steps.source.outputs.tree
+        with: *loom
+      - *restore
+      - *build
+      - *save
 
   release:
     needs: select

@@ -163,7 +163,8 @@ The land is 19 pictures from [Wynntils Static-Storage](https://github.com/Wynnti
 - Pictures in `src/test/goldens` use our own alphabet. Never commit anything from Minecraft's or Wynncraft's files, or a picture that shows them.
 - A picture is approved by copying it from `build/goldens` to `src/test/goldens`.
 - `./tests.sh` runs every test in about a minute, without Gradle and without the game. `./tests.sh Quests Screens` runs the classes whose names contain one of the words. Only `JarTest` needs Gradle, because it reads the built jars.
-- The job "Other systems" runs the tests that need no Minecraft and no pictures on Windows and macOS, by hand or when the version changes. `./gradlew plainTests` collects them in `build/plain-tests`, and `plain-tests.sh` in there runs them anywhere. Such a test can't assume Linux: an open or mapped file can't be replaced or deleted on Windows.
+- Gradle repeats only what a change touches, here and on GitHub, where every push picks up the build of the last one. The tests have a version of their own, so raising `version` runs only `JarTest`. A release runs no tests at all: it publishes the files that the pull request already tested.
+- The job "Other systems" runs the tests that need no Minecraft and no pictures on Windows and macOS, by hand or when the updater or the code that saves files changes. `./gradlew plainTests` collects them in `build/plain-tests`, and `plain-tests.sh` in there runs them anywhere. Such a test can't assume Linux: an open or mapped file can't be replaced or deleted on Windows.
 
 ### Sign-in through a proxy
 

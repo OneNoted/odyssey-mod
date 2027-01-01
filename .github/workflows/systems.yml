@@ -2,7 +2,15 @@ name: Other systems
 on:
   workflow_dispatch:
   pull_request:
-    paths: [mod/gradle.properties, .github/workflows/systems.yml]
+    paths:
+      - mod/plain-tests.sh
+      - mod/src/*/java/odyssey/net/Download*
+      - mod/src/*/java/odyssey/net/Install*
+      - mod/src/*/java/odyssey/net/Update*
+      - mod/src/*/java/odyssey/settings/Folders*
+      - mod/src/*/java/odyssey/settings/Saver*
+      - mod/src/test/java/odyssey/*Saver*
+      - .github/workflows/systems.yml
 
 permissions: {}
 

@@ -69,16 +69,17 @@ subprojects {
     }
     main.java.setSrcDirs(listOf(rootProject.file("src/main/java"), file("java"), brand.flatMap { it.sources }))
     main.resources.setSrcDirs(listOf(rootProject.file("src/main/resources"), brand.flatMap { it.resources }))
+    val brandSlug = slug
     tasks.named<ProcessResources>("processResources") {
-        filesMatching("assets/brand/**") { path = path.replace("assets/brand/", "assets/$slug/") }
-        filesMatching("**/font/*.json") { filter { it.replace("\"brand:", "\"$slug:") } }
+        filesMatching("assets/brand/**") { path = path.replace("assets/brand/", "assets/$brandSlug/") }
+        filesMatching("**/font/*.json") { filter { it.replace("\"brand:", "\"$brandSlug:") } }
         includeEmptyDirs = false
     }
     tasks.withType<JavaCompile>().configureEach { options.release = target.java }
     tasks.withType<Jar>().configureEach {
-        from(rootProject.file("../LICENSE")) { rename { "LICENSE_$slug" } }
-        from(rootProject.file("LICENSE-Wynntils")) { rename { "LICENSE_${slug}_map_pictures_by_Wynntils" } }
-        from(rootProject.file("NOTICE-swisstopo")) { rename { "NOTICE_${slug}_mountains_by_swisstopo" } }
+        from(rootProject.file("../LICENSE")) { rename { "LICENSE_$brandSlug" } }
+        from(rootProject.file("LICENSE-Wynntils")) { rename { "LICENSE_${brandSlug}_map_pictures_by_Wynntils" } }
+        from(rootProject.file("NOTICE-swisstopo")) { rename { "NOTICE_${brandSlug}_mountains_by_swisstopo" } }
         manifest.attributes("Implementation-Version" to project.version)
     }
     the<BasePluginExtension>().archivesName = "$slug-${target.minecraft}"
@@ -106,6 +107,20 @@ subprojects {
     }
 }
 
+val testBrand = tasks.register<BrandTask>("testBrand") {
+    description = "Names the guild for the tests, always with the same version, so raising ours runs none of them again"
+    val target = targets.getValue("mc26")
+    branding = file("../branding.toml")
+    transport = file("../protocol/transport.toml")
+    modVersion = "1.0.0"
+    builtFor = target.minecraft
+    minecraft = target.accepts
+    java = target.java
+    mixins = target.mixins
+    sources = layout.buildDirectory.dir("test-brand/java")
+    resources = layout.buildDirectory.dir("test-brand/resources")
+}
+
 val preview = sourceSets.create("preview") { java.srcDir("src/look/java") }
 val natives = configurations.create("natives")
 
@@ -122,7 +137,7 @@ dependencies {
 }
 
 sourceSets.main { java.include("odyssey/ui/**", "odyssey/settings/**", "odyssey/lookup/**", "odyssey/home/**", "odyssey/hud/**", "odyssey/level/**", "odyssey/map/**", "odyssey/net/**", "odyssey/chat/**", "odyssey/shop/**", "odyssey/sidebar/**", "odyssey/Brand.java")
-    java.srcDir(project(":mc26").tasks.named<BrandTask>("brand").flatMap { it.sources }) }
+    java.srcDir(testBrand.flatMap { it.sources }) }
 sourceSets.main { resources.setSrcDirs(listOf("src/main/resources")) }
 preview.compileClasspath += sourceSets.main.get().output + sourceSets.main.get().compileClasspath
 preview.runtimeClasspath += sourceSets.main.get().output + sourceSets.main.get().runtimeClasspath + natives
@@ -131,11 +146,9 @@ tasks.withType<JavaCompile>().configureEach { options.release = 21 }
 
 val software = mapOf("LIBGL_ALWAYS_SOFTWARE" to "1", "EGL_PLATFORM" to "surfaceless", "__EGL_VENDOR_LIBRARY_FILENAMES" to "/usr/share/glvnd/egl_vendor.d/50_mesa.json")
 
-tasks.test {
+tasks.withType<Test>().configureEach {
     useJUnitPlatform()
     environment(software)
-    val jars = targets.map { (name, target) -> project(":$name").tasks.named<AbstractArchiveTask>(if (target.remap) "remapJar" else "jar") }
-    inputs.files(jars)
     inputs.file(branding)
     inputs.file("../protocol/v3/frames.json")
     inputs.files(fileTree("../protocol/v2") { include("client_guild_event_*.json") })
@@ -143,10 +156,25 @@ tasks.test {
     inputs.dir("src/test/goldens")
     systemProperty("goldens", file("src/test/goldens").path)
     systemProperty("branding", branding.path)
-    doFirst { systemProperty("jars", jars.joinToString(File.pathSeparator) { it.get().archiveFile.get().asFile.path }) }
     jvmArgs("--enable-native-access=ALL-UNNAMED", "-Djdk.net.hosts.file=" + file("src/test/hosts").path)
     testLogging { exceptionFormat = org.gradle.api.tasks.testing.logging.TestExceptionFormat.FULL }
 }
+
+tasks.test {
+    exclude("**/JarTest*")
+    maxParallelForks = Runtime.getRuntime().availableProcessors().coerceIn(1, 4)
+}
+
+val jarTest = tasks.register<Test>("jarTest") {
+    description = "Checks the built jars"
+    val jars = files(targets.map { (name, target) -> project(":$name").tasks.named<AbstractArchiveTask>(if (target.remap) "remapJar" else "jar") })
+    testClassesDirs = sourceSets.test.get().output.classesDirs
+    classpath = sourceSets.test.get().runtimeClasspath
+    include("**/JarTest*")
+    inputs.files(jars)
+    jvmArgumentProviders.add(CommandLineArgumentProvider { listOf("-Djars=" + jars.files.joinToString(File.pathSeparator)) })
+}
+tasks.check { dependsOn(jarTest) }
 
 val console = configurations.create("console")
 dependencies { "console"("org.junit.platform:junit-platform-console-standalone:6.0.2") }
