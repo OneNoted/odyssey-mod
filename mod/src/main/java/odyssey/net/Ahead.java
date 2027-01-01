@@ -13,8 +13,10 @@ public final class Ahead {
 
     static synchronized Wire.News heard(Wire.News news) {
         if (news instanceof Model.Moment moment && "progress".equals(moment.kind()) && moment.by() != null) {
-            Long already = told.remove(moment.id());
-            return already != null && moment.by() <= already ? null : news;
+            long already = Math.min(moment.by(), told.getOrDefault(moment.id(), 0L));
+            if (already == 0) return news;
+            told.merge(moment.id(), -already, Long::sum);
+            return already == moment.by() ? null : new Model.Moment("progress", null, moment.text(), null, null, null, null, null, moment.id(), moment.icon(), moment.by() - already, moment.done(), moment.goal(), moment.guild(), moment.preview());
         }
         if (!(news instanceof Model.Me me)) return news;
         sent = me;

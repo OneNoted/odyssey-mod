@@ -36,7 +36,8 @@ class AheadTest {
             Ahead.did("war");
             assertEquals(List.of(step(1, 1), step(1, 2)), steps);
             assertEquals(3, done(Ahead.heard(me(3, "paid"))));
-            assertEquals(step(2, 2), Ahead.heard(step(2, 2)));
+            assertEquals(step(1, 2), Ahead.heard(step(2, 2)));
+            assertEquals(step(1, 2), Ahead.heard(step(1, 2)));
         } finally {
             watching.close();
             Model.reset();

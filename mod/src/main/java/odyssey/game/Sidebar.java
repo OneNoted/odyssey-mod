@@ -108,7 +108,7 @@ public final class Sidebar {
     static void stop() { pins.flush(); }
     static List<Box> places() { return broken || shown == null || !SEEN.lately(System.nanoTime(), 1) || !Settings.SIDEBAR.get() ? List.of() : view.places(); }
 
-    public static boolean covers() { return !broken && Settings.SIDEBAR.get() && !Settings.SIDE.get().equals("Left") && Library.snapshot().catalogue() != null; }
+    public static boolean covers() { return !broken && Settings.SIDEBAR.get() && Library.snapshot().catalogue() != null; }
 
     private static boolean live(Screen screen) { return screen == shown && SEEN.lately(System.nanoTime(), 0) && Settings.SIDEBAR.get() && Stage.overlay().alive(); }
     private static Ui ui() { return Stage.overlay().ui(); }
