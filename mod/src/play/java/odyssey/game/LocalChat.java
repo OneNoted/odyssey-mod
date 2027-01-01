@@ -142,7 +142,7 @@ public final class LocalChat {
         Note.SYSTEM.say("Role colors: On");
         Note.UPDATE.say(Brand.NAME + " updated to 1.0.5.");
         Note.UPDATE.say(Brand.NAME + " 1.0.6 is available.", "Install on quit", Chat.LINK);
-        Note.EVENT.say("Raid night is cancelled: The server is down, so we try again tomorrow at the same time with everybody who signed up.");
+        Note.EVENT.say("Boat race is cancelled: The server is down, so we try again tomorrow at the same time with everybody who signed up.");
         Note.GUEST.say("Your visit ends tomorrow.");
         Note.LINK.say("Run /link in Discord.", "Open Discord", Chat.LINK);
         Note.TROUBLE.say("Couldn’t confirm delivery. Your text is saved.");
