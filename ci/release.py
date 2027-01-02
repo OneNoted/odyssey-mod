@@ -154,7 +154,7 @@ boundary = f"{slug}-{version}-card"
 def card(names):
     text = [dict(type=10, content=message), dict(type=14, spacing=1, divider=True)]
     jars = [dict(type=13, file=dict(url=f"attachment://{name}")) for name in names]
-    link = [dict(type=10, content=f"-# [All files on GitHub]({base}/tag/{tag})")]
+    link = [dict(type=10, content=f"-# The number in the file name is your Minecraft version. [All files on GitHub]({base}/tag/{tag})")]
     return dict(flags=32768, components=[dict(type=17, accent_color=int(brand["theme"]["main"][1:], 16), components=text + jars + link)],
                 attachments=[dict(id=i, filename=name) for i, name in enumerate(names)])
 
