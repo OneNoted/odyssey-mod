@@ -1,6 +1,8 @@
 package odyssey.sidebar;
 
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.nio.file.Files;
@@ -13,6 +15,17 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 final class BookmarksTest {
+    @Test void lookupSeesSavedBookmarksBeforeTheSidebarOpens(@TempDir Path folder) throws Exception {
+        var all = Invented.catalogue();
+        Path file = folder.resolve("bookmarks.txt");
+        Files.write(file, List.of(Bookmarks.key(all, 1)));
+        var pins = new Bookmarks(file, problem -> { throw new AssertionError(problem); });
+        pins.flush();
+        assertTrue(pins.has(all, 1));
+        assertFalse(pins.has(Invented.everywhere(), 1));
+        assertArrayEquals(new int[] {1}, pins.ids(all));
+    }
+
     @Test void theNextSaveRetriesFailedEditsInOrder(@TempDir Path folder) throws Exception {
         var all = Invented.catalogue();
         Path file = folder.resolve("bookmarks.txt");

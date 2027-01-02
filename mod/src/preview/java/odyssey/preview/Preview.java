@@ -181,6 +181,7 @@ public final class Preview {
         public final Yard yard = new Yard();
         public Room room;
         public SidebarView sidebar;
+        public final Bookmarks bookmarks = new Bookmarks();
         private final Shapes shapes;
 
         public Stage(Type type, int scale, int main, int accent, boolean still) { this(type, scale, main, accent, still, 480, 270); }
@@ -254,12 +255,7 @@ public final class Preview {
             library();
             Results.typed(query);
             room = new Room(width / scale, height / scale, "Ambersong", "§5Brambletide \uE042", "", "\uDB3F\uDFFFUnidentified Emberfall", "§fOak Plank§6 [§e✫§8✫✫§6]", "Emerald", "Cindersong", "", "Frostreach", "§fOak Plank§6 [§e✫✫§8✫§6]", "§fIron Bar", "Dusksong [84%]");
-            try {
-                Path file = Files.createTempDirectory("bookmarks").resolve("bookmarks.txt");
-                sidebar = new SidebarView(new Bookmarks(file, problem -> {}));
-            } catch (IOException full) {
-                throw new UncheckedIOException(full);
-            }
+            sidebar = new SidebarView(bookmarks);
             furnish.accept(room);
             sidebar.enter(room);
             ui.calm();
@@ -318,8 +314,8 @@ public final class Preview {
 
         public void lookup(String query, int x, int y) {
             library();
-            tabs(TABS, () -> new LookupView(query));
-            ui.open(new LookupView(query), 0);
+            tabs(TABS, () -> new LookupView(query, bookmarks));
+            ui.open(new LookupView(query, bookmarks), 0);
             frame(0);
             ui.focusNext("query");
             ui.invalidate();

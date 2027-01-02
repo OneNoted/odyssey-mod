@@ -105,6 +105,7 @@ public final class Sidebar {
         }
     }
 
+    static Bookmarks bookmarks() { return pins; }
     static void stop() { pins.flush(); }
     static List<Box> places() { return broken || shown == null || !SEEN.lately(System.nanoTime(), 1) || !Settings.SIDEBAR.get() ? List.of() : view.places(); }
 

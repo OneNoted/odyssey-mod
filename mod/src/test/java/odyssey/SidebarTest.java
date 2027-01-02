@@ -16,6 +16,7 @@ import java.util.stream.IntStream;
 import java.util.stream.Stream;
 import odyssey.lookup.Catalogue;
 import odyssey.lookup.Library;
+import odyssey.lookup.LookupView;
 import odyssey.lookup.Names;
 import odyssey.lookup.Results;
 import odyssey.preview.Preview.Stage;
@@ -24,6 +25,7 @@ import odyssey.settings.Settings;
 import odyssey.sidebar.Bookmarks;
 import odyssey.sidebar.Box;
 import odyssey.sidebar.SidebarView;
+import odyssey.ui.Audit;
 import odyssey.ui.Key;
 import odyssey.ui.Motion;
 import odyssey.ui.Quads;
@@ -173,6 +175,50 @@ final class SidebarTest {
         stage.click(332 + 40 - 16, 254 - 11);
         stage.keys(Key.DOWN, Key.ENTER);
         assertEquals(3, stage.room.opened.size());
+    }
+
+    @Test
+    void theItemPageRemovesAndRestoresItsBookmark(@TempDir Path folder) throws IOException {
+        Stage.library();
+        Stage stage = Screen.stage(2, true);
+        int id = Library.find("Ambersong");
+        Path file = folder.resolve("bookmarks.txt");
+        Audit audit = new Audit(stage.ui, () -> {});
+        for (boolean pinned : new boolean[] {true, false}) {
+            Bookmarks pins = new Bookmarks(file, problem -> fail(problem));
+            try {
+                SidebarView sidebar = new SidebarView(pins);
+                sidebar.enter(new Room(480, 270));
+                stage.ui.open(sidebar, 0);
+                stage.frame(0);
+                if (pinned) sidebar.pin(id);
+                stage.frame(.1f);
+                assertEquals(pinned, audit.has("pin WEAPON/Ambersong"));
+
+                stage.ui.open(new LookupView(id, false, pins), 0);
+                stage.hover("Bookmark");
+                assertEquals(pinned ? "Bookmark, on" : "Bookmark", stage.ui.spoken()[0]);
+                stage.press("Bookmark");
+                assertEquals(pinned ? "Bookmark" : "Bookmark, on", stage.ui.spoken()[0]);
+
+                stage.ui.open(sidebar, 0);
+                stage.frame(.4f);
+                assertEquals(!pinned, audit.has("pin WEAPON/Ambersong"));
+            } finally {
+                pins.flush();
+            }
+            assertEquals(pinned ? List.of() : List.of("WEAPON/Ambersong"), Files.readAllLines(file));
+        }
+    }
+
+    @Test
+    void theBookmarkButtonIsHiddenWithTheSidebar() {
+        Settings.SIDEBAR.set(false);
+        Stage stage = Screen.stage(2, true);
+        stage.lookup("Ambersong", -60, -40);
+        Audit audit = new Audit(stage.ui, () -> {});
+        assertTrue(audit.has("button Shopping list"));
+        assertFalse(audit.has("button Bookmark"));
     }
 
     @Test

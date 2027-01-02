@@ -14,6 +14,7 @@ import odyssey.map.Pins;
 import odyssey.map.World;
 import odyssey.map.WorldMap;
 import odyssey.settings.Settings;
+import odyssey.sidebar.Bookmarks;
 import odyssey.ui.Icon;
 import odyssey.ui.Kit;
 import odyssey.ui.Node;
@@ -37,13 +38,15 @@ public final class Card {
     private final Parts parts;
     private final Theme t;
     private final Turn turn;
+    private final Bookmarks bookmarks;
     private Page page = Page.FACTS;
     private boolean large, mapped;
     private int from;
 
-    public Card(Ui ui, Turn turn) {
+    public Card(Ui ui, Turn turn, Bookmarks bookmarks) {
         this.ui = ui;
         this.turn = turn;
+        this.bookmarks = bookmarks;
         parts = new Parts(ui);
         t = ui.theme();
     }
@@ -81,7 +84,8 @@ public final class Card {
         Node view = Node.stack(model).pad(1, 1).grow(1);
         Node size = parts.key(large ? Icon.CLOSE : Icon.CUBE, large ? "Smaller" : "Larger", false, () -> large = !large), card = Kit.pane(Node.column().pad(6, 6).width(WIDE + 12).key("card").gap(6).tall(Integer.MAX_VALUE));
         if (large) return card.with(view, Node.row(Node.space(), size).fill());
-        card.with(Node.row(Node.stack(view).size(74, CASE), head(all, d, id, tint).fill(), parts.tower(size, pin(all, d, spots, id))).gap(7).fill());
+        Node bookmark = Settings.SIDEBAR.get() ? parts.key(Icon.BOOKMARK, "Bookmark", bookmarks.has(all, id), () -> bookmarks.toggle(all, id)) : null;
+        card.with(Node.row(Node.stack(view).size(74, CASE), head(all, d, id, tint).fill(), parts.tower(size, pin(all, d, spots, id), bookmark)).gap(7).fill());
         List<Line> facts = facts(all, links, d, id), story = story(d, tint);
         List<Page> pages = new ArrayList<>();
         if (!facts.isEmpty()) pages.add(Page.FACTS);

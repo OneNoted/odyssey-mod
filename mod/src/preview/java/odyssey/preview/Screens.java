@@ -37,10 +37,10 @@ public final class Screens {
             stage.ui.type("o");
         });
         PAGES.put("report", stage -> open(stage, () -> new odyssey.report.ReportView(Errands.desk(true), "The map stays black")));
-        PAGES.put("lookup", stage -> open(stage, () -> new LookupView("")));
-        PAGES.put("lookup item", stage -> open(stage, () -> new LookupView("mythic bow")));
-        PAGES.put("lookup long name", stage -> open(stage, () -> new LookupView("seventeen")));
-        PAGES.put("lookup place", stage -> open(stage, () -> new LookupView("old mill")));
+        PAGES.put("lookup", stage -> open(stage, () -> new LookupView("", stage.bookmarks)));
+        PAGES.put("lookup item", stage -> open(stage, () -> new LookupView("mythic bow", stage.bookmarks)));
+        PAGES.put("lookup long name", stage -> open(stage, () -> new LookupView("seventeen", stage.bookmarks)));
+        PAGES.put("lookup place", stage -> open(stage, () -> new LookupView("old mill", stage.bookmarks)));
         PAGES.put("map", stage -> open(stage, () -> new MapView()));
         PAGES.put("map start", stage -> stage.start(-880, -2010));
         PAGES.put("map with every tab", stage -> {
@@ -108,7 +108,7 @@ public final class Screens {
         Stage.library();
         Map<String, Supplier<Ui.View>> tabs = new LinkedHashMap<>();
         for (String other : Preview.TABS.subList(0, 4)) tabs.put(other, view);
-        tabs.put("Lookup", () -> new LookupView(""));
+        tabs.put("Lookup", () -> new LookupView("", stage.bookmarks));
         tabs.put("Map", MapView::new);
         tabs.put("Settings", () -> new SettingsView(() -> {}));
         stage.ui.tabs(tabs);

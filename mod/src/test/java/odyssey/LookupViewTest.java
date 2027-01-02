@@ -31,7 +31,7 @@ final class LookupViewTest {
     private static Stage open() {
         Stage.library();
         Stage stage = Screen.stage(2, true);
-        stage.ui.open(new LookupView(""), 0);
+        stage.ui.open(new LookupView("", stage.bookmarks), 0);
         return stage;
     }
 
@@ -64,7 +64,7 @@ final class LookupViewTest {
                 [{"displayName":"Glow fin","type":"ingredient","tier":"TIER_3","droppedBy":[
                   {"name":"Lark","coords":[[1,2,3,4],[5,6,7,8],[9,10,11,12]]},{"name":"Wren","coords":[[1,2,3,4]]}]}]
                 """.getBytes(StandardCharsets.UTF_8))));
-            stage.ui.open(new LookupView("Glow fin"), 5);
+            stage.ui.open(new LookupView("Glow fin", stage.bookmarks), 5);
             count(stage.ui, 6);
             assertEquals(List.of("From Lark", "From Wren"), stage.ui.labels().stream().map(Paint.Label::text).filter(text -> text.startsWith("From ")).toList());
         } finally {
@@ -77,7 +77,7 @@ final class LookupViewTest {
         Stage stage = open();
         Library.Snapshot data = Library.snapshot();
         data.search().run("mythic", new int[data.catalogue().size()]);
-        stage.ui.open(new LookupView(""), 5);
+        stage.ui.open(new LookupView("", stage.bookmarks), 5);
         assertEquals("%,d".formatted(data.catalogue().size()), count(stage.ui, 6));
     }
 
