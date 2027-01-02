@@ -75,7 +75,7 @@ final class Commands {
     static Map<String, Supplier<Ui.View>> tabs() {
         Map<String, Supplier<Ui.View>> tabs = new LinkedHashMap<>();
         Home.tabs(tabs);
-        if (Settings.LOOKUP.get()) tabs.put("Lookup", () -> new LookupView(Results.last()));
+        if (Settings.LOOKUP.get()) tabs.put("Lookup", () -> new LookupView(Results.last(), Sidebar.bookmarks()));
         if (Settings.MAP.get()) tabs.put("Map", MapView::new);
         tabs.put("Settings", Commands::settings);
         return tabs;
@@ -85,14 +85,14 @@ final class Commands {
 
     static void explain(Screen back, String item, boolean uses) {
         int id = Library.find(item);
-        if (id < 0) Minecraft.getInstance().schedule(() -> Stage.main().open(new LookupView(Library.name(item)), back));
+        if (id < 0) Minecraft.getInstance().schedule(() -> Stage.main().open(new LookupView(Library.name(item), Sidebar.bookmarks()), back));
         else explain(back, id, uses);
     }
 
-    static void explain(Screen back, int id, boolean uses) { Minecraft.getInstance().schedule(() -> Stage.main().open(new LookupView(id, uses), back)); }
+    static void explain(Screen back, int id, boolean uses) { Minecraft.getInstance().schedule(() -> Stage.main().open(new LookupView(id, uses, Sidebar.bookmarks()), back)); }
 
     static int find(String text) {
-        Minecraft.getInstance().schedule(() -> Stage.main().open(new LookupView(text.isEmpty() ? Results.last() : text)));
+        Minecraft.getInstance().schedule(() -> Stage.main().open(new LookupView(text.isEmpty() ? Results.last() : text, Sidebar.bookmarks())));
         return 1;
     }
 

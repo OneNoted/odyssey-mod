@@ -9,6 +9,7 @@ import java.util.Set;
 import java.util.function.Supplier;
 import odyssey.lookup.Catalogue.Kind;
 import odyssey.map.WorldMap;
+import odyssey.sidebar.Bookmarks;
 import odyssey.ui.Edit;
 import odyssey.ui.Icon;
 import odyssey.ui.Key;
@@ -38,6 +39,7 @@ public final class LookupView implements Ui.View {
     private final Deque<Past> trail = new ArrayDeque<>();
     private final Turn turn = new Turn();
     private final Supplier<Library.Snapshot> library;
+    private final Bookmarks bookmarks;
     private Library.Snapshot data;
     private int[] found = new int[0];
     private boolean ready;
@@ -48,12 +50,13 @@ public final class LookupView implements Ui.View {
     private Card card;
     private Ui ui;
 
-    public LookupView(String start) {
-        this(Library::snapshot);
+    public LookupView(String start, Bookmarks bookmarks) {
+        this(Library::snapshot, bookmarks);
         query.set(start);
     }
 
-    private LookupView(Supplier<Library.Snapshot> library) {
+    private LookupView(Supplier<Library.Snapshot> library, Bookmarks bookmarks) {
+        this.bookmarks = bookmarks;
         this.library = library;
         query.known(text -> results.known(data, text));
         data = library.get();
@@ -61,11 +64,11 @@ public final class LookupView implements Ui.View {
 
     public static Ui.View rehearsal() {
         Library.Snapshot sample = Sample.snapshot();
-        return new LookupView(() -> sample);
+        return new LookupView(() -> sample, new Bookmarks());
     }
 
-    public LookupView(int id, boolean uses) {
-        this(Library::snapshot);
+    public LookupView(int id, boolean uses, Bookmarks bookmarks) {
+        this(Library::snapshot, bookmarks);
         asked = id;
         this.uses = uses && data.relations().uses(id).length > 0;
     }
@@ -159,7 +162,7 @@ public final class LookupView implements Ui.View {
     @Override
     public Node build(Ui ui) {
         if (this.ui != ui) {
-            card = new Card(ui, turn);
+            card = new Card(ui, turn, bookmarks);
             ui.focusNext("query");
         }
         this.ui = ui;

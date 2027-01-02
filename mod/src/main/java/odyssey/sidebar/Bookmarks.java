@@ -31,11 +31,13 @@ public final class Bookmarks {
     private Catalogue known;
     private final Shared shared;
 
+    public Bookmarks() { this(null, problem -> {}); }
+
     public Bookmarks(Path file, Consumer<String> problems) {
         this.file = file;
-        shared = new Shared(file.resolveSibling("bookmarks.lock"));
+        shared = file == null ? null : new Shared(file.resolveSibling("bookmarks.lock"));
         this.problems = problems;
-        disk.execute(this::load);
+        if (file != null) disk.execute(this::load);
     }
 
     private List<String> stored() throws IOException {
@@ -57,12 +59,22 @@ public final class Bookmarks {
         return all.kind(id) == Kind.RECIPE ? name + "/" + Integer.toHexString(all.details(id).needs().hashCode()) : name;
     }
 
+    private void merge() {
+        if (read == null) return;
+        for (String key : read) if (!has(key)) pins.add(new Pin(key, -1));
+        read = null;
+        known = null;
+    }
+
+    private boolean has(String key) { return pins.stream().anyMatch(pin -> pin.key.equals(key)); }
+
+    public boolean has(Catalogue all, int id) {
+        merge();
+        return has(key(all, id));
+    }
+
     int[] ids(Catalogue all) {
-        if (read != null) {
-            for (String key : read) if (pins.stream().noneMatch(pin -> pin.key.equals(key))) pins.add(new Pin(key, -1));
-            read = null;
-            known = null;
-        }
+        merge();
         if (all != known) resolve(all);
         return pins.stream().mapToInt(Pin::id).filter(id -> id >= 0).toArray();
     }
@@ -76,7 +88,7 @@ public final class Bookmarks {
         pins.sort(Comparator.comparing(pin -> pin.id < 0));
     }
 
-    void toggle(Catalogue all, int id) {
+    public void toggle(Catalogue all, int id) {
         ids(all);
         String key = key(all, id);
         if (pins.removeIf(pin -> pin.key.equals(key))) save(lines -> lines.remove(key));
@@ -94,6 +106,7 @@ public final class Bookmarks {
     }
 
     private void save(Consumer<List<String>> change) {
+        if (file == null) return;
         disk.execute(() -> {
             pending.add(change);
             try {

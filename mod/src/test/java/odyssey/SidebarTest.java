@@ -195,7 +195,7 @@ final class SidebarTest {
                 stage.frame(.1f);
                 assertEquals(pinned, audit.has("pin WEAPON/Ambersong"));
 
-                stage.ui.open(new LookupView(id, false), 0);
+                stage.ui.open(new LookupView(id, false, pins), 0);
                 stage.hover("Bookmark");
                 assertEquals(pinned ? "Bookmark, on" : "Bookmark", stage.ui.spoken()[0]);
                 stage.press("Bookmark");

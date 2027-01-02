@@ -103,12 +103,13 @@ final class Beside extends Script {
         apart("in " + name);
     }
 
-    private void keep(String what) {
+    private int keep(String what) {
         int at = game.computeOnClient(mc -> view().under());
         boolean before = kept(at);
         press(InputConstants.KEY_A, 6);
         boolean after = kept(at);
         check("A bookmarks " + what, () -> at >= 0 && !before && after);
+        return at;
     }
 
     private boolean kept(int id) { return game.computeOnClient(mc -> Arrays.stream(pinned()).anyMatch(one -> one == id)); }
@@ -128,11 +129,13 @@ final class Beside extends Script {
         seen("hover");
         keep("the item under the pointer");
         cell(5, 4);
-        keep("a second one");
+        int second = keep("a second one");
         tap();
         game.waitTicks(20);
         check("a click opens the page", () -> Client.shown() instanceof StageScreen);
         shot("page");
+        press("button Bookmark");
+        check("the page removes the bookmark", () -> Arrays.stream(pinned()).noneMatch(id -> id == second));
         press(ESCAPE, 20);
         check("Escape goes back to the inventory", Beside::container);
         control('f');
