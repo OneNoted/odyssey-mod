@@ -1,5 +1,3 @@
-**Your quests fit on the HUD now, all of them.** "Show on HUD" used to throw out the quest before it and say nothing. Pick as many as you like, or press "Show all" and tomorrow's turn up on their own, whether you wanted them or not.
+**Mystery items next to your inventory?** Those are bookmarks. A bookmarks whatever your mouse is on, and A also walks left, so congratulations on your collection. Click one and press the ribbon to get rid of it.
 
-**The map's land is in the Layers panel.** If your map looked like an unpaid electricity bill, that's the row that says "Land".
-
-**Still on 0.3?** That one can't update itself, it's from a simpler time. Download the file below once and you never have to do it again. Everyone else just quits the game, which I'm told happens eventually.
+The ribbon also works the other way around, in case you ever want to bookmark something on purpose.
