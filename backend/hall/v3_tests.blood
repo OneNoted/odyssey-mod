@@ -198,7 +198,7 @@ test "relay needs a current grant, same guild and roster author, and requests on
         assert valid_id(id)
         let chats = v3_out(mut svc.hall.peers[3])?
         assert chats.len()==1 && string(chats[0],"id")==id && number(chats[0],"seq")==number(out[0],"seq")
-        let bytes = std.enc.base64_decode_vec(PNG,.Standard)?
+        let bytes = image.png_encode(image.Image { w: 1024, h: 2048, pixels: Vec.filled(1024*2048*4,255u8) })?
         assert picture(mut db,svc,id,hash("2"),SECOND,bytes)?.status==401
         let raw = std.bytes.Bytes.new()
         raw.push_str("PUT /api/v3/images/$id HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer 1\r\nContent-Type: image/png\r\nContent-Length: ${bytes.len()}\r\n\r\n")
