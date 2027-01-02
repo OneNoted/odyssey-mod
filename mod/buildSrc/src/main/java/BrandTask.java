@@ -1,9 +1,11 @@
+import java.awt.Color;
+import java.awt.GradientPaint;
+import java.awt.Graphics2D;
 import java.awt.image.BufferedImage;
 import java.io.IOException;
 import java.net.URI;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.util.ArrayList;
 import java.util.List;
 import java.util.regex.Pattern;
 import java.util.stream.Collectors;
@@ -30,6 +32,9 @@ import org.tomlj.TomlTable;
 
 @CacheableTask
 public abstract class BrandTask extends DefaultTask {
+    private static final int EMBLEM_SIZE = 12;
+    private static final Color NAVY = new Color(0x060D20);
+
     @InputFile
     @PathSensitive(PathSensitivity.NONE)
     public abstract RegularFileProperty getBranding();
@@ -93,7 +98,6 @@ public abstract class BrandTask extends DefaultTask {
 
                 public static final String ID = %s, NAME = %s, COMMAND = %s, SERVER = %s, VERSION = %s, BUILT_FOR = %s;
                 public static final int MAIN = 0x%08X, ACCENT = 0x%08X;
-                public static final String[] EMBLEM = {%s};
                 public static final List<Guild> HOME = List.of(%s);
 
                 public static final String VERSION_HEADER = %s, DOMAIN = %s;
@@ -102,7 +106,7 @@ public abstract class BrandTask extends DefaultTask {
 
                 private Brand() {}
             }
-            """.formatted(quote(slug), quote(name), quote(command), quote(server), quote(getModVersion().get()), quote(getBuiltFor().get()), main, accent, brand.getString("emblem").strip().lines().map(String::strip).map(BrandTask::quote).collect(java.util.stream.Collectors.joining(", ")), guilds,
+            """.formatted(quote(slug), quote(name), quote(command), quote(server), quote(getModVersion().get()), quote(getBuiltFor().get()), main, accent, guilds,
                 quote(wire.getString("version_header")),
                 quote(wire.getString("proof_domain")), quote(brand.getString("updates.releases", () -> "")),
                 quote(brand.getString("updates.key", () -> "")), quote(brand.getString("progression.currency.plural", () -> "coins")), brand.getLong("progression.milestone", () -> 0)));
@@ -137,28 +141,38 @@ public abstract class BrandTask extends DefaultTask {
         write(resources.resolve("assets/" + slug + "/lang/en_us.json"), """
             { "key.category.%1$s.main": %2$s, "key.%1$s.settings": "Settings", "key.%1$s.find": "Lookup", "key.%1$s.uses": "What it is used for", "key.%1$s.pin": "Bookmark", "key.%1$s.hide": "Hide the items", "key.%1$s.map": "World map", "key.%1$s.hud": "Arrange the HUD", "key.%1$s.layout": "Next HUD layout", "key.%1$s.home": "Home" }
             """.formatted(slug, quote(name)));
-        icon(brand, resources.resolve("assets/" + slug + "/icon.png"), main, accent);
+        icon(emblem(brand), resources.resolve("assets/" + slug + "/icon.png"), new Color(main), new Color(accent));
     }
 
-    private static void icon(TomlParseResult brand, Path target, int main, int accent) throws IOException {
-        List<String> rows = new ArrayList<>(text(brand, "emblem", "(?s).+", "12 rows of 12 characters, # for a dot").strip().lines().map(String::strip).toList());
-        if (rows.size() != 12 || rows.stream().anyMatch(row -> !row.matches("[.#]{12}"))) throw wrong("emblem", "\n" + String.join("\n", rows), "12 rows of 12 characters, # for a dot and . for nothing");
-        BufferedImage image = new BufferedImage(128, 128, BufferedImage.TYPE_INT_ARGB);
-        for (int y = 0; y < 128; y++) {
-            for (int x = 0; x < 128; x++) {
-                int dx = Math.floorDiv(x - 16, 8), dy = Math.floorDiv(y - 16, 8), edge = Math.min(Math.min(x, 127 - x) / 8 + Math.min(y, 127 - y) / 8, 3);
-                boolean dot = dx >= 0 && dy >= 0 && dx < 12 && dy < 12 && rows.get(dy).charAt(dx) == '#';
-                image.setRGB(x, y, edge < 2 ? 0 : dot ? mix(main, accent, (x - 16) / 96.0) : 0xFF060D20);
+    private static void icon(List<String> emblem, Path target, Color main, Color accent) throws IOException {
+        int dot = 8, margin = 16, size = 128;
+        BufferedImage image = new BufferedImage(size, size, BufferedImage.TYPE_INT_ARGB);
+        Graphics2D canvas = image.createGraphics();
+
+        canvas.setColor(NAVY);
+        canvas.fillRect(margin, 0, size - 2 * margin, size);
+        canvas.fillRect(dot, dot, size - 2 * dot, size - 2 * dot);
+        canvas.fillRect(0, margin, size, size - 2 * margin);
+
+        canvas.setPaint(new GradientPaint(margin, 0, main, size - margin, 0, accent));
+        for (int row = 0; row < EMBLEM_SIZE; row++) {
+            for (int column = 0; column < EMBLEM_SIZE; column++) {
+                if (emblem.get(row).charAt(column) == '#') canvas.fillRect(margin + column * dot, margin + row * dot, dot, dot);
             }
         }
+
+        canvas.dispose();
         Files.createDirectories(target.getParent());
         ImageIO.write(image, "png", target.toFile());
     }
 
-    private static int mix(int a, int b, double k) {
-        int out = 0xFF;
-        for (int shift = 16; shift >= 0; shift -= 8) out = out << 8 | (int) Math.round((a >> shift & 255) * (1 - k) + (b >> shift & 255) * k);
-        return out;
+    private static List<String> emblem(TomlParseResult brand) {
+        String wanted = "12 rows of 12 characters, # for a dot and . for nothing";
+        String drawing = text(brand, "emblem", "(?s).+", wanted);
+        List<String> rows = drawing.strip().lines().map(String::strip).toList();
+        boolean complete = rows.size() == EMBLEM_SIZE && rows.stream().allMatch(row -> row.matches("[.#]{" + EMBLEM_SIZE + "}"));
+        if (!complete) throw wrong("emblem", "\n" + String.join("\n", rows), wanted);
+        return rows;
     }
 
     private static int color(TomlTable table, String key) {
