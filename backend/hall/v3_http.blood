@@ -56,8 +56,7 @@ priv fn list_response(req: http.WireRequest, raw: [u8], body: str, etag: str = "
 
 priv fn picture(mut db: pg.Conn, svc: Service, id: str, digest: str, uuid: str, bytes: [u8]) -> Response
     needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
-    if !valid_id(id) || bytes.len<45 || bytes.len>65536
-        || std.bytes.load_u32_be(bytes,16)>512 || std.bytes.load_u32_be(bytes,20)>512 { return invalid() }
+    if !valid_id(id) { return invalid() }
     let .Some(player) = svc.hall.roster.players.get_view(uuid) else { return denied() }
     let ns = svc.hall.book.space
     let grant = rows(mut db,"""
